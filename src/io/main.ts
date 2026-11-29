@@ -31,6 +31,8 @@ import {
   readLabels as readAnalysisH5,
   writeLabels as writeAnalysisH5,
   writeLabelsToBytes as writeAnalysisH5ToBytes,
+  type ReadLabelsOptions as AnalysisH5ReadOptions,
+  type WriteLabelsOptions as AnalysisH5WriteOptions,
 } from "./analysis-h5.js";
 import { readNwb } from "./nwb.js";
 
@@ -319,15 +321,15 @@ export type {
  * stored `dims` attributes, and extended metadata (skeleton symmetries, video
  * backend metadata) is used to reconstruct the full Labels context when present.
  *
- * @param filename - Path to the Analysis HDF5 file
+ * @param filename - Path or bytes accepted by `openH5File`
  * @param options - Loading options
  * @param options.video - Video to associate with the data. If omitted, uses the
  *   `video_path` stored in the file. Can be a Video object or path string.
  * @returns Loaded Labels object
  */
 export async function loadAnalysisH5(
-  filename: string,
-  options?: { video?: Video | string },
+  filename: string | ArrayBuffer | Uint8Array,
+  options?: AnalysisH5ReadOptions,
 ): Promise<Labels> {
   return readAnalysisH5(filename, { video: options?.video });
 }
@@ -351,35 +353,18 @@ export async function loadAnalysisH5(
  * @param options.nodeDim - Explicit position of the node dimension (0-3)
  * @param options.xyDim - Explicit position of the xy dimension (0-3)
  * @param options.saveMetadata - Store extended metadata for full round-trip (default: true)
+ * @param options.includeOccluded - Keep estimated (x, y) coords of OCCLUDED points in `tracks` (default: false)
+ * @param options.saveEmbeddingVectors - Opt-in `/embeddings` group export (default: false)
+ * @param options.startFrame - Inclusive start frame index
+ * @param options.endFrame - Exclusive end frame index
+ * @param options.includeScores - Include score arrays (`point_scores`, `instance_scores`, `tracking_scores`, 3D scores) (default: true)
  */
 export async function saveAnalysisH5(
   labels: Labels,
   filename: string,
-  options?: {
-    video?: Video | number;
-    labelsPath?: string;
-    allFrames?: boolean;
-    minOccupancy?: number;
-    preset?: string;
-    frameDim?: number;
-    trackDim?: number;
-    nodeDim?: number;
-    xyDim?: number;
-    saveMetadata?: boolean;
-  },
+  options?: AnalysisH5WriteOptions,
 ): Promise<void> {
-  await writeAnalysisH5(labels, filename, {
-    video: options?.video,
-    labelsPath: options?.labelsPath,
-    allFrames: options?.allFrames,
-    minOccupancy: options?.minOccupancy,
-    preset: options?.preset,
-    frameDim: options?.frameDim,
-    trackDim: options?.trackDim,
-    nodeDim: options?.nodeDim,
-    xyDim: options?.xyDim,
-    saveMetadata: options?.saveMetadata,
-  });
+  await writeAnalysisH5(labels, filename, options);
 }
 
 /**
@@ -396,35 +381,14 @@ export async function saveAnalysisH5(
  */
 export async function saveAnalysisH5ToBytes(
   labels: Labels,
-  options?: {
-    video?: Video | number;
-    labelsPath?: string;
-    allFrames?: boolean;
-    minOccupancy?: number;
-    preset?: string;
-    frameDim?: number;
-    trackDim?: number;
-    nodeDim?: number;
-    xyDim?: number;
-    saveMetadata?: boolean;
-  },
+  options?: AnalysisH5WriteOptions,
 ): Promise<Uint8Array> {
-  return writeAnalysisH5ToBytes(labels, {
-    video: options?.video,
-    labelsPath: options?.labelsPath,
-    allFrames: options?.allFrames,
-    minOccupancy: options?.minOccupancy,
-    preset: options?.preset,
-    frameDim: options?.frameDim,
-    trackDim: options?.trackDim,
-    nodeDim: options?.nodeDim,
-    xyDim: options?.xyDim,
-    saveMetadata: options?.saveMetadata,
-  });
+  return writeAnalysisH5ToBytes(labels, options);
 }
 
-/** Re-export the Analysis HDF5 format detector for public use. */
+/** Re-export the Analysis HDF5 format detector and option types for public use. */
 export { isAnalysisH5File } from "./analysis-h5.js";
+export type { AnalysisH5ReadOptions, AnalysisH5WriteOptions };
 
 /** NWB (ndx-pose) predictions reader + format detector. */
 export { readNwb, isNwbFile } from "./nwb.js";
