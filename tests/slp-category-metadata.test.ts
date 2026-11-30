@@ -44,6 +44,7 @@ import type { SlpVersion } from "../src/codecs/slp/slp-version.js";
 import { slpBytes } from "./slp-format3-files";
 import {
   logSleapIoVersion,
+  SLEAP_IO_REQUIREMENT,
   UV_SLEAP_IO_PYTHON,
 } from "./sleap-io-requirement.js";
 
@@ -452,34 +453,56 @@ describe("analysis HDF5", () => {
   });
 });
 
-// Live cross-check: Python sleap-io reads the catalog this library writes.
+// Live cross-check: Python sleap-io reads the catalog this library writes. It
+// is skipped for a sleap-io without categories with metadata, and fails
+// instead when the requirement names the 0.10 line (the CI job "sleap-io 0.10
+// branch") but Python can't run or lacks them, so that job can't pass
+// silently.
+const LIVE_REQUIRED = /release\/0\.10|[=~<>]=?\s*0\.10/.test(
+  SLEAP_IO_REQUIREMENT,
+);
 /**
  * What the sleap-io under test supports: `category` when it has categories
  * with metadata, `v3` when it is sleap-io 0.10 (it opens SLP format 3.0).
+ * `ran` is false when Python could not be run at all.
  */
-let pySupport: { category: boolean; v3: boolean } | undefined;
-function pythonSupport(): { category: boolean; v3: boolean } {
-  if (pySupport === undefined) {
-    try {
-      const out = execFileSync(
-        UV_SLEAP_IO_PYTHON.cmd,
-        [
-          ...UV_SLEAP_IO_PYTHON.args,
-          "-c",
-          "import inspect, sleap_io\n" +
-            "from sleap_io.model.category import Category\n" +
-            "Category(name='a', metadata={'k': 'v'})\n" +
-            "print('slp_version' in inspect.signature(sleap_io.save_slp).parameters)",
-        ],
-        { timeout: 120000, stdio: "pipe" },
-      );
-      pySupport = { category: true, v3: out.toString().trim() === "True" };
-    } catch {
-      pySupport = { category: false, v3: false };
-    }
+const SUPPORT = ((): {
+  ran: boolean;
+  category: boolean;
+  v3: boolean;
+  error?: string;
+} => {
+  if (process.env.SLEAP_IO_SKIP_PYTHON_TESTS === "1" && !LIVE_REQUIRED) {
+    return { ran: false, category: false, v3: false };
   }
-  return pySupport;
-}
+  try {
+    const out = execFileSync(
+      UV_SLEAP_IO_PYTHON.cmd,
+      [
+        ...UV_SLEAP_IO_PYTHON.args,
+        "-c",
+        "import inspect, json, sleap_io\n" +
+          "try:\n" +
+          "    from sleap_io.model.category import Category\n" +
+          "    Category(name='a', metadata={'k': 'v'})\n" +
+          "    category = True\n" +
+          "except Exception:\n" +
+          "    category = False\n" +
+          "v3 = 'slp_version' in inspect.signature(sleap_io.save_slp).parameters\n" +
+          "print(json.dumps({'category': category, 'v3': v3}))",
+      ],
+      { timeout: 300000, stdio: "pipe" },
+    );
+    return { ran: true, ...JSON.parse(out.toString()) };
+  } catch (e) {
+    return {
+      ran: false,
+      category: false,
+      v3: false,
+      error: String(e).slice(0, 500),
+    };
+  }
+})();
 
 const PY_CATEGORIES = `
 import json, sys
@@ -495,73 +518,85 @@ print(json.dumps(out))
 `;
 
 describe("Python sleap-io reads the catalog this library writes", () => {
-  it("in SLP 2.x, format 3.0 and analysis HDF5", async () => {
-    const support = pythonSupport();
-    if (!support.category) {
-      console.log(
-        "[slp-category-metadata] skipped: the sleap-io under test has no Category metadata",
-      );
-      return;
-    }
-    logSleapIoVersion("slp-category-metadata", UV_SLEAP_IO_PYTHON);
-    const dir = mkdtempSync(join(tmpdir(), "category-metadata-py-"));
-    try {
-      const files: Record<string, Uint8Array> = {
-        "v2.slp": await saveSlpToBytes(labelsWithCatalog(), {
-          slpVersion: "v2",
+  it.skipIf(!LIVE_REQUIRED && !SUPPORT.category)(
+    "in SLP 2.x, format 3.0 and analysis HDF5",
+    async () => {
+      if (!SUPPORT.ran) {
+        throw new Error(
+          `could not run ${UV_SLEAP_IO_PYTHON.label}, which the ${SLEAP_IO_REQUIREMENT} job needs: ${SUPPORT.error}`,
+        );
+      }
+      expect([SLEAP_IO_REQUIREMENT, SUPPORT]).toEqual([
+        SLEAP_IO_REQUIREMENT,
+        expect.objectContaining({
+          category: true,
+          ...(LIVE_REQUIRED ? { v3: true } : {}),
         }),
-      };
-      // sleap-io < 0.10 opens neither format 3.0 nor the category catalog of
-      // an analysis HDF5 file.
-      if (support.v3) {
-        files["v3.slp"] = await saveSlpToBytes(labelsWithCatalog(), {
-          slpVersion: "v3",
-        });
-        files["analysis.h5"] = await saveAnalysisH5ToBytes(labelsWithCatalog());
-      }
-      // The 2.x streaming writer writes the header's catalog (no links).
-      const streamed = labelsWithCatalog();
-      const writer = await openSlpWriter(
-        {
-          skeletons: streamed.skeletons,
-          videos: streamed.videos,
-          tracks: streamed.tracks,
-          categories: streamed.categories,
-        },
-        { slpVersion: "v2" },
-      );
+      ]);
+      const support = SUPPORT;
+      logSleapIoVersion("slp-category-metadata", UV_SLEAP_IO_PYTHON);
+      const dir = mkdtempSync(join(tmpdir(), "category-metadata-py-"));
       try {
-        writer.appendFrames(streamed.labeledFrames);
-      } finally {
-        files["stream_v2.slp"] = writer.close();
-      }
-      const paths = Object.entries(files).map(([name, bytes]) => {
-        const path = join(dir, name);
-        writeFileSync(path, bytes);
-        return path;
-      });
-      const python = JSON.parse(
-        execFileSync(
-          UV_SLEAP_IO_PYTHON.cmd,
-          [...UV_SLEAP_IO_PYTHON.args, "-c", PY_CATEGORIES, ...paths],
-          { timeout: 120000, stdio: ["ignore", "pipe", "pipe"] },
-        ).toString(),
-      );
-      for (const path of paths) {
-        if (path.endsWith("stream_v2.slp")) {
-          // The header's catalog comes first, with its metadata. The 2.x
-          // streaming writer writes no category links, so Python adds its own
-          // entry for the box's "adult" string after it.
-          expect([path, python[path].slice(0, 3)]).toEqual([
-            path,
-            WRITTEN.slice(0, 3),
-          ]);
-          continue;
+        const files: Record<string, Uint8Array> = {
+          "v2.slp": await saveSlpToBytes(labelsWithCatalog(), {
+            slpVersion: "v2",
+          }),
+        };
+        // sleap-io < 0.10 opens neither format 3.0 nor the category catalog of
+        // an analysis HDF5 file.
+        if (support.v3) {
+          files["v3.slp"] = await saveSlpToBytes(labelsWithCatalog(), {
+            slpVersion: "v3",
+          });
+          files["analysis.h5"] = await saveAnalysisH5ToBytes(
+            labelsWithCatalog(),
+          );
         }
-        expect([path, python[path]]).toEqual([path, WRITTEN]);
+        // The 2.x streaming writer writes the header's catalog (no links).
+        const streamed = labelsWithCatalog();
+        const writer = await openSlpWriter(
+          {
+            skeletons: streamed.skeletons,
+            videos: streamed.videos,
+            tracks: streamed.tracks,
+            categories: streamed.categories,
+          },
+          { slpVersion: "v2" },
+        );
+        try {
+          writer.appendFrames(streamed.labeledFrames);
+        } finally {
+          files["stream_v2.slp"] = writer.close();
+        }
+        const paths = Object.entries(files).map(([name, bytes]) => {
+          const path = join(dir, name);
+          writeFileSync(path, bytes);
+          return path;
+        });
+        const python = JSON.parse(
+          execFileSync(
+            UV_SLEAP_IO_PYTHON.cmd,
+            [...UV_SLEAP_IO_PYTHON.args, "-c", PY_CATEGORIES, ...paths],
+            { timeout: 120000, stdio: ["ignore", "pipe", "pipe"] },
+          ).toString(),
+        );
+        for (const path of paths) {
+          if (path.endsWith("stream_v2.slp")) {
+            // The header's catalog comes first, with its metadata. The 2.x
+            // streaming writer writes no category links, so Python adds its own
+            // entry for the box's "adult" string after it.
+            expect([path, python[path].slice(0, 3)]).toEqual([
+              path,
+              WRITTEN.slice(0, 3),
+            ]);
+            continue;
+          }
+          expect([path, python[path]]).toEqual([path, WRITTEN]);
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
       }
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  }, 240000);
+    },
+    240000,
+  );
 });
