@@ -64,7 +64,11 @@ import { setV3Defaults } from "../src/codecs/slp/slp-version.js";
 import type { LegacyPointsOptions } from "../src/codecs/slp/legacy-points.js";
 import { loadSlp, saveSlp, saveSlpSet } from "../src/index.js";
 import { loadSlpMetadata } from "../src/lite.js";
-import { Instance, PredictedInstance } from "../src/model/instance.js";
+import {
+  clonePoint,
+  Instance,
+  PredictedInstance,
+} from "../src/model/instance.js";
 import { Labels } from "../src/model/labels.js";
 import { LabelsSet } from "../src/model/labels-set.js";
 import { LabeledFrame } from "../src/model/labeled-frame.js";
@@ -180,6 +184,8 @@ const skeleton = new Skeleton({ nodes: ["a", "b", "c"], name: "s" });
 function built(
   extra: {
     unlabeled?: boolean;
+    /** A hidden point with coordinates (an occluded estimate). */
+    occluded?: boolean;
     instanceMetadata?: boolean;
     frameMetadata?: boolean;
     boxMetadata?: boolean;
@@ -190,9 +196,15 @@ function built(
     skeleton,
     points: [
       { xy: [1, 2], visible: true, complete: true },
-      { xy: [3, 4], visible: false, complete: false },
+      // Hidden points without coordinates (absent), which the 2.x layout
+      // stores; with coordinates they are occluded estimates, which need 3.0.
       {
-        xy: [5, 6],
+        xy: extra.occluded ? [3, 4] : [Number.NaN, Number.NaN],
+        visible: false,
+        complete: false,
+      },
+      {
+        xy: [Number.NaN, Number.NaN],
         visible: false,
         complete: false,
         ...(extra.unlabeled ? { labeled: false } : {}),
@@ -208,7 +220,12 @@ function built(
     points: [
       { xy: [7, 8], visible: true, complete: false, score: 0.5 },
       { xy: [9, 10], visible: true, complete: false, score: 0.25 },
-      { xy: [11, 12], visible: false, complete: false, score: 0.125 },
+      {
+        xy: [Number.NaN, Number.NaN],
+        visible: false,
+        complete: false,
+        score: 0.125,
+      },
     ],
     ...(extra.instanceMetadata ? { metadata: { pass: 3 } } : {}),
   });
@@ -1235,10 +1252,8 @@ describe("in-place saves", () => {
     const old = frame.instances[k] as Instance;
     frame.instances[k] = new Instance({
       skeleton: old.skeleton,
-      points: old.points.map((p) => ({
-        ...p,
-        xy: [...p.xy] as [number, number],
-      })),
+      // clonePoint, not a spread: points are views whose fields are accessors.
+      points: old.points.map((p) => clonePoint(p)),
       track: old.track,
     });
     expect(await patchInPlace(file, labels, "main thread")).toEqual({
@@ -1596,7 +1611,10 @@ describe("format 3.0 saves read back in Python sleap-io", () => {
         async () => {
           for (const name of [V2, META]) {
             const file = tempCopy(name);
-            const labels = await readSlp(file, KEEP);
+            // The edit hides a point that keeps its coordinates: loaded raw,
+            // a 2.x file's labels keep the 2.x layout (see readSlp's
+            // cleanLegacyPoints and the "auto" rule).
+            const labels = await readSlp(file, KEEP_RAW);
             editValues(labels);
             expect(await patchInPlace(file, labels, where)).toEqual({
               ok: true,

@@ -55,6 +55,7 @@ import {
   checkLegacyPointsOptions,
   cleanLegacyPointTable,
   type LegacyPointsOptions,
+  loadedRawLegacyPoints,
 } from "./legacy-points.js";
 import {
   buildFormat3Summary,
@@ -987,6 +988,8 @@ export async function readFromStreamingFile(
     previewFrames,
   });
   labels.sourceFormat = format3?.sourceFormat ?? null;
+  labels._rawLegacyPoints = loadedRawLegacyPoints(formatId, legacy);
+  labels._sourceFormatId = formatId;
   if (format3) {
     // Unknown columns of the tables this reader reads, kept to write back on
     // a format 3.0 save (the pose tables', and the links').
@@ -1074,6 +1077,7 @@ export async function readFromStreamingFile(
     labels._lazyFrameList = new LazyFrameList(lazyStore);
     labels._lazyDataStore = lazyStore;
     lazyStore.sourceSessionCount = sessions.length;
+    lazyStore.rawLegacyPoints = loadedRawLegacyPoints(formatId, legacy);
   }
   // Sessions are read before the frame store exists; wire the lazy frame
   // resolver now so ref-backed grouping resolves against labels.labeledFrames
