@@ -60,8 +60,23 @@ same file the same way:
 `legacyHidden: "unlabeled"` reads hidden points as not labelled. Both are taken
 by `loadSlp`, `loadSlpSet`, `readSlp`, `readSlpLazy` and `readSlpStreaming`;
 format 3.0 files are never changed. A save after a default load writes the
-cleared coordinates. See "Hidden points in files older than format 3.0" in
-`docs/usage.md`.
+cleared coordinates (`NaN`) in place of the stale ones.
+
+**Hiding a point now changes the layout a default save writes.** A point that
+is hidden but keeps its coordinates (an occluded estimate, for example a node
+an app hides without clearing its position) can only be kept by format 3.0, so
+a save with the default `slpVersion: "auto"` writes format 3.0 for labels
+holding one, with a warning. **SLEAP and sleap-io before 0.10 cannot open
+format 3.0 files.** This includes a 2.x project read with the defaults in which
+the app then hides a point; the in-place save refuses that edit
+(`checkInPlaceWritable` returns `ok: false`, naming the occluded points) so the
+caller does a full save. To keep such a project in the 2.x layout, clear the
+coordinates of the points you hide, or save with `slpVersion: "v2"`, which
+writes the coordinates with a warning (a default load clears them again).
+Labels read with `cleanLegacyPoints: false` keep the 2.x layout: their hidden
+coordinates are the old file's stale positions (`labels.cleanLegacyPoints()`
+cleans them later). See "Hidden points in files older than format 3.0" and
+"Which layout a save writes" in `docs/usage.md`.
 
 ### Load and save Ultralytics YOLO datasets
 

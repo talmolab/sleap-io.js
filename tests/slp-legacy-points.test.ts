@@ -9,7 +9,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, it, expect } from "./bun-test";
+import { afterEach, beforeEach, describe, it, expect, vi } from "./bun-test";
 import { ready, File as H5File } from "h5wasm/node";
 import { readSlp, readSlpLazy } from "../src/codecs/slp/read.js";
 import {
@@ -44,6 +44,16 @@ import {
   SLEAP_IO_REQUIREMENT,
   UV_SLEAP_IO_PYTHON,
 } from "./sleap-io-requirement.js";
+
+// The 2.x saves below hold hidden points with coordinates on purpose, which
+// warn (see slp-occluded-save.test.ts): keep that out of the test output.
+let warn: ReturnType<typeof vi.spyOn>;
+beforeEach(() => {
+  warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+});
+afterEach(() => {
+  warn.mockRestore();
+});
 
 const UNLABELED = 0;
 const OCCLUDED = 1;

@@ -1636,7 +1636,10 @@ describe("labels built in memory with 3.0-only content", () => {
     expect(existsSync(path.join(dir, "second.slp"))).toBe(false);
   });
 
-  it("hidden points that keep their coordinates need no choice", async () => {
+  it("hidden points that keep their coordinates need format 3.0", async () => {
+    // A hidden point with coordinates is an occluded estimate, which only
+    // format 3.0 keeps: readers clear the hidden coordinates of 2.x files by
+    // default. So "auto" writes format 3.0, with a warning (sleap-io #628).
     const points: Point[] = [
       { xy: [1, 2], visible: true, complete: false },
       { xy: [3, 4], visible: false, complete: false },
@@ -1649,23 +1652,16 @@ describe("labels built in memory with 3.0-only content", () => {
       videos: [video],
     });
     const bytes = await saveSlpToBytes(labels);
-    // The 2.x layout stores the coordinates...
-    const raw = await readSlp(bytes, {
-      openVideos: false,
-      h5: { filenameHint: "hidden.slp" },
-      cleanLegacyPoints: false,
-    });
-    expect(raw.labeledFrames[0].instances[0].points[1].xy).toEqual([3, 4]);
-    // ...which a default read clears, as Python sleap-io does: in a file older
-    // than 3.0 they are taken for SLEAP's stale positions.
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0][0])).toContain(
+      "1 occluded point(s) (hidden, with estimated coordinates)",
+    );
     const back = await readSlp(bytes, {
       openVideos: false,
       h5: { filenameHint: "hidden.slp" },
     });
-    expect(
-      back.labeledFrames[0].instances[0].points[1].xy.every(Number.isNaN),
-    ).toBe(true);
-    expect(warn).not.toHaveBeenCalled();
+    expect(back.sourceFormat?.formatId).toBe(3);
+    expect(back.labeledFrames[0].instances[0].points[1].xy).toEqual([3, 4]);
   });
 });
 

@@ -395,12 +395,21 @@ compound table is legacy, a group of columns is not), as in Python.
 
 A point that is hidden but has an estimated position (occluded) is only kept
 by format 3.0: saved in the 2.x layout, it reads back as absent by default, in
-this library and in Python.
+this library and in Python. So a default save writes format 3.0 for labels
+holding one (see "Which layout a save writes"), except labels loaded raw from
+an old file, which stay in the 2.x layout.
 
 ```ts
 const raw = await loadSlp("old.slp", { cleanLegacyPoints: false });
 const asUnlabeled = await loadSlp("old.slp", { legacyHidden: "unlabeled" });
 ```
+
+Labels read raw can be cleaned later, in memory, with
+`labels.cleanLegacyPoints()` (or `cleanLegacyPoints("unlabeled")`), which
+returns the number of points changed, as Python's `Labels.clean_legacy_points`.
+It does nothing unless `labels.sourceFormatId`, the `format_id` of the file
+the labels came from (or were last saved to), is below 3.0. For lazy labels it
+cleans the store's tables, so frames read before keep their points.
 
 ### Format 3.0 files, and formats this version cannot read
 
@@ -482,13 +491,32 @@ Any other value throws a `TypeError` before anything is written. With
    this. Labels since saved in the 2.x layout no longer count as loaded from
    3.0;
 5. the labels hold something only format 3.0 can store: points marked as not
-   labelled, metadata on instances, frames or bounding boxes, or unknown
-   columns kept from a newer file. The save then warns once
-   (`console.warn`), naming the content and the option.
+   labelled, occluded estimates (hidden points with coordinates, see below),
+   metadata on instances, frames or bounding boxes, or unknown columns kept
+   from a newer file. The save then warns once (`console.warn`), naming the
+   content and the option.
 
-Otherwise it writes the 2.x layout, exactly as earlier versions did. Hidden
-points that keep their coordinates need no format 3.0: the 2.x layout has
-always stored them.
+Otherwise it writes the 2.x layout, exactly as earlier versions did.
+
+Occluded estimates: the 2.x layout stores the coordinates of a hidden point,
+but every reader (here and in Python sleap-io 0.10) clears them on a default
+load of a 2.x file, taking them for SLEAP's stale positions. So, as in Python
+sleap-io, a hidden point with coordinates counts as content only format 3.0
+keeps, with one exception: labels loaded from a file older than 3.0 with
+`cleanLegacyPoints: false` hold that file's stale positions, and a save keeps
+the 2.x layout for them (also after `copy()`, `extract()` and
+`materialize()`, until they are saved once in format 3.0; a 2.x save keeps
+it). The exception belongs to the labels, not to points: every hidden
+coordinate in them counts as stale, also one set after loading, and labels
+merged into them stay exempt, and labels with no frames take the exception
+on when raw legacy labels are merged into them; new labels built from their
+frames, and labels with frames they are merged into, are not exempt. An explicit
+`slpVersion: "v2"` writes the coordinates and warns that a default load
+clears them; it does not refuse. Labels with no frames that raw legacy labels
+are merged into take on their exception (and `sourceFormatId`), as in
+Python, also when they were themselves read from a 3.0 file and emptied
+(they then count as read from the old file); estimates merged into them
+later count as stale positions too.
 
 A save remembers the layout it wrote, whatever its target: after
 `saveSlp(labels, "share.slp", { slpVersion: "v2" })`, the next default save of
@@ -515,6 +543,13 @@ before writing them, and names what would be lost. In format 3.0 it writes the
 links and embeddings, so only identities and sessions missing from the header
 are refused there. Save such labels with `saveSlp` or `saveSlpToBytes`, which
 keep everything.
+
+The streaming writer's layout is decided when it opens, from its header. A 2.x
+writer writes occluded estimates (hidden points with coordinates) appended
+later with `appendStore` or `appendFrames`, warning once per append that a
+default load clears them; open the writer with `slpVersion: "v3"` to keep
+them. Stores read raw from a file older than 3.0 (`cleanLegacyPoints: false`)
+don't warn: their hidden coordinates are stale positions.
 
 Files written together share one layout: `saveSlpSet` and
 `saveSlpMergedFromStores` decide once for all of them (format 3.0 if any needs
@@ -686,6 +721,15 @@ checked. Only h5py's booleans are written this way; a table with another
 HDF5 enum is sent to a full save. An in-place save writes back the NaN
 tracking scores of instances read from the file with one (the 2.x readers
 read them as 0), matched by instance, not by row.
+
+Labels read from a 2.x file with the defaults in which a point is then hidden
+but keeps its coordinates (an occluded estimate) need format 3.0 (see "Which
+layout a save writes"), so `buildLabelTableUpdate` builds a 3.0 update and
+`checkInPlaceWritable` refuses it for the 2.x file, naming the occluded points
+as the reason: do a full save (format 3.0, which SLEAP and sleap-io < 0.10
+can't open), clear the hidden point's coordinates, or pass
+`slpVersion: "v2"`. Labels read with `cleanLegacyPoints: false` keep the 2.x
+layout and patch in place.
 
 **If an in-place write throws, the file may be partly written: the caller
 must then do a full save to the same target.** `checkInPlaceWritable` and the
