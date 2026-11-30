@@ -278,8 +278,7 @@ export class Labels {
    *
    * @param legacyHidden `"absent"` (default) or `"unlabeled"`.
    * @returns The number of points changed. For lazy labels the store's point
-   *   tables are cleaned: frames read afterwards are cleaned, frames read
-   *   before keep their points.
+   *   tables are cleaned, and so are the frames already read from them.
    * @throws {TypeError} If `legacyHidden` is not `"absent"` or `"unlabeled"`.
    */
   cleanLegacyPoints(legacyHidden: LegacyHidden = "absent"): number {
@@ -295,6 +294,20 @@ export class Labels {
       for (const key of ["pointsData", "predPointsData"] as const) {
         changed += countLegacyCleanup(store[key], unlabeled);
         store[key] = cleanLegacyPointTable(store[key], { clean: true, hidden });
+      }
+      // Frames already materialized are the same rows: clean them too (they
+      // are counted above), or a later materialize() would bring back their
+      // stale positions as occluded estimates.
+      const frames = this._lazyFrameList;
+      if (frames) {
+        for (const frame of [
+          ...frames._cachedFrames(),
+          ...frames._supplementary,
+        ]) {
+          for (const inst of frame.instances) {
+            cleanInstanceLegacyPoints(inst, unlabeled);
+          }
+        }
       }
       return changed;
     }
@@ -2152,6 +2165,17 @@ export class Labels {
     } = {},
   ): Promise<MergeResult> {
     // ----- §6.2 coercion (BEFORE the try: throws PROPAGATE) -----------------
+    // Labels with no frames yet take on the mark of labels loaded raw from an
+    // old file (see `sourceFormatId`) when those are merged in, so the stale
+    // hidden positions they then hold aren't saved as occluded estimates, as
+    // Python sleap-io's `merge` does.
+    const otherSource = other._sourceFormatId;
+    const adoptRawLegacy =
+      this.labeledFrames.length === 0 &&
+      !this._lazyFrameList &&
+      other._rawLegacyPoints &&
+      otherSource !== null &&
+      otherSource < 3.0;
     const skeletonMatcher = coerceSkeletonMatcher(opts.skeleton);
     const videoMatcher = coerceVideoMatcher(opts.video);
     const trackMatcher = coerceTrackMatcher(opts.track);
@@ -2533,6 +2557,10 @@ export class Labels {
 
     // Mutations occurred above (videos/tracks/skeletons/frames/suggestions).
     this._invalidateIndices();
+    if (adoptRawLegacy) {
+      this._sourceFormatId = otherSource;
+      this._rawLegacyPoints = true;
+    }
 
     // ----- §6.11 final tail (OUTSIDE try, always runs) --------------------
     progressCallback?.(total, total, "Merge complete");

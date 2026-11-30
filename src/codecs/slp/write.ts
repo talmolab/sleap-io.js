@@ -463,9 +463,10 @@ interface LegacyLosses {
   /**
    * Occluded estimates (hidden points with coordinates) that only format 3.0
    * keeps; 0 for labels loaded raw from a file older than 3.0 (see
-   * {@link countsOccludedPoints}).
+   * {@link countsOccludedPoints}). Counted on first call, only when the
+   * layout decision or a 2.x write needs it.
    */
-  occluded: number;
+  occluded: () => number;
 }
 
 // ---- Occluded estimates (sleap-io #628) ------------------------------------
@@ -476,6 +477,19 @@ interface LegacyLosses {
 // writes format 3.0 for labels holding one, and a 2.x save warns
 // ({@link warnOccludedInLegacyLayout}). The two rules are kept in the two
 // functions below so they can follow Python's if it changes.
+
+/** A function's value, computed on its first call. */
+function once<T>(compute: () => T): () => T {
+  let done = false;
+  let value: T;
+  return () => {
+    if (!done) {
+      value = compute();
+      done = true;
+    }
+    return value;
+  };
+}
 
 /**
  * Whether the occluded estimates of a set of labels count as content only
@@ -560,8 +574,7 @@ function framesLegacyLosses(
   staticRois: Iterable<object> = [],
   rawLegacyPoints = false,
 ): LegacyLosses {
-  const countOccluded = countsOccludedPoints(rawLegacyPoints);
-  let occluded = 0;
+  const instances: Array<Instance | PredictedInstance> = [];
   let viewOnly: SlpSourceFormat | null = null;
   let keep = false;
   let unlabeledEdit = 0;
@@ -581,7 +594,7 @@ function framesLegacyLosses(
     if (ownContent(markOf(frame))) ownFrames.push(frame);
     for (const inst of frame.instances) {
       const mark = markOf(inst);
-      if (countOccluded) occluded += countOccludedInstance(inst);
+      instances.push(inst);
       if (mark?.access === "edit") unlabeledEdit += inst.nUnlabeled;
       else if (ownContent(mark)) {
         unlabeledOwn += inst.nUnlabeled;
@@ -610,7 +623,11 @@ function framesLegacyLosses(
       ["bboxes", metadataKeysOf(ownBoxes)],
     ]),
     keep,
-    occluded,
+    occluded: once(() =>
+      countsOccludedPoints(rawLegacyPoints)
+        ? instances.reduce((n, inst) => n + countOccludedInstance(inst), 0)
+        : 0,
+    ),
   };
 }
 
@@ -686,10 +703,12 @@ function storeLegacyLosses(store: LazyDataStore): LegacyLosses {
       ["bboxes", metadataKeysOf(ownBoxes)],
     ]),
     keep,
-    occluded: countsOccludedPoints(store.rawLegacyPoints)
-      ? countOccludedColumns(store.pointsData) +
-        countOccludedColumns(store.predPointsData)
-      : 0,
+    occluded: once(() =>
+      countsOccludedPoints(store.rawLegacyPoints)
+        ? countOccludedColumns(store.pointsData) +
+          countOccludedColumns(store.predPointsData)
+        : 0,
+    ),
   };
 }
 
@@ -748,7 +767,7 @@ function enforceLegacyLayout(
         `2.x layout and was not saved (${named}).`,
     );
   }
-  warnOccludedInLegacyLayout(losses.occluded);
+  warnOccludedInLegacyLayout(losses.occluded());
 }
 
 /**
@@ -829,7 +848,7 @@ interface LayoutFacts {
   /** Some content was loaded from a 3.0 file to be kept in format 3.0. */
   keep: boolean;
   /** What only format 3.0 can store, outside content loaded for editing. */
-  reasons: string[];
+  reasons: () => string[];
 }
 
 /** Describe what in `losses` only format 3.0 can store. */
@@ -841,11 +860,7 @@ function contentReasons(
   if (losses.unlabeledOwn > 0) {
     reasons.push(`${losses.unlabeledOwn} point(s) marked as not labelled`);
   }
-  if (losses.occluded > 0) {
-    reasons.push(
-      `${losses.occluded} occluded point(s) (hidden, with estimated coordinates)`,
-    );
-  }
+  const occludedAt = reasons.length;
   if (losses.metadataKeys.length > 0) {
     const named = losses.metadataKeys
       .map(([table, keys]) => `${table}: ${keys.join(", ")}`)
@@ -856,6 +871,18 @@ function contentReasons(
     reasons.push(
       `unknown columns kept from a newer file (${carriedTables.join(", ")})`,
     );
+  }
+  // Occluded estimates are counted only when nothing else already needs
+  // format 3.0 (the scan visits every point).
+  if (reasons.length === 0) {
+    const occluded = losses.occluded();
+    if (occluded > 0) {
+      reasons.splice(
+        occludedAt,
+        0,
+        `${occluded} occluded point(s) (hidden, with estimated coordinates)`,
+      );
+    }
   }
   return reasons;
 }
@@ -889,7 +916,7 @@ function labelsLayoutFacts(labels: Labels): LayoutFacts {
     remembered: labels._slpLayout ?? null,
     editChoice: access === "edit",
     keep: access === "keep" || losses.keep || sessionsKeep(labels.sessions),
-    reasons: contentReasons(losses, carried),
+    reasons: () => contentReasons(losses, carried),
   };
 }
 
@@ -927,7 +954,7 @@ function storeLayoutFacts(store: LazyDataStore): LayoutFacts {
     remembered: null,
     editChoice: store.sourceFormat?.access === "edit",
     keep: losses.keep,
-    reasons: contentReasons(losses, storeCarriedTables(store)),
+    reasons: () => contentReasons(losses, storeCarriedTables(store)),
   };
 }
 
@@ -938,7 +965,7 @@ function framesLayoutFacts(frames: Iterable<LabeledFrame>): LayoutFacts {
     remembered: null,
     editChoice: false,
     keep: losses.keep,
-    reasons: contentReasons(losses, []),
+    reasons: () => contentReasons(losses, []),
   };
 }
 
@@ -987,7 +1014,7 @@ function decideLayout(
   const reasons: string[] = [];
   facts.forEach((f, i) => {
     if (kinds[i] === "edit") return;
-    for (const reason of f.reasons) {
+    for (const reason of f.reasons()) {
       if (!reasons.includes(reason)) reasons.push(reason);
     }
   });
@@ -997,8 +1024,8 @@ function decideLayout(
       "Saving in SLP format 3.0, which SLEAP and sleap-io < 0.10 cannot open, " +
         `because the 2.x layout cannot store: ${reasons.join("; ")}. Pass ` +
         'slpVersion: "v3" to choose format 3.0 without this warning, or ' +
-        'slpVersion: "v2" to write the 2.x layout, which drops that content ' +
-        "or refuses it.",
+        'slpVersion: "v2" to write the 2.x layout, which drops, refuses or ' +
+        "warns about that content.",
     );
   }
   return "v3";
@@ -3078,7 +3105,7 @@ export async function openSlpWriter(
         keep:
           sourceFormat?.access === "keep" ||
           sessionsKeep(header.sessions ?? []),
-        reasons: [],
+        reasons: () => [],
       },
     ],
     options?.slpVersion,
@@ -5616,6 +5643,12 @@ export interface LabelTableUpdate {
    * column.
    */
   layout?: SlpLayout;
+  /**
+   * Why `"auto"` chose format 3.0 for the update, when the labels' content
+   * decided it (for example occluded points): named by
+   * {@link checkInPlaceWritable} when a 2.x file can't take the update.
+   */
+  layoutReasons?: string[];
   /** Format 3.0: the record metadata of `/instances` and `/frames`. */
   metadata?: {
     instances: Record<string, MetadataColumn>;
@@ -5737,7 +5770,12 @@ export function buildLabelTableUpdate(
   const layout = resolveSlpVersion(labels, checkSlpVersion(opts?.slpVersion), {
     warn: false,
   });
-  if (layout === "v3") return buildLabelTableUpdateV3(labels, opts);
+  if (layout === "v3") {
+    const update = buildLabelTableUpdateV3(labels, opts);
+    const reasons = labelsLayoutFacts(labels).reasons();
+    if (reasons.length > 0) update.layoutReasons = reasons;
+    return update;
+  }
   enforceLegacyLayout(
     framesLegacyLosses(
       labels.labeledFrames,
@@ -6161,7 +6199,12 @@ function checkTablesWritable(
       if (!od || od.layout !== "columns") {
         return {
           ok: false,
-          reason: `table "${name}" is ${od ? "in the SLP 2.x layout" : "absent"} on disk but the update is in format 3.0 — re-save the whole file instead`,
+          reason:
+            `table "${name}" is ${od ? "in the SLP 2.x layout" : "absent"} on disk but the update is in format 3.0` +
+            (update.layoutReasons?.length
+              ? ` (the labels hold what only format 3.0 stores: ${update.layoutReasons.join("; ")})`
+              : "") +
+            " — re-save the whole file instead",
         };
       }
       if (table.rows.length !== od.rows) {

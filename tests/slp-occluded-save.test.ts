@@ -22,6 +22,10 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "./bun-test";
 import { readSlp, readSlpLazy } from "../src/codecs/slp/read.js";
 import { readFromStreamingFile } from "../src/codecs/slp/read-streaming.js";
 import {
+  buildExpectedSidecars,
+  buildLabelTableUpdate,
+  checkInPlaceWritable,
+  onDiskTablesFromFile,
   openSlpWriter,
   resolveSlpVersion,
   saveSlpToBytes,
@@ -334,11 +338,21 @@ describe("labels loaded raw from a file older than 3.0", () => {
     await raw.merge(occludedLabels());
     expect(raw._rawLegacyPoints).toBe(true);
     expect(resolveSlpVersion(raw, "auto", { warn: false })).toBe("v2");
-    // Raw legacy labels merged into fresh labels: the target has no flag.
+    // Raw legacy labels merged into labels with no frames: the target takes
+    // their flag and source, as in Python, so a save keeps the 2.x layout.
     const fresh = new Labels();
     await fresh.merge(await readSlp(slpPath(LEGACY), RAW));
-    expect(fresh._rawLegacyPoints).toBe(false);
-    expect(resolveSlpVersion(fresh, "auto", { warn: false })).toBe("v3");
+    expect(fresh._rawLegacyPoints).toBe(true);
+    expect(fresh.sourceFormatId).toBeCloseTo(1.4);
+    expect(resolveSlpVersion(fresh, "auto", { warn: false })).toBe("v2");
+    const saved = await saveSlpToBytes(fresh);
+    expect(await storedFormatId(saved)).toBeLessThan(3);
+    expect(warnings()).toEqual([]);
+    // A target that already has frames keeps its own (no) flag.
+    const busy = occludedLabels();
+    await busy.merge(await readSlp(slpPath(LEGACY), RAW));
+    expect(busy._rawLegacyPoints).toBe(false);
+    expect(busy.sourceFormatId).toBeNull();
     // Labels built from the frames of raw legacy labels don't carry it.
     const rebuilt = new Labels({
       labeledFrames: (await readSlp(slpPath(LEGACY), RAW)).labeledFrames,
@@ -346,11 +360,76 @@ describe("labels loaded raw from a file older than 3.0", () => {
     expect(resolveSlpVersion(rebuilt, "auto", { warn: false })).toBe("v3");
   });
 
+  it("a lazy clean-up also cleans the frames already read", async () => {
+    const labels = await readSlpLazy(slpPath(LEGACY), RAW);
+    // A frame shown before the clean-up.
+    const shown = labels.frameAt(0);
+    if (!shown) throw new Error("no frame");
+    expect(state(shown.instances[0].points[1])).toBe(OCCLUDED);
+    expect(labels.cleanLegacyPoints()).toBe(5);
+    expect(state(shown.instances[0].points[1])).toBe(ABSENT);
+    labels.materialize();
+    expect(labels.labeledFrames[0]).toBe(shown);
+    // No stale position comes back as an estimate.
+    expect(resolveSlpVersion(labels, "auto", { warn: false })).toBe("v2");
+    await saveSlpToBytes(labels);
+    expect(warnings()).toEqual([]);
+  });
+
   it("a 2.x save keeps the flag", async () => {
     const labels = await readSlp(slpPath(LEGACY), RAW);
     await saveSlpToBytes(labels, { slpVersion: "v2" });
     expect(labels._rawLegacyPoints).toBe(true);
     expect(warnings()).toEqual([]);
+  });
+
+  it("an in-place save of default-loaded 2.x labels with a hidden point refuses, naming why", async () => {
+    await ready;
+    const {
+      mkdtempSync: mk,
+      rmSync: rm,
+      writeFileSync: wr,
+    } = await import("node:fs");
+    const dir = mk(join(tmpdir(), "occluded-inplace-"));
+    const file = join(dir, "legacy.slp");
+    wr(file, slpBytes(LEGACY));
+    try {
+      const labels = await readSlp(file, { openVideos: false });
+      // Hide a visible point: an occluded estimate.
+      labels.labeledFrames[1].instances[0].points[0].visible = false;
+      const update = buildLabelTableUpdate(labels);
+      expect(update.layout).toBe("v3");
+      const h5 = new H5File(file, "r");
+      try {
+        const sidecars = buildExpectedSidecars(labels);
+        const gate = checkInPlaceWritable(update, onDiskTablesFromFile(h5), {
+          onDisk: sidecars,
+          expected: sidecars,
+        });
+        expect(gate.ok).toBe(false);
+        expect((gate as { reason: string }).reason).toContain(
+          "1 occluded point(s) (hidden, with estimated coordinates)",
+        );
+      } finally {
+        h5.close();
+      }
+    } finally {
+      rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("frames appended to a 2.x streaming writer warn about estimates", async () => {
+    const labels = occludedLabels();
+    const writer = await openSlpWriter(
+      { skeletons: labels.skeletons, videos: labels.videos, tracks: [] },
+      { slpVersion: "v2" },
+    );
+    try {
+      writer.appendFrames(labels.labeledFrames);
+    } finally {
+      writer.close();
+    }
+    expect(warnings().filter((w) => w.includes(V2_WARNING))).toHaveLength(1);
   });
 
   it("keep the 2.x layout through the streaming writer's appendStore", async () => {
@@ -513,6 +592,33 @@ describe("Labels.cleanLegacyPoints", () => {
 const LIVE_REQUIRED = /release\/0\.10|[=~<>]=?\s*0\.10/.test(
   SLEAP_IO_REQUIREMENT,
 );
+/**
+ * Whether the sleap-io under test has the rule, judged by what it does: a
+ * default save of an occluded point writes format 3.0. Prints False when it
+ * writes the 2.x layout, or can't build or save the labels.
+ */
+const PY_PROBE = `
+import os, tempfile, warnings
+try:
+    import h5py
+    import numpy as np
+    import sleap_io as sio
+    sk = sio.Skeleton(nodes=["a", "b"])
+    inst = sio.Instance.from_numpy(np.array([[1, 2], [3, 4]], float), skeleton=sk)
+    inst.points["visible"][1] = False
+    video = sio.Video(filename="probe.mp4", open_backend=False)
+    labels = sio.Labels([sio.LabeledFrame(video=video, frame_idx=0, instances=[inst])],
+                        videos=[video], skeletons=[sk])
+    path = os.path.join(tempfile.mkdtemp(), "probe.slp")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        sio.save_slp(labels, path)
+    with h5py.File(path, "r") as f:
+        print(float(f["metadata"].attrs["format_id"]) >= 3.0)
+except Exception:
+    print(False)
+`;
+
 const PROBE = ((): { ran: boolean; has: boolean; error?: string } => {
   if (process.env.SLEAP_IO_SKIP_PYTHON_TESTS === "1" && !LIVE_REQUIRED) {
     return { ran: false, has: false };
@@ -520,11 +626,7 @@ const PROBE = ((): { ran: boolean; has: boolean; error?: string } => {
   try {
     const out = execFileSync(
       UV_SLEAP_IO_PYTHON.cmd,
-      [
-        ...UV_SLEAP_IO_PYTHON.args,
-        "-c",
-        "import sleap_io.io.slp as s; print(hasattr(s, '_count_occluded_points'))",
-      ],
+      [...UV_SLEAP_IO_PYTHON.args, "-c", PY_PROBE],
       { timeout: 300000, stdio: "pipe" },
     );
     return { ran: true, has: out.toString().trim() === "True" };
