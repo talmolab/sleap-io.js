@@ -16448,6 +16448,26 @@ function checkLegacyPointsOptions(options) {
 function isLegacyPointTable(table) {
   return !!table && !isColumnarTable(table) && Object.keys(table).includes("x");
 }
+function needsCleanup(x, y, visible, unlabeled, located) {
+  const n = x.length;
+  if (ArrayBuffer.isView(x) && ArrayBuffer.isView(y) && ArrayBuffer.isView(visible) && !(x instanceof BigInt64Array || x instanceof BigUint64Array) && !(y instanceof BigInt64Array || y instanceof BigUint64Array) && !(visible instanceof BigInt64Array || visible instanceof BigUint64Array)) {
+    const xs = x;
+    const ys = y;
+    const vs = visible;
+    for (let i = 0; i < n; i += 1) {
+      const xi = xs[i];
+      const yi = ys[i];
+      const here = !Number.isNaN(xi) && !Number.isNaN(yi);
+      if (vs[i] !== 0 ? !here : unlabeled || here) return true;
+    }
+    return false;
+  }
+  for (let i = 0; i < n; i += 1) {
+    const shown = !!Number(visible[i]);
+    if (shown ? !located(i) : unlabeled || located(i)) return true;
+  }
+  return false;
+}
 function copyColumn(column) {
   const sliceable = column;
   return typeof sliceable.slice === "function" ? sliceable.slice() : Array.from(column);
@@ -16460,12 +16480,7 @@ function cleanLegacyPointTable(table, choice) {
   const n = x.length;
   const unlabeled = choice.hidden === "unlabeled";
   const located = (i) => !Number.isNaN(Number(x[i])) && !Number.isNaN(Number(y[i]));
-  let changes = false;
-  for (let i = 0; i < n && !changes; i += 1) {
-    const shown = !!Number(visible[i]);
-    if (shown ? !located(i) : unlabeled || located(i)) changes = true;
-  }
-  if (!changes) return table;
+  if (!needsCleanup(x, y, visible, unlabeled, located)) return table;
   const outX = copyColumn(x);
   const outY = copyColumn(y);
   const outVisible = copyColumn(visible);
