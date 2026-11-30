@@ -1,4 +1,4 @@
-import { bb as VideoBackend, bq as RangeSource$1, ba as GetFrameOptions, b9 as VideoFrame, L as Labels, V as Video, S as Skeleton, T as Track, ap as SuggestionFrame, ay as Identity, au as RecordingSession, aC as LazyDataStore, e as LabeledFrame, Z as FsResolver, bh as CropRect, bp as Fill, bi as FlatPoints, bj as PointPairs, b6 as UserLabelImage, f as LabelsSet, aG as Geometry, R as ROI, I as Instance, h as SegmentationMask, P as PredictedInstance, g as LabelImage, B as BoundingBox } from './format-check-hF6EvQNJ.js';
+import { bw as VideoBackend, bL as RangeSource$1, bv as GetFrameOptions, bu as VideoFrame, k as SlpSourceFormat, bM as MetadataColumn, l as Labels, V as Video, S as Skeleton, T as Track, aB as SuggestionFrame, aT as Identity, aP as RecordingSession, aX as LazyDataStore, m as LabeledFrame, bN as MetadataKind, a9 as FsResolver, bC as CropRect, bK as Fill, bD as FlatPoints, bE as PointPairs, br as UserLabelImage, j as Format3Option, n as LabelsSet, a$ as Geometry, R as ROI, I as Instance, q as SegmentationMask, o as PredictedInstance, p as LabelImage, B as BoundingBox } from './dictionary-FIfuqV1V.js';
 import { CustomVideoDecoder, EncodedPacket } from 'mediabunny';
 
 /**
@@ -744,6 +744,93 @@ interface H5WorkerResponse {
 }
 
 /**
+ * Preview frame embedding option for SLP writers:
+ * - `"auto"` (default): preserve already-attached preview frames, skip
+ *   embedded `.pkg.slp` saves, or capture 1 frame if a non-embedded video
+ *   backend is already attached and readable.
+ * - `true`: capture 1 preview frame (best-effort; never fails a save).
+ * - `false` or `0`: omit the `/preview` group completely.
+ * - positive integer `N`: store up to `N` preview frames.
+ */
+type PreviewOption = "auto" | boolean | number;
+
+/**
+ * The layout an SLP save writes, and the process-wide switch for it.
+ *
+ * sleap-io.js reads both SLP layouts: the 2.x layout (compound pose tables,
+ * which SLEAP and sleap-io < 0.10 open) and format 3.0 (every table a group of
+ * columns, Python sleap-io 0.10). Every SLP writer takes a `slpVersion`
+ * option:
+ *
+ * - `"auto"` (the default) writes the 2.x layout unless the labels need format
+ *   3.0 (see `resolveSlpVersion` in `write.ts` for the rule);
+ * - `"v2"` always writes the 2.x layout;
+ * - `"v3"` always writes format 3.0.
+ *
+ * The switch ({@link setV3Defaults}, or in Node the environment variable
+ * `SLEAP_IO_V3_DEFAULTS=1`) makes `"auto"` write format 3.0 for the whole
+ * process, as Python sleap-io's `set_v3_defaults`. Explicit options win over
+ * it.
+ *
+ * This module has no HDF5 dependency.
+ */
+/** The `slpVersion` option of every SLP writer. */
+type SlpVersion = "auto" | "v2" | "v3";
+/** The layout a save writes, once `"auto"` is decided. */
+type SlpLayout = "v2" | "v3";
+/** The environment variable that turns on the format 3.0 defaults (Node). */
+declare const V3_DEFAULTS_ENV = "SLEAP_IO_V3_DEFAULTS";
+/**
+ * Turn the format 3.0 defaults on or off for this process: with them on, every
+ * save with `slpVersion: "auto"` writes format 3.0. Explicit options win.
+ *
+ * @param enabled `true` to turn them on, `false` to turn them off, `null` to
+ *   defer to the environment variable `SLEAP_IO_V3_DEFAULTS` again (Node).
+ * @throws {TypeError} If `enabled` is not `true`, `false` or `null`.
+ */
+declare function setV3Defaults(enabled: boolean | null): void;
+/**
+ * Whether the format 3.0 defaults are on for this process: the value set with
+ * {@link setV3Defaults}, or else, in Node, whether `SLEAP_IO_V3_DEFAULTS` is
+ * `1`, `true`, `yes` or `on` (in any case).
+ */
+declare function getV3Defaults(): boolean;
+
+/**
+ * The image format embedded frames are stored in (`imageFormat` /
+ * `imageQuality` of the SLP writers), as Python sleap-io's `image_format` /
+ * `image_quality`: option checks, and turning one frame into the bytes stored
+ * for it.
+ *
+ * With an explicit format, a frame already encoded in that format that needs
+ * no red/blue swap is stored verbatim (image files, or encoded bytes a backend
+ * returns); everything else is decoded to RGB and encoded in the format.
+ * Without one, the writers keep the format they always used (see
+ * `planEmbedding`).
+ *
+ * @module
+ */
+
+/** Formats new embeds can be stored in. `"jpeg"` is accepted as `"jpg"`. */
+type EmbedImageFormat = "png" | "jpg";
+/** The stored names {@link checkEmbedImageFormat} accepts. */
+declare const EMBED_IMAGE_FORMATS: readonly EmbedImageFormat[];
+/**
+ * Check and normalize the `imageFormat` / `imageQuality` options, as Python
+ * sleap-io's `_check_embed_image_format`.
+ *
+ * @param imageFormat - `undefined`/`null` (the writers' default), `"png"`,
+ *   `"jpg"` or `"jpeg"`, in any case.
+ * @param imageQuality - `undefined`/`null` for the encoder default, a JPEG
+ *   quality (0-100) with `"jpg"` or a PNG compression level (0-9) with
+ *   `"png"`.
+ * @returns `"png"`, `"jpg"`, or `null` when no format was given.
+ * @throws Error If the format is not one of {@link EMBED_IMAGE_FORMATS}, or
+ *   the quality is given without an explicit format or out of its range.
+ */
+declare function checkEmbedImageFormat(imageFormat: string | null | undefined, imageQuality?: number | null): EmbedImageFormat | null;
+
+/**
  * Which frame images `saveSlp` / `saveSlpToBytes` embed, as Python sleap-io's
  * `embed`: `true`/`"all"` (all labeled frames and suggestions), `"user"`,
  * `"suggestions"`, `"user+suggestions"`, `"source"` (no images; restore the
@@ -778,7 +865,103 @@ type SlpWriteOptions = {
      * {@link ExportCancelled}, as Python's `progress_callback`.
      */
     onProgress?: (current: number, total: number, message?: string) => unknown;
+    /**
+     * Image format to store embedded frames in: `"png"` (lossless) or
+     * `"jpg"` (lossy, smaller and faster to decode; `"jpeg"` is accepted and
+     * stored as `"jpg"`), as Python sleap-io's `image_format`. With a format,
+     * frames already encoded in it (image files, encoded bytes a backend
+     * returns that need no red/blue swap, or an already-embedded video's
+     * stored images) are stored verbatim and every other frame is decoded and encoded
+     * in it, so an already-embedded video stored in another format is
+     * converted; a grayscale video's frames are stored with one channel.
+     * Unlike Python, a conversion keeps all of the video's stored images
+     * (Python keeps only the frames `embed` selects), and a save without
+     * `embed` converts too (Python's `embed=False` writes no images). When
+     * omitted, frames are stored as before: new frames as PNG, except encoded
+     * bytes a backend returns, which are kept as they are (color bytes stored
+     * BGR are re-encoded as RGB PNGs), and already-embedded images copied as
+     * they are.
+     */
+    imageFormat?: EmbedImageFormat | "jpeg";
+    /**
+     * Encoder setting for frames encoded with {@link imageFormat}: JPEG quality
+     * (0-100, default 95) for `"jpg"`, or PNG compression level (0-9) for
+     * `"png"`. Needs an explicit `imageFormat`. Frames stored verbatim keep
+     * their bytes. (The streaming writer's worker compresses PNGs with the
+     * platform's zlib, whose level can't be set: there 0 stores them
+     * uncompressed and any other level uses its default.)
+     */
+    imageQuality?: number | null;
+    /**
+     * How the 2.x layout saves unlabelled points (`labeled` and `visible` both
+     * false), which it cannot store; see {@link UnlabeledAs}. Ignored when
+     * format 3.0 is written, which stores them.
+     * Decided record by record: points of instances loaded from a format 3.0
+     * file with `format3: "edit"` (wherever they have been merged or copied
+     * since) are written as absent unless this is `"error"`; points of any other
+     * instance are refused unless this is `"absent"`. Records loaded with
+     * `format3: "view"` are never written.
+     */
+    unlabeledAs?: UnlabeledAs;
+    /**
+     * The layout to write: `"auto"` (the default) writes the SLP 2.x layout that
+     * SLEAP and sleap-io < 0.10 open, unless the labels need format 3.0 (see
+     * {@link resolveSlpVersion}); `"v2"` always writes the 2.x layout, with
+     * `unlabeledAs` and dropping metadata with a warning; `"v3"` always writes
+     * format 3.0, which stores everything (`unlabeledAs` is ignored).
+     */
+    slpVersion?: SlpVersion;
+    /**
+     * Whether to embed lightweight downscaled JPEG preview frame(s) in the
+     * optional `/preview` HDF5 group for fast out-of-band previews when videos
+     * are external/linked. One of `"auto"` (default: preserve attached previews,
+     * skip embedded `.pkg.slp` saves, or capture 1 frame from an already-open
+     * non-embedded backend), `true` (capture 1 frame), `false` / `0` (omit
+     * `/preview`), or a positive integer frame count.
+     */
+    preview?: PreviewOption;
 };
+/**
+ * How a writer of the 2.x layout handles unlabelled points, as Python
+ * sleap-io's `unlabeled_as`: `"error"` throws before anything is written,
+ * naming the count; `"absent"` writes them as hidden points with no location
+ * (labelled, not visible, NaN coordinates), which is how a 2.x reader will
+ * read them back.
+ */
+type UnlabeledAs = "error" | "absent";
+/**
+ * Decide the SLP layout of a save: `"v2"` (the 2.x layout) or `"v3"` (format
+ * 3.0), as every SLP writer does before it writes anything.
+ *
+ * With `slpVersion: "auto"` (the default of every writer), the layout is:
+ *
+ * 1. the layout the labels were last saved in, when that was format 3.0;
+ * 2. the 2.x layout for labels loaded from a 3.0 file with `format3: "edit"`
+ *    (the caller chose to save that layout and drop what it cannot store);
+ * 3. format 3.0 when the format 3.0 defaults are on ({@link setV3Defaults});
+ * 4. format 3.0 when the labels, or any of their records, were loaded from a
+ *    3.0 file without `"edit"`, so a file never changes layout silently
+ *    (copies, extracts and materialized labels keep this) — unless the labels
+ *    were since saved in the 2.x layout;
+ * 5. format 3.0 when the labels hold what only format 3.0 can store: points
+ *    marked as not labelled, metadata on instances, frames or bounding boxes,
+ *    or unknown columns kept from a newer file. This warns once
+ *    (`console.warn`), naming the content;
+ * 6. the 2.x layout otherwise.
+ *
+ * Several files written together share one layout: format 3.0 if any of them
+ * needs it. Pass all their labels to decide them together.
+ *
+ * @param labels The labels of one file, or of every file written together.
+ * @param slpVersion `"auto"`, `"v2"` or `"v3"`; `"v2"` and `"v3"` are
+ *   returned as they are.
+ * @param options.warn Warn when `"auto"` picks format 3.0 because of content
+ *   (default `true`).
+ * @throws {TypeError} If `slpVersion` is not one of the three values.
+ */
+declare function resolveSlpVersion(labels: Labels | Iterable<Labels>, slpVersion?: SlpVersion, options?: {
+    warn?: boolean;
+}): SlpLayout;
 /** Static header (everything except the pose frames) for {@link openSlpWriter}. */
 interface SlpWriteHeader {
     skeletons: Skeleton[];
@@ -799,6 +982,22 @@ interface AppendStoreOptions {
     skeletonOffset?: number;
     /** Frames per append window (defaults to {@link DEFAULT_WRITE_WINDOW_FRAMES}). */
     windowFrames?: number;
+    /**
+     * How to write unlabelled points (see {@link UnlabeledAs}). Points of a
+     * store loaded with `format3: "edit"` are written as absent unless this is
+     * `"error"`; any other store's are refused unless this is `"absent"`.
+     */
+    unlabeledAs?: UnlabeledAs;
+    /**
+     * The layout this append may write, which must be the writer's (see
+     * {@link openSlpWriter}): `"auto"` (the default) writes the writer's layout,
+     * but a writer of the 2.x layout refuses a store loaded from a format 3.0
+     * file to be kept in 3.0, so its layout never changes silently; `"v2"`
+     * writes such a store in the 2.x layout anyway (unlabelled points follow
+     * `unlabeledAs`, metadata is dropped with a warning); `"v3"` requires a
+     * format 3.0 writer.
+     */
+    slpVersion?: SlpVersion;
 }
 /**
  * A chunked byte sink for {@link SlpStreamWriter.writeToSink} — the output-side
@@ -831,6 +1030,21 @@ declare class SlpStreamWriter {
     private predPointRows;
     private negativeFrames;
     private closed;
+    /** The layout of the file, decided at open. */
+    readonly layout: SlpLayout;
+    /** Format 3.0: metadata of frame and instance rows, by output row. */
+    private frameMeta;
+    private instanceMeta;
+    private metaKinds;
+    /** The header labels, which remember the layout once the file is done. */
+    private headerLabels;
+    /** The identity catalog written in the header. */
+    private identities;
+    /**
+     * Format 3.0: the identity and category of each output instance row that
+     * has any (links and embeddings are written at finalize).
+     */
+    private instanceDetections;
     private writtenFrames;
     private pendingRois;
     private pendingMasks;
@@ -842,7 +1056,26 @@ declare class SlpStreamWriter {
         videos: Video[];
         skeletons: Skeleton[];
         tracks: Track[];
-    });
+        identities?: Identity[];
+        sessions?: RecordingSession[];
+    }, layout?: SlpLayout, headerLabels?: Labels | null);
+    /**
+     * Check, before anything of an append is written, that its content may go
+     * into this writer's layout (see {@link AppendStoreOptions.slpVersion}).
+     */
+    private checkAppendLayout;
+    /** Format 3.0: remember metadata kinds read from a source. */
+    private noteKinds;
+    /**
+     * Append rows to the pose tables, from row-major buffers in the 2.x column
+     * order (frames: id, video, frame_idx, start, end; instances: the 10
+     * columns of `INSTANCES_FIELDS`; points: x, y, visible, complete[, score]).
+     * Format 3.0 drops the id columns and takes `is_negative` per frame and
+     * `labeled` per point.
+     */
+    private appendPoseRows;
+    /** Whether the header written at open holds identities and sessions. */
+    private headerHas;
     /**
      * Append every frame of `store` (in windows), rebasing its ids onto the
      * running file so the store's videos/instances/points/tracks land at the
@@ -866,8 +1099,18 @@ declare class SlpStreamWriter {
      * writer's header (by identity); `from_predicted` links are resolved among the
      * batch. Intended for a bounded batch (the corrected subset), so it is not
      * windowed. Interleave freely with {@link appendStore}.
+     *
+     * Before anything is written, each frame, instance and annotation is
+     * checked against the format 3.0 file it was loaded from, if any: a record
+     * loaded with `format3: "view"` throws {@link SlpViewOnlyError}; unlabelled
+     * points of records loaded with `"edit"` are written as absent; those of
+     * other records follow `options.unlabeledAs` (see {@link UnlabeledAs},
+     * default `"error"`).
      */
-    appendFrames(frames: LabeledFrame[]): void;
+    appendFrames(frames: LabeledFrame[], options?: {
+        unlabeledAs?: UnlabeledAs;
+        slpVersion?: SlpVersion;
+    }): void;
     /**
      * Collect a store's per-frame + undistributed annotations, remapping the
      * video index (`+vOff`) and the instance link (through `outIdxOf`, `+instBase`)
@@ -890,6 +1133,8 @@ declare class SlpStreamWriter {
     private writePendingAnnotations;
     /** Write pending `negative_frames` and close the HDF5 file (shared finalize). */
     private finalizeFile;
+    /** Write the pending annotations, links, metadata and negative frames. */
+    private finalizeTables;
     /** Finalize the file (writes `negative_frames` if any) and return its bytes. */
     close(): Uint8Array;
     /**
@@ -916,8 +1161,13 @@ declare class SlpStreamWriter {
  * (skeletons/videos/tracks/suggestions/identities/sessions/provenance), and
  * create the resizable `frames`/`instances`/`points`/`pred_points` datasets.
  * Frame data is appended later via {@link SlpStreamWriter.appendStore}.
+ *
+ * `header` may be a `Labels`; labels loaded with `format3: "view"` are refused
+ * with {@link SlpViewOnlyError} before anything is created.
  */
-declare function openSlpWriter(header: SlpWriteHeader): Promise<SlpStreamWriter>;
+declare function openSlpWriter(header: SlpWriteHeader, options?: {
+    slpVersion?: SlpVersion;
+}): Promise<SlpStreamWriter>;
 /**
  * Merge N per-camera {@link LazyDataStore}s into one combined multi-video
  * `.slp`, streaming each store's frames in bounded windows (peak memory ≪ the
@@ -930,6 +1180,13 @@ declare function openSlpWriter(header: SlpWriteHeader): Promise<SlpStreamWriter>
  * @returns the SLP file bytes (round-trips via `readSlpStreaming` / `readSlp`).
  */
 interface MergeStoresOptions {
+    /**
+     * The layout of the merged file: `"auto"` (the default) writes the 2.x
+     * layout unless a store needs format 3.0 (loaded from a 3.0 file without
+     * `format3: "edit"`, or holding content only 3.0 can store), `"v2"` or
+     * `"v3"`. See {@link resolveSlpVersion}.
+     */
+    slpVersion?: SlpVersion;
     sessions?: RecordingSession[];
     identities?: Identity[];
     suggestions?: SuggestionFrame[];
@@ -1035,6 +1292,13 @@ interface LabelTableRows {
  * {@link buildLabelTableUpdate} (the in-place save path) so both emit
  * byte-identical columns using the same field-name constants. Contains no HDF5
  * I/O — pure `Labels` → `number[][]`.
+ *
+ * Content loaded with `format3: "view"` (the labels, or any frame, instance or
+ * annotation) is refused, since a caller may build an in-place update from
+ * these rows by hand. Unlabelled points are written as absent; for the
+ * `unlabeledAs` rule and the metadata warning, use {@link buildLabelTableUpdate}.
+ *
+ * @throws {SlpViewOnlyError} For view-only labels or records.
  */
 declare function buildLabelTableRows(labels: Labels): LabelTableRows;
 /** One label table as logical rows + its column (field) names. */
@@ -1056,6 +1320,32 @@ interface LabelTableUpdate {
     predPoints: LabelTable;
     negativeFrames?: LabelTable;
     metadataJson?: string;
+    /**
+     * The `sourceFormat` of the labels the update was built from (see
+     * `Labels.sourceFormat`). A view-only source is refused by every in-place
+     * function; labels loaded from a 3.0 file with `format3: "edit"` build a
+     * 2.x update, which never patches their 3.0 file.
+     */
+    sourceFormat?: SlpSourceFormat | null;
+    /**
+     * The layout of the update: absent or `"v2"` for the 2.x tables
+     * (`fields` as the 2.x columns, plus `negativeFrames`), `"v3"` for format
+     * 3.0 (`fields` as the 3.0 columns of each pose table, `is_negative` in
+     * `frames`, and {@link metadata}). A 3.0 update patches a 3.0 file column by
+     * column.
+     */
+    layout?: SlpLayout;
+    /** Format 3.0: the record metadata of `/instances` and `/frames`. */
+    metadata?: {
+        instances: Record<string, MetadataColumn>;
+        frames: Record<string, MetadataColumn>;
+    };
+    /**
+     * Format 3.0: `false` when the labels carry unknown columns of the pose
+     * tables whose rows no longer line up with the records (see
+     * column-carry.ts); the file then needs a full save, which drops them.
+     */
+    unknownColumnsAligned?: boolean;
 }
 /**
  * Build a {@link LabelTableUpdate} from `labels` — the in-place counterpart to
@@ -1064,9 +1354,22 @@ interface LabelTableUpdate {
  * with 0 rows) so an in-place save can also empty an existing `negative_frames`
  * table when the user removed all negative frames. Pass `opts.metadataJson`
  * (e.g. from {@link buildMetadataJson}) only when metadata changed.
+ *
+ * The layout follows `opts.slpVersion` (default `"auto"`, decided without a
+ * warning, see {@link resolveSlpVersion}): labels loaded from a format 3.0 file
+ * (without `format3: "edit"`) build a 3.0 update, patched into their file
+ * column by column. A 3.0 update of lazy labels materializes them.
+ *
+ * @returns The update. For a 3.0 update of lazy labels, the labels are
+ *   materialized first (`labels.materialize()`), so they are eager afterwards.
+ * @throws {SlpViewOnlyError} For labels loaded with `format3: "view"`.
+ * @throws {Error} For unlabelled points with `unlabeledAs: "error"` (see
+ *   {@link UnlabeledAs}), in the 2.x layout.
  */
 declare function buildLabelTableUpdate(labels: Labels, opts?: {
     metadataJson?: string;
+    unlabeledAs?: UnlabeledAs;
+    slpVersion?: SlpVersion;
 }): LabelTableUpdate;
 /** One on-disk compound member's identity (for the writability gate). */
 interface OnDiskMember {
@@ -1077,6 +1380,10 @@ interface OnDiskMember {
     size?: number;
     /** Whether the integer member is signed (h5wasm reports float as unsigned). */
     signed?: boolean;
+    /** Rows of the column (`layout: "columns"` only). */
+    rows?: number;
+    /** For an enum member, its members' names and values. */
+    enumMembers?: Record<string, number>;
 }
 /** On-disk shape/layout of one label table, as seen by the writability gate. */
 interface OnDiskTable {
@@ -1084,12 +1391,26 @@ interface OnDiskTable {
     rows: number;
     /** Column count (matrix width, or compound member count). */
     cols: number;
-    /** Storage layout: a 2-D numeric matrix, or a 1-D compound record dataset. */
-    layout: "flat" | "compound";
+    /**
+     * Storage layout: a 2-D numeric matrix, a 1-D compound record dataset, or
+     * (format 3.0) a group of 1-D columns.
+     */
+    layout: "flat" | "compound" | "columns";
     /** Whether the dataset is chunked (⇒ resizable on axis 0). */
     chunked?: boolean;
-    /** Compound members (only for `layout: "compound"`). */
+    /**
+     * Compound members (`layout: "compound"`), or the group's columns
+     * (`layout: "columns"`).
+     */
     members?: OnDiskMember[];
+    /**
+     * Format 3.0: the record metadata on disk, by key (the kind of its
+     * `values`, and whether it has a `present` column).
+     */
+    metadata?: Record<string, {
+        kind: MetadataKind | null;
+        present: boolean;
+    }>;
 }
 /** The on-disk state of the label tables the gate inspects. */
 interface OnDiskTables {
@@ -1117,6 +1438,9 @@ interface DatasetMetaLike {
                 type: number;
                 size?: number;
                 signed?: boolean;
+                enum_type?: {
+                    members?: Record<string, number>;
+                } | null;
             }>;
         };
     };
@@ -1128,6 +1452,24 @@ interface DatasetMetaLike {
  * `compound_type.members`, and resizability from the presence of `chunks`.
  */
 declare function onDiskTableFromMeta(meta: DatasetMetaLike | null | undefined): OnDiskTable | undefined;
+/**
+ * Describe a format 3.0 table (a group of 1-D columns) for the writability
+ * gate, from the `getDatasetMeta` result of each column (the worker's, or
+ * h5wasm's `{ shape, metadata }`) and, for `/instances` and `/frames`, of each
+ * metadata key's `values` (with its `kind` attribute, if any) and whether it
+ * has `present`.
+ */
+declare function onDiskColumnTableFromMeta(columns: Readonly<Record<string, DatasetMetaLike>>, metadata?: Readonly<Record<string, {
+    values: DatasetMetaLike;
+    kindAttr?: unknown;
+    present: boolean;
+}>>): OnDiskTable;
+/**
+ * Describe the label tables of an open h5wasm file for the writability gate,
+ * in whichever layout each is stored (see {@link onDiskTableFromMeta} and
+ * {@link onDiskColumnTableFromMeta}).
+ */
+declare function onDiskTablesFromFile(file: any): OnDiskTables;
 /**
  * The JSON sidecar datasets/attribute that the in-place writer does NOT rewrite
  * but which the label tables reference by index — so an edit that changed any of
@@ -1221,6 +1563,12 @@ declare function checkInPlaceWritable(update: LabelTableUpdate, onDisk: OnDiskTa
  * dataset) — a resize that can't happen THROWS here rather than writing ghost
  * rows, so the caller falls back to a full re-save.
  *
+ * IF THIS THROWS, THE FILE MAY BE PARTLY WRITTEN: checks run before the first
+ * write catch what they can, but a failure after it (an I/O error, the
+ * read-back check of HDF5 booleans, a resize the gate did not see) leaves
+ * some tables patched. The caller must then do a full save to the same
+ * target.
+ *
  * Does NOT flush or close the file — the caller owns the file lifecycle.
  */
 declare function writeLabelTablesInPlace(file: any, update: LabelTableUpdate): void;
@@ -1291,19 +1639,36 @@ type SerializableEmbedEntry = {
     videoAttrs?: EmbeddedVideoAttrs;
 };
 /**
- * Serializable projection of one NEW-embed ("encode") {@link EmbedPlanEntry}:
- * a continuous video (e.g. an mp4) whose frames are read on the main thread
- * and PNG-encoded + appended by the streaming writer's worker (see
- * {@link appendEncodedVideos}). Only returned when
- * {@link buildSerializableEmbedPlan} is called with `allowEncode`.
+ * Serializable projection of one "encode" {@link EmbedPlanEntry}: a video
+ * whose frames are read on the main thread and encoded + appended by the
+ * streaming writer's worker (see {@link appendEncodedVideos}). That is a new
+ * embed of a continuous video (e.g. an mp4), or, with `imageFormat`, an
+ * already-embedded video converted to that format (its stored images are
+ * read as stored). Only returned when {@link buildSerializableEmbedPlan} is
+ * called with `allowEncode`.
  */
 type SerializableEncodeEntry = {
     /** This video's position in `labels.videos` (and its `video{i}` group). */
     videoIndex: number;
     /** Source frame numbers to embed, sorted. Empty for an empty embedded video. */
     frameNumbers: number[];
-    /** Always "png": every frame is stored as a PNG. */
+    /**
+     * Stored image format of every frame: `"png"`, or the `imageFormat` the
+     * plan was built with (`"png"` / `"jpg"`).
+     */
     format: string;
+    /**
+     * True when the format was chosen with `imageFormat`: frames already
+     * encoded in it are stored verbatim, the rest are encoded in it, and a
+     * grayscale video's frames keep one channel (see `encodeFrameAs`).
+     * Absent or false: every frame is a PNG, as before the option existed.
+     */
+    formatChosen?: boolean;
+    /**
+     * JPEG quality / PNG compression level for encoded frames (`imageQuality`),
+     * or null/absent for the encoder default.
+     */
+    quality?: number | null;
     /** Channel order recorded for the stored images, e.g. "RGB". */
     channelOrder: string;
     /** Plain-object `source_video` lineage, or `null` (see the raw entry). */
@@ -1342,29 +1707,44 @@ type SerializableEmbedPlan = {
  * raw entry down to plain data a worker can act on without the live `Labels`/
  * `Video`/backend objects.
  *
- * By default, throws if `planEmbedding` selected a `kind: "encode"` (new-embed
- * of a continuous video) entry for any video. With `allowEncode`, those are
- * returned as `encodeEntries` instead (planned without reading any frame), for
- * `appendEncodedVideos` (stream-embed.ts) to read, encode and append.
+ * By default, throws if `planEmbedding` selected a `kind: "encode"` entry for
+ * any video: a new embed of a continuous video, or, with an `imageFormat`, an
+ * already-embedded video stored in another format, which is converted. So a
+ * raw-copy re-save that passes `imageFormat` needs `allowEncode` whenever a
+ * video converts. With `allowEncode`, those are returned as `encodeEntries`
+ * instead (planned without reading any frame), for `appendEncodedVideos`
+ * (stream-embed.ts) to read, encode and append.
  *
  * @param labels Labels to save (already-open embedded video backends).
  * @param embedMode Same `embed` option as `saveSlpToBytes`/`planEmbedding`.
  * @param sourcePath On-disk path of the SOURCE pkg.slp; the worker opens it
  *   via its own read bridge to copy the embedded groups from. Unused when
  *   there are no raw entries.
- * @throws Error if any selected video would use the new-embed ("encode")
- *   path without `allowEncode`, or a raw-copyable video's backend exposes no
+ * @throws Error if any selected video would use the "encode" path (a new
+ *   embed, or a conversion to `imageFormat`) without `allowEncode`, or a
+ *   raw-copyable video's backend exposes no
  *   `dataset` to locate its source embedded group by.
  */
 declare function buildSerializableEmbedPlan(labels: Labels, embedMode: EmbedOption, sourcePath: string, options?: {
     /**
-     * Also plan new embeds of continuous videos (`encodeEntries`) instead of
-     * throwing, without reading their frames. Use with the same `embed` and
-     * `embedAllVideos` as the structure write, so the two agree.
+     * Also plan new embeds of continuous videos, and conversions of
+     * already-embedded videos to `imageFormat` (`encodeEntries`), instead of
+     * throwing, without reading their frames. Use with the same `embed`,
+     * `embedAllVideos` and image options as the structure write, so the two
+     * agree.
      */
     allowEncode?: boolean;
     /** As {@link SlpWriteOptions.embedAllVideos}; only with `allowEncode`. */
     embedAllVideos?: boolean;
+    /**
+     * As {@link SlpWriteOptions.imageFormat}: the format `encodeEntries` are
+     * stored in. An already-embedded video stored in another format becomes
+     * an encode entry (a conversion), which needs `allowEncode`. Use the same
+     * as the structure write.
+     */
+    imageFormat?: SlpWriteOptions["imageFormat"];
+    /** As {@link SlpWriteOptions.imageQuality}. */
+    imageQuality?: number | null;
 }): Promise<SerializableEmbedPlan>;
 /**
  * The source video's dimensions recorded on an embedded video dataset, as
@@ -1384,7 +1764,8 @@ type EmbeddedVideoAttrs = {
 /**
  * Main-thread half of the streaming NEW-embed: read each frame a
  * {@link SerializableEncodeEntry} embeds and hand it to the streaming writer's
- * worker, which PNG-encodes it and appends it straight to the destination file
+ * worker, which encodes it (PNG, or the entry's chosen format) and appends it
+ * straight to the destination file
  * (`embed-encode-worker.ts`). The UI thread only reads frames (an mp4 already
  * decodes in its own worker) and passes them on, so a long export never holds
  * it, and only a few frames are ever in memory at once.
@@ -1409,8 +1790,13 @@ type EncodeFramePayload = {
     channels: number;
     /** RGBA by construction (an `ImageData`): the worker drops the alpha. */
     rgba: boolean;
-} | {
+}
+/** Encoded bytes stored as they are: PNG, or JPEG for a "jpg" video. */
+ | {
     kind: "png";
+    bytes: Uint8Array;
+} | {
+    kind: "jpg";
     bytes: Uint8Array;
 };
 /** Where encoded videos are written; `StreamingH5Writer` implements it. */
@@ -1440,7 +1826,10 @@ type AppendEncodedVideosOptions = {
 };
 /** Frames of one video from outside its backend (see `frameReader`). */
 interface ExternalFrameReader {
-    /** The frame (e.g. PNG bytes), asked for in the order announced. */
+    /**
+     * The frame (e.g. PNG bytes), asked for in the order announced. Encoded
+     * bytes and pixels must be in RGB channel order.
+     */
     read(frameIdx: number): Promise<VideoFrame | null>;
     /** Called when the video is done, or the export fails or is cancelled. */
     close(): Promise<void> | void;
@@ -1750,9 +2139,9 @@ declare class StreamingH5Writer {
      */
     beginEncodedVideo(entry: SerializableEncodeEntry, collapseToGray: boolean): Promise<void>;
     /**
-     * PNG-encode (in the worker) and append one frame of the video begun with
-     * {@link beginEncodedVideo}. The frame's bitmap or buffer is transferred, so
-     * the caller must not use it afterwards.
+     * Encode (in the worker: PNG, or the entry's chosen format) and append one
+     * frame of the video begun with {@link beginEncodedVideo}. The frame's
+     * bitmap or buffer is transferred, so the caller must not use it afterwards.
      */
     appendEncodedFrame(frameIdx: number, frame: EncodeFramePayload): Promise<void>;
     /** Finish the begun video: its frame index datasets and attributes. */
@@ -1779,6 +2168,8 @@ declare class StreamingH5Writer {
      * structured-cloning a nested array), which packs them into the on-disk layout
      * (flat matrix or compound record) and replaces the `/metadata` json attr when
      * `update.metadataJson` is set. Never touches any `video{i}/video` group.
+     * If it rejects, the file may be partly written: do a full save to the
+     * same target (see `writeLabelTablesInPlace`).
      */
     updateLabelsInPlace(update: LabelTableUpdate): Promise<H5WorkerResponse>;
     /**
@@ -1989,6 +2380,12 @@ declare class ImageVideoBackend implements VideoBackend {
      */
     static create(opts: ImageVideoOptions): Promise<ImageVideoBackend>;
     getFrame(frameIndex: number, opts?: GetFrameOptions): Promise<VideoFrame | null>;
+    /**
+     * The image file's own encoded bytes for `frameIndex` (PNG, JPEG, ...), as
+     * read from disk, without decoding them; `null` past the last frame. Used to
+     * embed a frame verbatim when it is already in the stored format.
+     */
+    getEncodedBytes(frameIndex: number): Promise<Uint8Array | null>;
     /**
      * Read a frame's encoded bytes, serving from the bytes tier when present (no
      * network) and coalescing concurrent reads of the same frame via `inflight` so
@@ -2409,23 +2806,13 @@ declare class CropVideoBackend implements VideoBackend {
      * returned as-is. `null` (the default for every shipping backend — encoded
      * blobs / per-frame rows cannot be spatially hyperslabbed) means fall back.
      *
-     * Fallback: decode the inner full frame, normalize it to readable pixels
+     * Fallback: decode the inner full frame, normalize it to readable RGB pixels
      * (rasterizing an opaque `ImageBitmap`, decoding undecoded encoded bytes, or
-     * wrapping raw pixel bytes), then apply {@link cropFrame} with this wrapper's
-     * crop/fill. Returns `null` when the inner returns `null` (no such frame).
+     * wrapping raw pixel bytes, in the inner's `embeddedChannelOrder`), then
+     * apply {@link cropFrame} with this wrapper's crop/fill. Returns `null` when
+     * the inner returns `null` (no such frame).
      */
     getFrame(frameIndex: number, opts?: GetFrameOptions): Promise<VideoFrame | null>;
-    /**
-     * Normalize any {@link VideoFrame} into something {@link cropFrame} can read
-     * pixels from synchronously: an `ImageData` or a {@link RawFrame}.
-     *
-     * - `ImageData`-shaped: returned as-is.
-     * - `ImageBitmap`: rasterized to `ImageData` (OffscreenCanvas / skia-canvas).
-     * - Encoded bytes (PNG/JPEG): decoded to `ImageData`.
-     * - Raw pixel bytes: wrapped as a {@link RawFrame} using the inner shape's
-     *   width/height/channels.
-     */
-    private toReadable;
     /** Inner backend's per-frame presentation times (delegated; a crop is spatial). */
     getFrameTimes(): Promise<number[] | null>;
     /**
@@ -2636,6 +3023,95 @@ type OpenH5Options = {
     h5wasmUrl?: string;
 };
 
+/**
+ * SLEAP Analysis HDF5 format I/O (v3-bridge).
+ *
+ * A portable, zero-dependency HDF5 format for exporting pose-tracking
+ * predictions and the full SLP 3.0 data model as dense numpy arrays and clean
+ * columnar tables (no HDF5 compound datasets). This is a 1:1 TypeScript port of
+ * `sleap_io/io/analysis_h5.py` (`read_labels` / `write_labels` /
+ * `is_analysis_h5_file`) together with the occupancy/location array builder
+ * `to_analysis_arrays` from `sleap_io/codecs/numpy.py`.
+ *
+ * Format features:
+ * - Configurable axis ordering via presets ("matlab" default, "standard") or
+ *   explicit dimension positions.
+ * - Gzip-compressed storage.
+ * - Self-documenting: dimension names stored as the dataset `dims` attribute
+ *   (a JSON array string, matching Python's `json.dumps`).
+ * - Full SLP 3.0 parity: point states (`UNLABELED`/`OCCLUDED`/`VISIBLE`/`ABSENT`),
+ *   `include_occluded`, `point_labeled`, `point_verified`, `instance_is_predicted`,
+ *   `frame_is_negative`, `first_frame`, record metadata (`/frame_metadata`,
+ *   `/instance_metadata`, `/bboxes/metadata`), identities & categories, standalone
+ *   modalities (`/centroids`, `/bboxes`, `/rois` GeoJSON, `/masks` + score maps,
+ *   `/label_images` + objects + score maps), 3D / `RecordingSession` (`/cameras`
+ *   + `*_3d`), opt-in `/embeddings`, and pose-free projects.
+ *
+ * Canonical internal shape for `tracks` is `(frame, track, node, xy)`; other
+ * arrays drop trailing dims: `point_scores` `(frame, track, node)`,
+ * `instance_scores`/`tracking_scores`/`track_occupancy` `(frame, track)`.
+ *
+ * Reading works in both Node and the browser (via `openH5File`). Writing is
+ * browser-safe too: `writeLabelsToBytes` builds the file in an h5wasm in-memory
+ * virtual FS and returns the bytes. `writeLabels` wraps it to write those bytes
+ * to disk through the Node filesystem ops registered by `h5-node.ts` — the only
+ * Node-only step — so this module stays free of Node-only imports and the
+ * browser bundle stays clean.
+ */
+
+/**
+ * Check whether a file is a SLEAP Analysis HDF5 file.
+ *
+ * True iff the file opens as HDF5 and either carries root attribute
+ * `format === "analysis"` (covering pose-free v3-bridge files) OR contains a
+ * `track_occupancy` dataset (covering legacy Analysis HDF5 files).
+ * Returns false on any error.
+ */
+declare function isAnalysisH5File(source: string | ArrayBuffer | Uint8Array): Promise<boolean>;
+/** Options for {@link readLabels}. */
+interface ReadLabelsOptions {
+    /** Video to associate with the data. Video object or path string. */
+    video?: Video | string;
+}
+/** Options for {@link writeLabels} and {@link writeLabelsToBytes}. */
+interface WriteLabelsOptions {
+    /** Video to export. Video object or integer index. Defaults to videos[0]. */
+    video?: Video | number;
+    /** Source labels path (stored as metadata). */
+    labelsPath?: string;
+    /** Include all frames from 0 to the last labeled frame. Default true. */
+    allFrames?: boolean;
+    /** Minimum track occupancy ratio (0-1) to keep. Default 0. */
+    minOccupancy?: number;
+    /** Axis ordering preset ("matlab" default, "standard"). */
+    preset?: string;
+    /** Explicit frame dimension position (mutually exclusive with preset). */
+    frameDim?: number;
+    /** Explicit track dimension position (mutually exclusive with preset). */
+    trackDim?: number;
+    /** Explicit node dimension position (mutually exclusive with preset). */
+    nodeDim?: number;
+    /** Explicit xy dimension position (mutually exclusive with preset). */
+    xyDim?: number;
+    /** Store extended metadata for full round-trip. Default true. */
+    saveMetadata?: boolean;
+    /**
+     * Include estimated (x, y) coordinates of OCCLUDED points in `tracks`.
+     * When false (default), `tracks` holds NaN for all non-visible points.
+     * When true, OCCLUDED points (`!visible && labeled && finite(xy)`) keep their
+     * coordinates in `tracks`.
+     */
+    includeOccluded?: boolean;
+    /** Opt-in: write `/embeddings` group when any exported detections carry embeddings. Default false. */
+    saveEmbeddingVectors?: boolean;
+    /** Inclusive start frame index (overrides `allFrames` start if specified). */
+    startFrame?: number;
+    /** Exclusive end frame index (restricts exported range to `< endFrame`). */
+    endFrame?: number;
+    /** Include score datasets (`point_scores`, `instance_scores`, `tracking_scores`, 3D scores). Default true. */
+    includeScores?: boolean;
+}
+
 /** How TIFF pages map onto LabelImage frames. Mirrors Python `pages_as`. */
 type PagesAs = "auto" | "time" | "classes";
 interface LoadLabelImagesOptions {
@@ -2678,45 +3154,6 @@ declare function setLabelImageFileReader(fn: LabelImageFileReader | null): void;
  *   single-element array in `classes` mode.
  */
 declare function loadLabelImages(source: string | File | Blob, options?: LoadLabelImagesOptions): Promise<UserLabelImage[]>;
-
-/**
- * SLEAP Analysis HDF5 format I/O.
- *
- * A portable format for exporting pose-tracking predictions as dense numpy
- * arrays. This is a 1:1 TypeScript port of `sleap_io/io/analysis_h5.py`
- * (`read_labels` / `write_labels` / `is_analysis_h5_file`) together with the
- * occupancy/location array builder `to_analysis_arrays` from
- * `sleap_io/codecs/numpy.py`.
- *
- * Format features:
- * - Configurable axis ordering via presets ("matlab" default, "standard") or
- *   explicit dimension positions.
- * - Gzip-compressed storage.
- * - Self-documenting: dimension names stored as the dataset `dims` attribute
- *   (a JSON array string, matching Python's `json.dumps`).
- * - Optional extended metadata (skeleton symmetries, video backend metadata)
- *   for full round-trip.
- *
- * Canonical internal shape for `tracks` is `(frame, track, node, xy)`; other
- * arrays drop trailing dims: `point_scores` `(frame, track, node)`,
- * `instance_scores`/`tracking_scores`/`track_occupancy` `(frame, track)`.
- *
- * Reading works in both Node and the browser (via `openH5File`). Writing is
- * browser-safe too: `writeLabelsToBytes` builds the file in an h5wasm in-memory
- * virtual FS and returns the bytes. `writeLabels` wraps it to write those bytes
- * to disk through the Node filesystem ops registered by `h5-node.ts` — the only
- * Node-only step — so this module stays free of Node-only imports and the
- * browser bundle stays clean.
- */
-
-/**
- * Check whether a file is a SLEAP Analysis HDF5 file.
- *
- * True iff the file opens as HDF5 and contains a `track_occupancy` dataset.
- * Returns false on any error. This distinguishes Analysis HDF5 files from JABS
- * HDF5 files (which have a `poseest` group instead).
- */
-declare function isAnalysisH5File(source: string | ArrayBuffer | Uint8Array): Promise<boolean>;
 
 /**
  * NWB (Neurodata Without Borders / ndx-pose) top-level dispatcher.
@@ -2830,7 +3267,17 @@ declare function saveLabelsCsv(labels: Labels, filename: string, options?: CsvEx
  * Load a SLEAP labels file (.slp).
  *
  * Automatically selects the best loading strategy:
- * - Browser with Worker support: uses streaming reader via Web Worker
+ * - Browser with Worker support: uses streaming reader via Web Worker. The
+ *   streaming reader does not read ROIs, masks, label images, or links and
+ *   embeddings of detections other than instances. In the default `"auto"`
+ *   stream mode, a file in SLP format 3.0 that holds any of those is read with
+ *   the standard reader on the main thread instead, so nothing is lost: the
+ *   whole file is read into memory (a URL is downloaded whole, a `File` read
+ *   whole), which blocks the page while it reads. Pass `h5: { stream: "range" }`
+ *   to keep streaming; the file's `format3` summary then lists what is not
+ *   read. Files before 3.0 always take the streaming route, which skips that
+ *   content in them without a summary (the lite `loadSlpMetadata`'s
+ *   `streamingUnreadTables` says whether a file holds any).
  * - Node.js or fallback: uses standard HDF5 reader
  *
  * @param source - Path to .slp file, ArrayBuffer, Uint8Array, File, or FileSystemFileHandle
@@ -2843,6 +3290,16 @@ declare function saveLabelsCsv(labels: Labels, filename: string, options?: CsvEx
  *   stages and message labels the stage about to run. Emitted by all reader
  *   paths (streaming, eager, and lazy); the final call is (total, total,
  *   "Finalizing"). Stage counts differ by path (streaming is finer-grained).
+ * @param options.format3 - What a later save may do with a file in SLP format
+ *   3.0. `"keep"` (the default): load it editable, and saves keep format
+ *   3.0; without the option, a file holding what this version does not read
+ *   throws as `"ask"` does, since a save would drop it.
+ *   `"view"` loads it read-only (every writer refuses the labels), `"edit"`
+ *   lets a save write the 2.x layout and drop what it cannot store, and
+ *   `"ask"` throws `SlpFormat3ChoiceError`, whose `summary` lists what an
+ *   edit would drop. That error comes after the pose tables have been read; to
+ *   avoid reading a large or remote file twice, ask with the lite
+ *   `loadSlpMetadata` first.
  * @returns Loaded Labels object
  */
 declare function loadSlp(source: SlpSource, options?: {
@@ -2857,6 +3314,7 @@ declare function loadSlp(source: SlpSource, options?: {
      */
     repairPointSpans?: boolean;
     onProgress?: (current: number, total: number, message?: string) => void;
+    format3?: Format3Option;
 }): Promise<Labels>;
 /**
  * Save labels to a SLEAP labels file (.slp).
@@ -2864,12 +3322,36 @@ declare function loadSlp(source: SlpSource, options?: {
  * @param labels - Labels object to save
  * @param filename - Output file path
  * @param options - Save options
- * @param options.embed - Embed video frames: true/"all", "user", "suggestions", "user+suggestions", "all+suggestions"
+ * @param options.embed - Embed video frames: true/"all", "user", "suggestions", "user+suggestions", "all+suggestions", "source", or a list of `[video, frameIdx]` pairs
  * @param options.restoreOriginalVideos - Restore source video paths on save (default: true)
+ * @param options.embedAllVideos - When embedding, also turn videos with no
+ *   frames to embed into empty embedded videos (default: true); see
+ *   `SlpWriteOptions.embedAllVideos`.
+ * @param options.onProgress - Progress callback while embedding; return
+ *   `false` to cancel (throws `ExportCancelled`); see
+ *   `SlpWriteOptions.onProgress`.
+ * @param options.imageFormat - Image format for embedded frames: "png" or
+ *   "jpg" ("jpeg" is stored as "jpg"); see `SlpWriteOptions.imageFormat`.
+ * @param options.imageQuality - JPEG quality (0-100) or PNG compression level
+ *   (0-9), with an explicit `imageFormat`.
+ * @param options.unlabeledAs - How the 2.x layout saves unlabelled points,
+ *   which it cannot store (see `SlpWriteOptions.unlabeledAs`).
+ * @param options.slpVersion - The layout: `"auto"` (default) writes the 2.x
+ *   layout unless the labels need format 3.0, `"v2"` always the 2.x layout,
+ *   `"v3"` always format 3.0 (see `resolveSlpVersion`).
+ * @throws {SlpViewOnlyError} For labels loaded with `format3: "view"`.
+ * @throws {TypeError} For an invalid `slpVersion`, before anything is written.
  */
 declare function saveSlp(labels: Labels, filename: string, options?: {
-    embed?: boolean | string;
+    embed?: EmbedOption;
     restoreOriginalVideos?: boolean;
+    embedAllVideos?: boolean;
+    onProgress?: SlpWriteOptions["onProgress"];
+    imageFormat?: SlpWriteOptions["imageFormat"];
+    imageQuality?: number | null;
+    unlabeledAs?: UnlabeledAs;
+    slpVersion?: SlpVersion;
+    preview?: PreviewOption;
 }): Promise<void>;
 
 /**
@@ -2879,15 +3361,13 @@ declare function saveSlp(labels: Labels, filename: string, options?: {
  * stored `dims` attributes, and extended metadata (skeleton symmetries, video
  * backend metadata) is used to reconstruct the full Labels context when present.
  *
- * @param filename - Path to the Analysis HDF5 file
+ * @param filename - Path or bytes accepted by `openH5File`
  * @param options - Loading options
  * @param options.video - Video to associate with the data. If omitted, uses the
  *   `video_path` stored in the file. Can be a Video object or path string.
  * @returns Loaded Labels object
  */
-declare function loadAnalysisH5(filename: string, options?: {
-    video?: Video | string;
-}): Promise<Labels>;
+declare function loadAnalysisH5(filename: string | ArrayBuffer | Uint8Array, options?: ReadLabelsOptions): Promise<Labels>;
 /**
  * Save labels to a SLEAP Analysis HDF5 file (.h5).
  *
@@ -2907,19 +3387,13 @@ declare function loadAnalysisH5(filename: string, options?: {
  * @param options.nodeDim - Explicit position of the node dimension (0-3)
  * @param options.xyDim - Explicit position of the xy dimension (0-3)
  * @param options.saveMetadata - Store extended metadata for full round-trip (default: true)
+ * @param options.includeOccluded - Keep estimated (x, y) coords of OCCLUDED points in `tracks` (default: false)
+ * @param options.saveEmbeddingVectors - Opt-in `/embeddings` group export (default: false)
+ * @param options.startFrame - Inclusive start frame index
+ * @param options.endFrame - Exclusive end frame index
+ * @param options.includeScores - Include score arrays (`point_scores`, `instance_scores`, `tracking_scores`, 3D scores) (default: true)
  */
-declare function saveAnalysisH5(labels: Labels, filename: string, options?: {
-    video?: Video | number;
-    labelsPath?: string;
-    allFrames?: boolean;
-    minOccupancy?: number;
-    preset?: string;
-    frameDim?: number;
-    trackDim?: number;
-    nodeDim?: number;
-    xyDim?: number;
-    saveMetadata?: boolean;
-}): Promise<void>;
+declare function saveAnalysisH5(labels: Labels, filename: string, options?: WriteLabelsOptions): Promise<void>;
 /**
  * Build SLEAP Analysis HDF5 (.h5) bytes from labels, in memory.
  *
@@ -2932,18 +3406,7 @@ declare function saveAnalysisH5(labels: Labels, filename: string, options?: {
  * @param options - Same options as {@link saveAnalysisH5} (minus the filename)
  * @returns The `.h5` file contents
  */
-declare function saveAnalysisH5ToBytes(labels: Labels, options?: {
-    video?: Video | number;
-    labelsPath?: string;
-    allFrames?: boolean;
-    minOccupancy?: number;
-    preset?: string;
-    frameDim?: number;
-    trackDim?: number;
-    nodeDim?: number;
-    xyDim?: number;
-    saveMetadata?: boolean;
-}): Promise<Uint8Array>;
+declare function saveAnalysisH5ToBytes(labels: Labels, options?: WriteLabelsOptions): Promise<Uint8Array>;
 
 /**
  * Load an NWB (ndx-pose) file into a {@link Labels} object.
@@ -2975,6 +3438,7 @@ declare function loadNwb(filename: string | ArrayBuffer | Uint8Array): Promise<L
 declare function loadSlpSet(sources: string[] | Record<string, string>, options?: {
     openVideos?: boolean;
     h5?: OpenH5Options;
+    format3?: Format3Option;
 }): Promise<LabelsSet>;
 /**
  * Save all labels in a LabelsSet to their respective file paths.
@@ -2982,12 +3446,25 @@ declare function loadSlpSet(sources: string[] | Record<string, string>, options?
  * Each key in the set is used as the output filename, so keys should be
  * valid file paths.
  *
+ * The files share one layout, decided once before any is written: with
+ * `slpVersion: "auto"` (the default), format 3.0 if any of them needs it, with
+ * one warning (see `resolveSlpVersion`).
+ *
  * @param labelsSet - LabelsSet to save
  * @param options - Save options (forwarded to saveSlp)
+ * @throws {SlpViewOnlyError} If any of the labels were loaded with
+ *   `format3: "view"`; checked before any file is written.
+ * @throws Error If `imageFormat` / `imageQuality` are invalid; checked before
+ *   any file is written.
+ * @throws {TypeError} For an invalid `slpVersion`, before any file is written.
  */
 declare function saveSlpSet(labelsSet: LabelsSet, options?: {
     embed?: boolean | string;
     restoreOriginalVideos?: boolean;
+    imageFormat?: SlpWriteOptions["imageFormat"];
+    imageQuality?: number | null;
+    unlabeledAs?: UnlabeledAs;
+    slpVersion?: SlpVersion;
 }): Promise<void>;
 /**
  * Load a video file and create a Video object with an active backend.
@@ -4184,16 +4661,6 @@ declare function computeTrails(opts: {
 };
 
 /**
- * Streaming SLP file reader using HTTP range requests.
- *
- * This module provides a streaming alternative to `readSlp` that uses
- * `StreamingH5File` for efficient range request-based file access.
- * Only the data actually needed is downloaded, rather than the entire file.
- *
- * @module
- */
-
-/**
  * Options for streaming SLP file loading.
  */
 interface StreamingSlpOptions {
@@ -4245,7 +4712,8 @@ interface StreamingSlpOptions {
      * no instances to begin with (e.g. negative frames) are kept. A user
      * instance's `fromPredicted` link is left unset, and recording sessions
      * (multi-camera groupings) aren't read. Default `false`. Can't be combined
-     * with `lazy`.
+     * with `lazy`, and a file in SLP format 3.0 opens with it only with
+     * `format3: "view"` (a save would lose what the filter skipped).
      */
     userInstancesOnly?: boolean;
     /**
@@ -4265,6 +4733,34 @@ interface StreamingSlpOptions {
      * elsewhere in the library (Labels.merge, RenderOptions.onProgress).
      */
     onProgress?: (current: number, total: number, message?: string) => void;
+    /**
+     * What a later save may do with a file in SLP format 3.0: `"keep"` (saves
+     * keep format 3.0; also the default, unless the file holds what this
+     * reader does not read, which then throws as `"ask"`), `"view"` (read-only, every SLP writer
+     * refuses the labels), `"edit"` (a save writes the 2.x layout and drops what
+     * it cannot store) or `"ask"` (throw `SlpFormat3ChoiceError`). See
+     * `readSlp`.
+     */
+    format3?: Format3Option;
+    /**
+     * For a file in SLP format 3.0: throw {@link StreamingIncompleteError},
+     * before reading any table, when it holds content this reader does not read
+     * (ROIs, masks, label images, links and embeddings of detections other than
+     * instances), so the caller can use the in-memory reader instead. `loadSlp`
+     * does that in its default (`"auto"`) mode. Default `false`: such content is
+     * not read, and the file's summary lists it as something an edit drops.
+     * Files before 3.0 are read as always (this reader skips that content in
+     * them too, without a summary).
+     */
+    failIfIncomplete?: boolean;
+}
+/**
+ * Thrown by the streaming reader, when asked (`failIfIncomplete`), for a file
+ * that holds content it does not read. `unread` lists it, as paths.
+ */
+declare class StreamingIncompleteError extends Error {
+    readonly unread: string[];
+    constructor(labelsPath: string, unread: string[]);
 }
 declare function readSlpStreaming(source: StreamingH5Source, options?: StreamingSlpOptions): Promise<Labels>;
 
@@ -4340,4 +4836,52 @@ declare class SlpPointSpanError extends Error {
     });
 }
 
-export { openStreamingH5 as $, SeqHeader as A, SeqIndex as B, type Config as C, type DlcFileSystem as D, BlobByteSource as E, type ByteSource as F, createVideoBackend as G, type VideoBackendType as H, type ImageBytesReader as I, type CreateVideoBackendOptions as J, CropVideoBackend as K, LibavH264Decoder as L, type CropWrapOptions as M, GrayscaleVideoBackend as N, type GrayscaleWrapOptions as O, type PaletteName as P, parseGdrive as Q, type ReadCocoOptions as R, SeqVideoBackend as S, urlFromConfirmation as T, UnsupportedVideoFormatError as U, type VideoOptions as V, checkDownloadHost as W, openGdrive as X, DEFAULT_MAX_BYTES as Y, StreamingH5File as Z, StreamingH5Writer as _, type RenderOptions as a, setLabelImageFileReader as a$, openH5Worker as a0, isStreamingSupported as a1, isRangeSource as a2, serviceRangeBridge as a3, serviceWriteBridge as a4, serviceTruncateBridge as a5, type StreamingH5Source as a6, type RangeSource as a7, type RangeSink as a8, readSlpStreaming as a9, MP4_DECODE_WORKER_CODE as aA, createDecodeWorker as aB, isWorkerDecodeAvailable as aC, type WorkerLike as aD, type WorkerBackendParams as aE, WorkerMp4BoxBackend as aF, type MediaBunnyOptions as aG, MediaBunnyVideoBackend as aH, type WebDemuxerConfig as aI, configureWebDemuxer as aJ, isWebDemuxerConfigured as aK, type AviVideoOptions as aL, AviVideoBackend as aM, StreamingHdf5VideoBackend as aN, type ImageVideoOptions as aO, computePrefetchWindow as aP, ImageVideoBackend as aQ, loadSlp as aR, saveSlp as aS, loadAnalysisH5 as aT, saveAnalysisH5 as aU, saveAnalysisH5ToBytes as aV, loadNwb as aW, loadSlpSet as aX, saveSlpSet as aY, loadVideo as aZ, loadLabelImages as a_, SlpPointSpanError as aa, type PointSpanMismatch as ab, type EditListEntry as ac, editListStartTime as ad, countHiddenLeadingSamples as ae, Mp4BoxVideoBackend as af, type Mp4Sample as ag, type SerializableDecoderConfig as ah, type Mp4ParseResult as ai, type FeedEntry as aj, type ReadRegion as ak, findKeyframeBefore as al, planDecodeRange as am, CACHE_WINDOW_BEHIND as an, viewedFrameCapacity as ao, computeCacheWindow as ap, markViewed as aq, pickEvictionVictim as ar, selectFeedSamples as as, planReadRegions as at, readSamplesByDecodeOrder as au, nextUncached as av, shouldDecodeAhead as aw, type ByteSourceDescriptor as ax, type WorkerInMessage as ay, type WorkerOutMessage as az, type RGB as b, resolveUrl as b$, type PagesAs as b0, type LoadLabelImagesOptions as b1, type LabelImageFileReader as b2, saveSlpToBytes as b3, ExportCancelled as b4, type EmbedOption as b5, type SlpWriteOptions as b6, saveSlpStructureToBytes as b7, openSlpWriter as b8, SlpStreamWriter as b9, type LabelTable as bA, type LabelTableRows as bB, type LabelTableUpdate as bC, type OnDiskMember as bD, type OnDiskTable as bE, type OnDiskTables as bF, type OnDiskSidecars as bG, type InPlaceWritable as bH, type DatasetMetaLike as bI, isAnalysisH5File as bJ, readNwb as bK, isNwbFile as bL, labelsToCsv as bM, saveLabelsCsv as bN, type CsvExportOptions as bO, URL_SCHEMES as bP, CLOUD_SCHEMES as bQ, GDRIVE_HOSTS as bR, SENSITIVE_HEADERS as bS, SENSITIVE_QUERY_PARAMS as bT, RETRYABLE_STATUSES as bU, isUrl as bV, isGdriveUrl as bW, redactUrl as bX, redactedCauseSummary as bY, RemoteIOError as bZ, type ResolvedUrl as b_, saveSlpMergedFromStores as ba, saveSlpMergedToSink as bb, type SlpWriteHeader as bc, type AppendStoreOptions as bd, type SlpWriteSink as be, type MergeStoresOptions as bf, buildSerializableEmbedPlan as bg, type EmbeddedVideoAttrs as bh, type SerializableEmbedEntry as bi, type SerializableEncodeEntry as bj, type SerializableEmbedPlan as bk, appendEncodedVideos as bl, type AppendEncodedVideosOptions as bm, type EncodeFramePayload as bn, type EncodedVideoSink as bo, type ExternalFrameReader as bp, buildLabelTableRows as bq, buildLabelTableUpdate as br, buildMetadataJson as bs, buildTracksJson as bt, buildSuggestionsJson as bu, buildVideoSignatures as bv, buildExpectedSidecars as bw, checkInPlaceWritable as bx, onDiskTableFromMeta as by, writeLabelTablesInPlace as bz, type RawLabelImage as c, getPalette as c$, statusToMessage as c0, raiseRemote as c1, identityHeaders as c2, stripCrossOriginHeaders as c3, withRetries as c4, parseRetryAfterMs as c5, fetchRetrying as c6, headOrRangeProbe as c7, type GeoJSONFeature as c8, type GeoJSONFeatureCollection as c9, extractFrameIndex as cA, resolveConfig as cB, setSourceVideo as cC, findProjectCsvs as cD, resolveProjectConfigPath as cE, readDlcDataframe as cF, type ReadDlcOptions as cG, type ReadDlcProjectOptions as cH, type DlcDataframe as cI, toNumpy as cJ, fromNumpy as cK, labelsFromNumpy as cL, decodeYamlSkeleton as cM, encodeYamlSkeleton as cN, readSkeletonJson as cO, writeSkeletonJson as cP, readTrainingConfigSkeletons as cQ, readTrainingConfigSkeleton as cR, isTrainingConfig as cS, type RGBA as cT, type ColorSpec as cU, type ColorScheme as cV, type MarkerShape as cW, type Overlay as cX, type VideoOverlay as cY, NAMED_COLORS as cZ, PALETTES as c_, roisToGeoJSON as ca, roisFromGeoJSON as cb, writeGeoJSON as cc, readGeoJSON as cd, type CocoCategory as ce, type CocoImage as cf, type CocoRle as cg, type CocoSegmentation as ch, type CocoAnnotation as ci, type CocoJson as cj, isCocoData as ck, parseCocoJson as cl, createSkeletonFromCategory as cm, decodeKeypoints as cn, decodeCompressedRleCounts as co, decodeCocoRle as cp, decodeSegmentation as cq, readCoco as cr, readCocoSet as cs, readDlc as ct, readDlcProject as cu, isDlcData as cv, parseDlcCrop as cw, looksLikeDlcConfig as cx, attachConfigSkeleton as cy, videoSetsStemMap as cz, configureLibavDecoder as d, resolveColor as d0, rgbToCSS as d1, determineColorScheme as d2, drawCircle as d3, drawSquare as d4, drawDiamond as d5, drawTriangle as d6, drawCross as d7, drawTrails as d8, getMarkerFunction as d9, MARKER_FUNCTIONS as da, type DrawTrailsOptions as db, resolveTrailNode as dc, computeTrails as dd, nTrailPaletteColors as de, collectTracks as df, type TrailTarget as dg, type Trail as dh, RenderContext as di, InstanceContext as dj, drawMasks as dk, drawLabelImage as dl, warn as dm, isDlcProjectPath as dn, readDlcConfig as dp, discoverConfig as dq, clampAlpha as dr, pickColor as ds, ensureNativeH264Probe as e, type LibavDecoderConfig as f, getImageBytesReader as g, resolveVideoSource as h, isLibavDecoderConfigured as i, anchorCandidate as j, derivePrefixSwap as k, applyPrefixSwap as l, resolveFirstExisting as m, nativeH264DecodableSync as n, overrideNativeH264Decodable as o, parsePath as p, formatPath as q, registerLibavH264Decoder as r, setImageBytesReader as s, posixDirname as t, posixBasename as u, videoPathCandidates as v, posixJoin as w, type PosixPath as x, type PrefixSwap as y, type ResolvedVideoSource as z };
+/**
+ * The open-time choice for a format 3.0 file, carried by its records.
+ *
+ * A file in SLP format 3.0 is opened to be kept in format 3.0 (the default,
+ * `"keep"`), viewed (`format3: "view"`) or edited in the 2.x layout
+ * (`"edit"`); see `codecs/slp/format3.ts`. The choice must hold wherever the file's content
+ * goes, not only on the `Labels` it was loaded into: frames merged into other
+ * labels, frames handed to `new Labels(...)` or to a streaming writer. So the
+ * readers mark every labeled frame, instance and annotation they load from a
+ * 3.0 file, and every place that copies a record copies its mark. Writers then
+ * decide per record (see `write.ts`).
+ *
+ * Marks live in a module-level `WeakMap`, so records gain no property and are
+ * released as usual. Every record of one file shares that file's frozen
+ * `SlpSourceFormat`; {@link setSourceAccess} changes the choice afterwards.
+ *
+ * An application that rebuilds records itself (undo snapshots, its own copies,
+ * `fromDict(toDict(...))`) carries the choice with {@link copySourceMark}.
+ */
+
+/** The source format a record was loaded with, if it came from a 3.0 file. */
+declare function sourceMarkOf(record: object | null | undefined): SlpSourceFormat | undefined;
+/** Give `to` the mark of `from` (a copy of a record keeps its source). */
+declare function copySourceMark(from: object | null | undefined, to: object | null | undefined): void;
+/**
+ * Switch the format 3.0 choice of every record `labels` hold that carries
+ * one, whatever file it came from, and of `labels.sourceFormat` if set, to
+ * `access`. For example, let the user edit a file first opened view-only
+ * (`setSourceAccess(labels, "edit")`), or content of such a file that has
+ * since been merged into a project of the user's own.
+ *
+ * `labels.sourceFormat` and the marks are frozen, so this is the way to change
+ * the choice after loading. It switches what `labels` hold now: their frames
+ * and every instance and annotation in them, their static ROIs, the frame
+ * groups and instance groups of their sessions, and for lazy
+ * labels their store, its annotations and the frames materialized and still
+ * cached. Records held elsewhere keep the choice they had: copies in other
+ * labels (switch those labels too), and a lazy frame the caller released from
+ * the cache and still holds (materialize it again). A lazy copy shares its
+ * annotation records with the labels it was copied from, so switching either
+ * switches those annotations for both.
+ *
+ * @returns The number of records whose choice changed (`labels.sourceFormat`
+ *   and a lazy store not counted).
+ * @throws {TypeError} If `access` is not `"keep"`, `"view"` or `"edit"`.
+ */
+declare function setSourceAccess(labels: Labels, access: SlpSourceFormat["access"]): number;
+
+export { openStreamingH5 as $, SeqHeader as A, SeqIndex as B, type Config as C, type DlcFileSystem as D, BlobByteSource as E, type ByteSource as F, createVideoBackend as G, type VideoBackendType as H, type ImageBytesReader as I, type CreateVideoBackendOptions as J, CropVideoBackend as K, LibavH264Decoder as L, type CropWrapOptions as M, GrayscaleVideoBackend as N, type GrayscaleWrapOptions as O, type PaletteName as P, parseGdrive as Q, type ReadCocoOptions as R, SeqVideoBackend as S, urlFromConfirmation as T, UnsupportedVideoFormatError as U, type VideoOptions as V, checkDownloadHost as W, openGdrive as X, DEFAULT_MAX_BYTES as Y, StreamingH5File as Z, StreamingH5Writer as _, type RenderOptions as a, saveAnalysisH5ToBytes as a$, openH5Worker as a0, isStreamingSupported as a1, isRangeSource as a2, serviceRangeBridge as a3, serviceWriteBridge as a4, serviceTruncateBridge as a5, type StreamingH5Source as a6, type RangeSource as a7, type RangeSink as a8, readSlpStreaming as a9, shouldDecodeAhead as aA, type ByteSourceDescriptor as aB, type WorkerInMessage as aC, type WorkerOutMessage as aD, MP4_DECODE_WORKER_CODE as aE, createDecodeWorker as aF, isWorkerDecodeAvailable as aG, type WorkerLike as aH, type WorkerBackendParams as aI, WorkerMp4BoxBackend as aJ, type MediaBunnyOptions as aK, MediaBunnyVideoBackend as aL, type WebDemuxerConfig as aM, configureWebDemuxer as aN, isWebDemuxerConfigured as aO, type AviVideoOptions as aP, AviVideoBackend as aQ, StreamingHdf5VideoBackend as aR, type ImageVideoOptions as aS, computePrefetchWindow as aT, ImageVideoBackend as aU, type ReadLabelsOptions as aV, type WriteLabelsOptions as aW, loadSlp as aX, saveSlp as aY, loadAnalysisH5 as aZ, saveAnalysisH5 as a_, StreamingIncompleteError as aa, SlpPointSpanError as ab, type PointSpanMismatch as ac, copySourceMark as ad, sourceMarkOf as ae, setSourceAccess as af, type EditListEntry as ag, editListStartTime as ah, countHiddenLeadingSamples as ai, Mp4BoxVideoBackend as aj, type Mp4Sample as ak, type SerializableDecoderConfig as al, type Mp4ParseResult as am, type FeedEntry as an, type ReadRegion as ao, findKeyframeBefore as ap, planDecodeRange as aq, CACHE_WINDOW_BEHIND as ar, viewedFrameCapacity as as, computeCacheWindow as at, markViewed as au, pickEvictionVictim as av, selectFeedSamples as aw, planReadRegions as ax, readSamplesByDecodeOrder as ay, nextUncached as az, type RGB as b, isAnalysisH5File as b$, loadNwb as b0, loadSlpSet as b1, saveSlpSet as b2, loadVideo as b3, loadLabelImages as b4, setLabelImageFileReader as b5, type PagesAs as b6, type LoadLabelImagesOptions as b7, type LabelImageFileReader as b8, saveSlpToBytes as b9, type SerializableEmbedPlan as bA, appendEncodedVideos as bB, type AppendEncodedVideosOptions as bC, type EncodeFramePayload as bD, type EncodedVideoSink as bE, type ExternalFrameReader as bF, buildLabelTableRows as bG, buildLabelTableUpdate as bH, buildMetadataJson as bI, buildTracksJson as bJ, buildSuggestionsJson as bK, buildVideoSignatures as bL, buildExpectedSidecars as bM, checkInPlaceWritable as bN, onDiskTableFromMeta as bO, onDiskColumnTableFromMeta as bP, onDiskTablesFromFile as bQ, writeLabelTablesInPlace as bR, type LabelTable as bS, type LabelTableRows as bT, type LabelTableUpdate as bU, type OnDiskMember as bV, type OnDiskTable as bW, type OnDiskTables as bX, type OnDiskSidecars as bY, type InPlaceWritable as bZ, type DatasetMetaLike as b_, resolveSlpVersion as ba, setV3Defaults as bb, getV3Defaults as bc, V3_DEFAULTS_ENV as bd, type SlpVersion as be, type SlpLayout as bf, ExportCancelled as bg, type EmbedOption as bh, type SlpWriteOptions as bi, type PreviewOption as bj, checkEmbedImageFormat as bk, EMBED_IMAGE_FORMATS as bl, type EmbedImageFormat as bm, saveSlpStructureToBytes as bn, openSlpWriter as bo, SlpStreamWriter as bp, saveSlpMergedFromStores as bq, saveSlpMergedToSink as br, type SlpWriteHeader as bs, type AppendStoreOptions as bt, type SlpWriteSink as bu, type MergeStoresOptions as bv, buildSerializableEmbedPlan as bw, type EmbeddedVideoAttrs as bx, type SerializableEmbedEntry as by, type SerializableEncodeEntry as bz, type RawLabelImage as c, toNumpy as c$, readNwb as c0, isNwbFile as c1, labelsToCsv as c2, saveLabelsCsv as c3, type CsvExportOptions as c4, URL_SCHEMES as c5, CLOUD_SCHEMES as c6, GDRIVE_HOSTS as c7, SENSITIVE_HEADERS as c8, SENSITIVE_QUERY_PARAMS as c9, type CocoAnnotation as cA, type CocoJson as cB, isCocoData as cC, parseCocoJson as cD, createSkeletonFromCategory as cE, decodeKeypoints as cF, decodeCompressedRleCounts as cG, decodeCocoRle as cH, decodeSegmentation as cI, readCoco as cJ, readCocoSet as cK, readDlc as cL, readDlcProject as cM, isDlcData as cN, parseDlcCrop as cO, looksLikeDlcConfig as cP, attachConfigSkeleton as cQ, videoSetsStemMap as cR, extractFrameIndex as cS, resolveConfig as cT, setSourceVideo as cU, findProjectCsvs as cV, resolveProjectConfigPath as cW, readDlcDataframe as cX, type ReadDlcOptions as cY, type ReadDlcProjectOptions as cZ, type DlcDataframe as c_, RETRYABLE_STATUSES as ca, isUrl as cb, isGdriveUrl as cc, redactUrl as cd, redactedCauseSummary as ce, RemoteIOError as cf, type ResolvedUrl as cg, resolveUrl as ch, statusToMessage as ci, raiseRemote as cj, identityHeaders as ck, stripCrossOriginHeaders as cl, withRetries as cm, parseRetryAfterMs as cn, fetchRetrying as co, headOrRangeProbe as cp, type GeoJSONFeature as cq, type GeoJSONFeatureCollection as cr, roisToGeoJSON as cs, roisFromGeoJSON as ct, writeGeoJSON as cu, readGeoJSON as cv, type CocoCategory as cw, type CocoImage as cx, type CocoRle as cy, type CocoSegmentation as cz, configureLibavDecoder as d, fromNumpy as d0, labelsFromNumpy as d1, decodeYamlSkeleton as d2, encodeYamlSkeleton as d3, readSkeletonJson as d4, writeSkeletonJson as d5, readTrainingConfigSkeletons as d6, readTrainingConfigSkeleton as d7, isTrainingConfig as d8, type RGBA as d9, type Trail as dA, RenderContext as dB, InstanceContext as dC, drawMasks as dD, drawLabelImage as dE, warn as dF, isDlcProjectPath as dG, readDlcConfig as dH, discoverConfig as dI, clampAlpha as dJ, pickColor as dK, type ColorSpec as da, type ColorScheme as db, type MarkerShape as dc, type Overlay as dd, type VideoOverlay as de, NAMED_COLORS as df, PALETTES as dg, getPalette as dh, resolveColor as di, rgbToCSS as dj, determineColorScheme as dk, drawCircle as dl, drawSquare as dm, drawDiamond as dn, drawTriangle as dp, drawCross as dq, drawTrails as dr, getMarkerFunction as ds, MARKER_FUNCTIONS as dt, type DrawTrailsOptions as du, resolveTrailNode as dv, computeTrails as dw, nTrailPaletteColors as dx, collectTracks as dy, type TrailTarget as dz, ensureNativeH264Probe as e, type LibavDecoderConfig as f, getImageBytesReader as g, resolveVideoSource as h, isLibavDecoderConfigured as i, anchorCandidate as j, derivePrefixSwap as k, applyPrefixSwap as l, resolveFirstExisting as m, nativeH264DecodableSync as n, overrideNativeH264Decodable as o, parsePath as p, formatPath as q, registerLibavH264Decoder as r, setImageBytesReader as s, posixDirname as t, posixBasename as u, videoPathCandidates as v, posixJoin as w, type PosixPath as x, type PrefixSwap as y, type ResolvedVideoSource as z };

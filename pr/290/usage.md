@@ -368,16 +368,312 @@ try {
 }
 ```
 
-### Files in a format this version cannot read
+### Format 3.0 files, and formats this version cannot read
 
-sleap-io.js reads SLP formats 1.x and 2.x. Format 3.0, which Python sleap-io
-0.10 introduces, stores each pose table as a group with one dataset per column,
-and this version does not read it yet. Every reader (`loadSlp`, `readSlp`,
-`readSlpLazy`, `readSlpStreaming`, and `loadSlpMetadata` and
-`validateSlpBuffer` in the lite build) throws `SlpFormatError` for a file of
-format 3 or higher. Without the check such a file would load with no error and
-no poses. The same error is thrown for a file whose `required_features`
-attribute on `/metadata` names a feature this version doesn't know.
+sleap-io.js reads SLP formats 1.x, 2.x and 3.0, which Python sleap-io 0.10
+introduces, and writes both the 2.x layout and format 3.0. Format 3.0 stores
+every table as a group with one dataset per column: the pose tables (`/frames`, `/instances`, `/points`, `/pred_points`),
+`/rois`, `/masks` (with `score_maps/`), `/label_images` (with `objects/` and
+`score_maps/`), the identity and category links (`/identity/links`,
+`/categories/links`) and the recording session tables
+(`/session_data/frame_groups`, `instance_groups`, `instance_group_members`).
+Every reader handles both layouts and returns the same `Labels`. A 3.0 table
+missing an optional column reads it as Python sleap-io does (for example, an
+ROI without `is_predicted` is a user ROI), and the range checks Python runs
+over these tables (links to videos, tracks, instances, catalogs and frames,
+byte ranges inside their buffers) raise `SlpTableError`. The streaming reader
+reads, of these tables, the links of instances and the session tables (it
+reads no ROIs, masks or label images in any layout), and the summary it gives
+for a 3.0 file lists the rest in `unreadTables` (below), as something an edit
+drops. `loadSlp` in a browser uses the streaming reader, except that in its
+default stream mode (`"auto"`) a 3.0 file holding ROIs, masks, label images,
+or links or embeddings of detections other than instances is read with the
+standard reader on the main thread, so nothing is lost. That read takes the
+whole file into memory (a URL is downloaded whole, a `File` read whole) and
+blocks the page while it runs; pass `h5: { stream: "range" }` with
+`format3: "keep"` to keep streaming (without `format3`, such a file asks, see
+below), and the summary then lists what is not read. Files before 3.0 take
+the streaming route as before, which skips that content in them without a
+word. The lite `loadSlpMetadata` reads the session tables, and its
+`streamingUnreadTables` lists what a streaming read would leave out, for files
+of any format (the link tables of Python-written 2.x files are listed whenever
+present, as the lite reader cannot read their owner types); its `format3`
+summary describes `readSlp`, `readSlpLazy` and `loadSlp`. The range checks run in the
+readers that read a table, so the streaming and lite readers do not check the
+tables they leave out. The streaming reader's `userInstancesOnly`, which skips
+predicted instances and sessions, opens a 3.0 file only with
+`format3: "view"`.
+
+A recording session's metadata is stored at the top level of its
+`sessions_json` entry, beside `calibration`, `camcorder_to_video_idx_map`,
+`fg_start` and `fg_end`, as Python sleap-io stores it. A metadata key with one
+of those names is not saved, and the readers read the entries of a `metadata`
+key that holds an object as metadata (files from earlier sleap-io.js versions
+stored it there), so avoid those keys.
+
+What format 3.0 adds is read into the model: `point.labeled` (`false` with
+`visible` false means the source did not annotate the node; absent means
+`true`), and `metadata` on instances, labeled frames and bounding boxes.
+Labels built in memory can hold them too.
+
+#### Which layout a save writes
+
+SLEAP and sleap-io < 0.10 cannot open format 3.0 files, so a save writes the
+2.x layout unless something needs format 3.0. The `slpVersion` option of every
+SLP writer chooses the layout: `saveSlp`, `saveSlpToBytes`,
+`saveSlpStructureToBytes`, `writeSlp`, `saveSlpSet`, `openSlpWriter` (and the
+writer's `appendStore` and `appendFrames`), `saveSlpMergedFromStores`,
+`saveSlpMergedToSink` and the in-place save (`buildLabelTableUpdate`).
+
+| `slpVersion` | Layout written |
+| --- | --- |
+| `"auto"` (default) | The 2.x layout, unless the rule below calls for format 3.0 |
+| `"v2"` | Always the 2.x layout |
+| `"v3"` | Always format 3.0 |
+
+Any other value throws a `TypeError` before anything is written. With
+`"auto"`, a save writes format 3.0 when:
+
+1. the labels were last saved in format 3.0 (labels remember the layout they
+   were saved in, so the next default save keeps it);
+2. otherwise, for labels loaded from a 3.0 file with `format3: "edit"` (below),
+   never: that choice saves the 2.x layout;
+3. the format 3.0 defaults are on: `setV3Defaults(true)` for the process, or,
+   in Node, the environment variable `SLEAP_IO_V3_DEFAULTS=1` (also `true`,
+   `yes` or `on`). Explicit options win; `setV3Defaults(null)` defers to the
+   environment again;
+4. the labels, or any of their records, were loaded from a 3.0 file without
+   `format3: "edit"`, so a file never changes layout silently. Copies,
+   extracts, materialized lazy labels and records moved into other labels keep
+   this. Labels since saved in the 2.x layout no longer count as loaded from
+   3.0;
+5. the labels hold something only format 3.0 can store: points marked as not
+   labelled, metadata on instances, frames or bounding boxes, or unknown
+   columns kept from a newer file. The save then warns once
+   (`console.warn`), naming the content and the option.
+
+Otherwise it writes the 2.x layout, exactly as earlier versions did. Hidden
+points that keep their coordinates need no format 3.0: the 2.x layout has
+always stored them.
+
+A save remembers the layout it wrote, whatever its target: after
+`saveSlp(labels, "share.slp", { slpVersion: "v2" })`, the next default save of
+the same labels, to any file, writes the 2.x layout unless the labels hold
+what only format 3.0 can store. Pass `slpVersion` again to choose.
+
+```ts
+import { saveSlp, resolveSlpVersion, setV3Defaults } from "@talmolab/sleap-io.js";
+
+await saveSlp(labels, "labels.slp");                       // 2.x unless needed
+await saveSlp(labels, "labels.slp", { slpVersion: "v3" }); // always format 3.0
+await saveSlp(labels, "labels.slp", { slpVersion: "v2" }); // always the 2.x layout
+resolveSlpVersion(labels, "auto", { warn: false }); // what "auto" would write
+setV3Defaults(true);       // "auto" writes format 3.0 for the whole process
+```
+
+The streaming writer (`SlpStreamWriter.appendStore` and `appendFrames`,
+`saveSlpMergedFromStores`, `saveSlpMergedToSink`) writes only the identities
+and sessions given in its header. In the 2.x layout it also writes no
+per-detection identity or category links or embeddings (the category of a
+centroid, box, mask or ROI is kept, in its own column, but not its score), so
+it refuses stores and frames loaded from a 3.0 file that hold any of those,
+before writing them, and names what would be lost. In format 3.0 it writes the
+links and embeddings, so only identities and sessions missing from the header
+are refused there. Save such labels with `saveSlp` or `saveSlpToBytes`, which
+keep everything.
+
+Files written together share one layout: `saveSlpSet` and
+`saveSlpMergedFromStores` decide once for all of them (format 3.0 if any needs
+it, with one warning), before writing any. `resolveSlpVersion(labelsList)`
+makes the same decision for code that writes several files itself.
+
+**The 2.x layout, written strictly.** `slpVersion: "v2"` follows Python's
+`legacy_format=True`: points marked as not labelled throw before anything is
+written unless `unlabeledAs: "absent"` saves them as hidden points with no
+location (with a warning), and metadata and unknown columns are dropped with a
+warning. Records loaded with `format3: "edit"` drop all of this without a word,
+since the caller chose. Like Python's `legacy_format=True`, the 2.x layout
+stores some numbers in narrower types than 3.0: scores, tracking scores,
+scales and offsets of ROIs, masks, label images and score maps as 32-bit
+floats, and their video, track and instance indices as 32-bit integers.
+
+**Format 3.0, as Python sleap-io 0.10 writes it.** Every table is a group of
+1-D columns and no dataset is compound: the pose tables without id columns,
+`/frames/video` as the index into the videos list, `/frames/is_negative` in
+place of `/negative_frames`, points with `verified` (the 2.x `complete`) and
+`labeled` written as `labeled | visible`, and unlabelled points without
+coordinates. Record metadata goes to `<table>/metadata/<key>/{values,present}`
+(`/instances`, `/frames`, `/bboxes`), one kind per key (bool, int, float or
+string; a key that mixes kinds throws a `TypeError` before anything is
+written), with a placeholder and `present` for records lacking the key. h5wasm
+cannot write HDF5 booleans, so flags are written as `uint8`, which Python
+reads as it reads booleans; a boolean metadata key is written as `uint8` with
+the attribute `kind = "bool"`, which sleap-io.js reads back as booleans and
+Python sleap-io reads as the integers 0 and 1. A format 3.0 save that writes
+boolean metadata says so once (`console.warn`), naming the keys. Lazy labels are written from
+their raw tables without materializing.
+
+**Unknown columns.** Columns a newer writer added to a 3.0 table (the pose
+tables, `/bboxes`, the ROI, mask, label image, score map, link and session
+tables), of any shape, are kept when the file is read and written back by a format 3.0 save while the
+table's rows still line up with the records that own them: lazy labels always
+keep their pose tables' columns; otherwise the records must be the ones loaded,
+in the same order (editing values is fine; adding, removing or reordering
+records is not), and link rows are matched by their owner and catalog index.
+When they no longer line up, or with the 2.x layout, the columns are dropped
+with a warning. What a save cannot write back is listed in the summary's
+`unreadTables`, so a load without `format3` asks: groups inside the pose
+tables and `/bboxes` other than `metadata`, unknown columns of a type that
+cannot be written (a string column of rank 2 or more, an enum other than a
+boolean), and members of a `metadata/` group the readers do not read (not a
+group with a 1-D `values` dataset of a supported kind). Unknown attributes
+are not listed: a save drops them, as Python sleap-io's does.
+
+**Points are written as stored.** sleap-io.js reads the points of a file
+before 3.0 as they are stored, and writes them so in either layout: a hidden
+point keeps its coordinates (the SLEAP GUI leaves the last position on a node
+it hides, and format 3.0 reads that as an occluded estimate), and a visible
+point without coordinates stays visible. This matches Python sleap-io 0.10's
+default when loading older files, which keeps points as stored and makes the
+clean-up opt-in (`load_slp(..., clean_legacy_points=True)` and
+`Labels.clean_legacy_points()`). sleap-io.js does not clean up.
+
+#### Opening a format 3.0 file
+
+Every reader (and `loadSlp`) takes a `format3` option that says what a later
+save may do with a 3.0 file:
+
+- `format3: "keep"`, or unset: load it editable; `labels.sourceFormat.access`
+  is `"keep"`, and saves keep format 3.0 (rule 4 above). Unset, a file
+  holding what the reader does not read (the summary's `unreadTables`, below;
+  for the streaming reader also ROIs, masks and label images) throws as
+  `"ask"` does instead, since any save would drop that content; pass
+  `"keep"` (or `"edit"`) to accept it;
+- `format3: "view"` loads everything and marks the labels view-only
+  (`labels.sourceFormat.access === "view"`). Every SLP writer (`saveSlp`,
+  `saveSlpToBytes`, `saveSlpStructureToBytes`, `saveSlpSet`, `openSlpWriter`,
+  `SlpStreamWriter.appendStore` and `appendFrames`, `saveSlpMergedFromStores`,
+  `saveSlpMergedToSink` and the in-place save functions) refuses them with
+  `SlpViewOnlyError` before it touches its target, whatever the layout;
+- `format3: "edit"` loads the same, and a save writes the 2.x layout and drops
+  what that layout cannot store: points marked as not labelled are written as
+  hidden points with no location, and metadata and unknown columns (of any
+  table) are not written. ROIs, masks, label images, links and session tables
+  are written in their 2.x form. `slpVersion: "v3"` still saves such labels in
+  format 3.0, with everything;
+- `format3: "ask"` throws `SlpFormat3ChoiceError` (a subclass of
+  `SlpFormatError`), for applications that ask the user first. Its `summary`
+  (also returned as `format3` by the lite `loadSlpMetadata`, so an application
+  can ask before a full read) says what an edit would drop. Besides unlabelled
+  points, metadata and unknown columns, that is anything in the file this
+  version does not read at all, in `unreadTables`: for example the
+  frame-spanning events (`events`, `event_types`), the metadata of categories
+  (`categories/meta_*`), a table added by a newer writer, or a sub-table it
+  does not know inside one it reads (`masks/<name>`). A save of a 3.0 file
+  drops those in either layout.
+
+```ts
+import { loadSlp, SlpFormat3ChoiceError } from "@talmolab/sleap-io.js";
+
+let labels;
+try {
+  labels = await loadSlp("dataset.slp", { format3: "ask" });
+} catch (e) {
+  if (!(e instanceof SlpFormat3ChoiceError)) throw e;
+  // e.summary: { formatId, unlabeledPoints, metadataKeys, unknownColumns,
+  //              unreadTables, lossless }
+  const choice = confirm(e.message) ? "keep" : "view";
+  labels = await loadSlp("dataset.slp", { format3: choice });
+}
+```
+
+The choice travels with the content, not only with the `Labels` it was loaded
+into. Every labeled frame, instance and annotation (static ROIs included), and
+every frame group and instance group of a recording session, read from a 3.0
+file carries it, and copies keep it (`Labels.copy` with its sessions, `extract`, `merge`, `BoundingBox.pad`,
+`toRoi`, `toMask` and the other conversions between boxes, centroids, masks,
+ROIs and label images). So content from a view-only file is refused by every
+SLP writer wherever it ends up (merged into other labels, passed to
+`new Labels({ labeledFrames })`, or appended to a streaming writer), content
+from an edit-loaded file (its instances and annotations) is saved as the caller
+chose wherever it ends up, and content of a file loaded to be kept in format
+3.0 makes the labels it ends up in save as format 3.0. A merge passes only a
+view-only choice on to records of your own, and only with what they take: a
+frame of your own that takes nothing from a view-only frame (for example with
+`frame: "keep_original"`) stays yours. An edit choice is not passed on to your
+own frames: metadata keys they take from an edit-loaded frame count as your
+own.
+
+Exports to other formats (Analysis HDF5, CSV, NWB, COCO and the like) are
+conversions, not SLP saves, and do not check the choice. Nor do `toDict` /
+`fromDict` and the numpy codec: records rebuilt from their output are new and
+carry no choice. An application that rebuilds records itself, for example for
+undo snapshots, carries it with `copySourceMark(original, rebuilt)`
+(`sourceMarkOf(record)` reads it).
+
+`labels.sourceFormat` and the records' choice are frozen. To change the choice
+after loading (say, the user decides to edit a file opened view-only), call
+`setSourceAccess(labels, "keep")` (or `"edit"`): it switches
+`labels.sourceFormat`, if set, and every record the labels hold that carries a
+choice, whatever file it came from. So it also works on a project of your own
+into which view-only content was merged. Records held elsewhere keep their
+choice: copies in other labels (switch those too), and a lazy frame released
+from the cache and still held (materialize it again). A lazy copy shares its
+annotation records with the labels it was copied from, so switching either
+switches those for both.
+
+After saving edit-loaded labels over their source file, that file is in the
+2.x layout. Set `labels.sourceFormat = null` to say so; the in-place save
+functions then patch it as a 2.x file.
+
+A reader learns that a file is in format 3.0, and what it holds, only after it
+has read the file's pose tables, so `loadSlp` with `format3: "ask"` followed by
+a second `loadSlp` reads them twice. For a large or remote file, call the lite
+`loadSlpMetadata` first (it reads only the flags and names it needs), or pass
+the choice from the start.
+
+#### Saving in place
+
+The in-place save (`buildLabelTableUpdate`, `checkInPlaceWritable`,
+`writeLabelTablesInPlace`, and the streaming worker's `updateLabelsInPlace`)
+patches the label tables of an existing file without rewriting its embedded
+frames. `buildLabelTableUpdate` builds the update in the layout `"auto"` picks
+(or `opts.slpVersion`): labels loaded from a 3.0 file to be kept build a 3.0
+update, which patches the file column by column when only values changed
+(the same rows, the same metadata keys and kinds; changed string metadata
+values cannot be rewritten); otherwise `checkInPlaceWritable` returns
+`ok: false` and the caller does a full save. `onDiskTablesFromFile(file)`
+describes an open file's tables in either layout, and
+`onDiskColumnTableFromMeta` builds the description of a 3.0 table from the
+worker's dataset metadata. 2.x files written by Python sleap-io, whose point
+flags are HDF5 booleans, are patched in place too: the booleans are written
+with the dataset's own type, then read back, a bounded slice at a time, and
+checked. Only h5py's booleans are written this way; a table with another
+HDF5 enum is sent to a full save. An in-place save writes back the NaN
+tracking scores of instances read from the file with one (the 2.x readers
+read them as 0), matched by instance, not by row.
+
+**If an in-place write throws, the file may be partly written: the caller
+must then do a full save to the same target.** `checkInPlaceWritable` and the
+checks `writeLabelTablesInPlace` and the worker's `updateLabelsInPlace` run
+before their first write catch what they can, but a failure after the first
+write (an I/O error, a read-back check, a resize the caller's `onDisk` did not
+describe) leaves tables patched and others not, and only a full save repairs
+that. A 3.0 update of lazy labels materializes them
+(`buildLabelTableUpdate` calls `labels.materialize()`).
+
+Every reader (`loadSlp`, `readSlp`, `readSlpLazy`, `readSlpStreaming`, and
+`loadSlpMetadata` and `validateSlpBuffer` in the lite build) throws
+`SlpFormatError` for a file it cannot read:
+
+- a file of format 4 or higher;
+- a file whose `required_features` attribute on `/metadata` names a feature
+  this version doesn't know;
+- a format 3.0 file whose tables are inconsistent (a missing required column,
+  columns of different lengths, instance or point ranges that do not fit,
+  links to rows that do not exist, byte ranges outside their buffer, metadata
+  without one row per record). This is `SlpTableError`, a subclass of
+  `SlpFormatError`, and the message names the table.
 
 The message names the file and its format and says which tool can read it. The
 error also carries `formatId` and `unsupportedFeatures`.
@@ -389,14 +685,12 @@ try {
   const labels = await loadSlp("dataset.slp");
 } catch (e) {
   if (!(e instanceof SlpFormatError)) throw e;
-  // e.g. "... is in SLP format 3.0, which this version of sleap-io.js cannot
-  // read ... Python sleap-io 0.10 or newer reads this format. ..."
   console.error(e.message);
 }
 ```
 
-To open a format 3.0 file here, load it with Python sleap-io 0.10 or newer and
-save a copy in the 2.x layout:
+A format 3.0 file can also be saved in the 2.x layout with Python sleap-io 0.10
+or newer, the equivalent of `slpVersion: "v2"`:
 
 ```python
 import sleap_io as sio
@@ -448,6 +742,87 @@ await saveSlp(labels, "output.slp", {
   },
 });
 ```
+
+### Image format
+
+Newly embedded frames are stored as PNG by default. Choose the format with
+`imageFormat` and the encoder setting with `imageQuality` (the same options as
+Python sleap-io's `image_format` and `image_quality`):
+
+```ts
+// JPEG at quality 90
+await saveSlp(labels, "labels.pkg.slp", {
+  embed: "user",
+  imageFormat: "jpg",
+  imageQuality: 90,
+});
+
+// PNG at the highest compression level
+await saveSlp(labels, "labels.pkg.slp", {
+  embed: "user",
+  imageFormat: "png",
+  imageQuality: 9,
+});
+```
+
+- **`imageFormat`**: `"png"` (lossless) or `"jpg"`. JPEG is **lossy**: the
+  stored frames differ slightly from the source, in exchange for smaller files
+  that decode faster. `"jpeg"` is accepted too and stored as `"jpg"`, the
+  name the dataset's `format` attribute records (as Python).
+- **`imageQuality`**: JPEG quality (0-100, default 95) with `"jpg"`, or PNG
+  compression level (0-9) with `"png"`. It needs an explicit `imageFormat`;
+  anything else throws before a file is written.
+- **Frames already in the format** are stored verbatim, without decoding,
+  with or without `imageQuality`: image files (an image-sequence video) and
+  encoded frames a backend returns that need no red/blue swap. Other frames
+  are decoded and encoded in the format. Colour frames stored BGR are
+  converted to RGB first; grayscale frames and frames with alpha are kept as
+  stored, since the channel order applies only to 3-channel colour images (as
+  in Python).
+- **Grayscale videos** store one-channel images (a grayscale JPEG or PNG), so
+  they read back with one channel in JS and Python.
+- **Already-embedded videos** (re-saving a `.pkg.slp`) follow the same rule
+  as in Python: images already stored in the chosen format are copied as they
+  are, and images in another format are converted, so `imageFormat: "jpg"`
+  turns a PNG package into a JPEG one. Two things differ from Python, both
+  because sleap-io.js always keeps a package's stored images:
+  - All of a video's stored images are kept and converted, whatever `embed`
+    selects. Python keeps only the frames `embed` selects.
+  - A save without `embed` keeps the stored images too, so it converts them.
+    Python's default save (`embed=False`) writes no images at all and refers
+    to the source video, so it never converts.
+
+  Converting in memory decodes and encodes every stored image, which takes
+  about twice the memory of a plain re-save; convert large packages with the
+  streaming writer (`saveSlpStructureToBytes`, then
+  `buildSerializableEmbedPlan(…, { allowEncode: true, imageFormat })` and
+  `appendEncodedVideos`), which handles a few frames at a time.
+- **Packages of raw pixel arrays** (Python's `image_format="hdf5"`) are not
+  embedded images here: a save without `embed` refers to them, as before, and
+  `imageFormat` doesn't convert them; with `embed`, their frames are embedded
+  as new frames in the chosen format.
+- **Without `imageFormat`**, frames are stored as before: new frames as PNG
+  (except encoded frames a backend returns, which are kept as they are unless
+  they are colour images stored BGR, which become RGB PNGs), and
+  already-embedded images copied as they are.
+- **Frame readers** passed to the streaming writer (`frameReader`) must return
+  RGB images (encoded bytes or pixels).
+
+The same options are accepted by `saveSlpToBytes`, `saveSlpStructureToBytes`,
+`writeSlp`, `saveSlpSet`, and `buildSerializableEmbedPlan` (for the streaming
+writer, whose worker encodes the frames). The in-memory and streaming paths
+store the same JPEG bytes; their PNGs decode to the same pixels but are
+compressed differently (see below).
+
+JPEGs are written by a small encoder in plain JS, the same bytes in a browser,
+a worker and Node: baseline JPEG with the standard tables scaled by quality as
+libjpeg does, colour as YCbCr 4:2:0, grayscale as one component, which is what
+OpenCV writes for Python sleap-io (file sizes are close to OpenCV's at the same
+quality). In the streaming writer's worker, PNG compression uses the
+platform's zlib, whose level can't be set: there `imageQuality` 0 stores PNGs
+uncompressed and any other level uses the default. Decoding a frame to encode
+it again (an image in another format, a BGR colour image, or a conversion)
+uses the browser's decoder, or the optional `skia-canvas` package on Node.
 
 ## Multi-File Loading
 
@@ -633,7 +1008,7 @@ Multi-camera 3D pose estimation with cross-library interop (Python sleap-io, luc
 import { Identity, Instance3D, PredictedInstance3D } from "@talmolab/sleap-io.js";
 
 // Ground-truth identity (persists across sessions)
-const animal = new Identity({ name: "mouse_A", color: "#ff0000" });
+const animal = new Identity({ name: "animal_A", color: "#ff0000" });
 
 // 3D instance from triangulation
 const inst3d = new Instance3D({
@@ -736,6 +1111,15 @@ See [lite.md](./lite.md) for full documentation.
 | `h5.filenameHint` | `string` | `undefined` | Filename hint for embedded video paths |
 | `lazy` | `boolean` | `false` | Use lazy loading for on-demand frame materialization |
 | `onProgress` | `(current, total, message?) => void` | `undefined` | Progress callback fired per load stage; ends with `(total, total, "Finalizing")`. Emitted by all reader paths (streaming/eager/lazy). See [Tracking load progress](#tracking-load-progress). |
+| `format3` | `"keep"` \| `"view"` \| `"edit"` \| `"ask"` | `"keep"` | What a later save may do with a format 3.0 file. See [Opening a format 3.0 file](#opening-a-format-30-file). |
+
+### `saveSlp(labels, filename, options?)`
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `embed` | `boolean` \| `string` | `false` | Embed video frames (see [Saving with Embedded Frames](#saving-with-embedded-frames)) |
+| `slpVersion` | `"auto"` \| `"v2"` \| `"v3"` | `"auto"` | The layout to write. See [Which layout a save writes](#which-layout-a-save-writes). |
+| `unlabeledAs` | `"error"` \| `"absent"` | `"error"` | How the 2.x layout saves points marked as not labelled |
 
 ### `loadVideo(source)`
 
