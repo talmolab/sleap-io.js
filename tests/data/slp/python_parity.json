@@ -1,0 +1,1698 @@
+{
+  "_generator": "tests/data/slp/gen_python_parity_fixtures.py",
+  "_sleap_io": {
+    "commit": "610d8f0b1c8e707ab4d5acfd9848dd5bb8b7a247",
+    "version": "0.10.0a0"
+  },
+  "py_category_metadata.analysis.h5": {
+    "categories": [
+      {
+        "metadata": {
+          "color": "#e6194b",
+          "group": "x"
+        },
+        "name": "female"
+      },
+      {
+        "metadata": {
+          "color": "#3cb44b"
+        },
+        "name": "male"
+      },
+      {
+        "metadata": {},
+        "name": "plain"
+      },
+      {
+        "metadata": {
+          "note": "kept in the catalog"
+        },
+        "name": "unused"
+      }
+    ],
+    "category_metadata": [
+      "{\"color\": \"#e6194b\", \"group\": \"x\"}",
+      "{\"color\": \"#3cb44b\"}",
+      "{}",
+      "{\"note\": \"kept in the catalog\"}"
+    ]
+  },
+  "py_category_metadata.slp": {
+    "categories": [
+      {
+        "metadata": {
+          "color": "#e6194b",
+          "group": "x"
+        },
+        "name": "female"
+      },
+      {
+        "metadata": {
+          "color": "#3cb44b"
+        },
+        "name": "male"
+      },
+      {
+        "metadata": {},
+        "name": "plain"
+      },
+      {
+        "metadata": {
+          "note": "kept in the catalog"
+        },
+        "name": "unused"
+      }
+    ],
+    "format_id": 2.7,
+    "reads": {
+      "default": [
+        {
+          "frame_idx": 0,
+          "instances": [
+            {
+              "category": "female",
+              "category_score": 0.875,
+              "labeled": [
+                true,
+                true,
+                true,
+                true
+              ],
+              "states": [
+                2,
+                2,
+                2,
+                2
+              ],
+              "track": null,
+              "type": "user",
+              "verified": [
+                false,
+                false,
+                false,
+                false
+              ],
+              "visible": [
+                true,
+                true,
+                true,
+                true
+              ],
+              "xy": [
+                [
+                  1.0,
+                  2.0
+                ],
+                [
+                  3.0,
+                  4.0
+                ],
+                [
+                  5.0,
+                  6.0
+                ],
+                [
+                  7.0,
+                  8.0
+                ]
+              ]
+            },
+            {
+              "category": "male",
+              "category_score": 0.25,
+              "labeled": [
+                true,
+                true,
+                true,
+                true
+              ],
+              "point_scores": [
+                0.9,
+                0.8,
+                0.7,
+                0.6
+              ],
+              "score": 0.5,
+              "states": [
+                2,
+                2,
+                2,
+                2
+              ],
+              "track": null,
+              "type": "predicted",
+              "verified": [
+                false,
+                false,
+                false,
+                false
+              ],
+              "visible": [
+                true,
+                true,
+                true,
+                true
+              ],
+              "xy": [
+                [
+                  21.0,
+                  22.0
+                ],
+                [
+                  23.0,
+                  24.0
+                ],
+                [
+                  25.0,
+                  26.0
+                ],
+                [
+                  27.0,
+                  28.0
+                ]
+              ]
+            }
+          ],
+          "video": 0
+        },
+        {
+          "frame_idx": 1,
+          "instances": [
+            {
+              "category": "plain",
+              "category_score": null,
+              "labeled": [
+                true,
+                true,
+                true,
+                true
+              ],
+              "states": [
+                2,
+                2,
+                2,
+                2
+              ],
+              "track": null,
+              "type": "user",
+              "verified": [
+                false,
+                false,
+                false,
+                false
+              ],
+              "visible": [
+                true,
+                true,
+                true,
+                true
+              ],
+              "xy": [
+                [
+                  11.0,
+                  12.0
+                ],
+                [
+                  13.0,
+                  14.0
+                ],
+                [
+                  15.0,
+                  16.0
+                ],
+                [
+                  17.0,
+                  18.0
+                ]
+              ]
+            }
+          ],
+          "video": 0
+        }
+      ]
+    }
+  },
+  "py_category_metadata.v3.slp": {
+    "categories": [
+      {
+        "metadata": {
+          "color": "#e6194b",
+          "group": "x"
+        },
+        "name": "female"
+      },
+      {
+        "metadata": {
+          "color": "#3cb44b"
+        },
+        "name": "male"
+      },
+      {
+        "metadata": {},
+        "name": "plain"
+      },
+      {
+        "metadata": {
+          "note": "kept in the catalog"
+        },
+        "name": "unused"
+      }
+    ],
+    "format_id": 3.0,
+    "reads": {
+      "default": [
+        {
+          "frame_idx": 0,
+          "instances": [
+            {
+              "category": "female",
+              "category_score": 0.875,
+              "labeled": [
+                true,
+                true,
+                true,
+                true
+              ],
+              "states": [
+                2,
+                2,
+                2,
+                2
+              ],
+              "track": null,
+              "type": "user",
+              "verified": [
+                false,
+                false,
+                false,
+                false
+              ],
+              "visible": [
+                true,
+                true,
+                true,
+                true
+              ],
+              "xy": [
+                [
+                  1.0,
+                  2.0
+                ],
+                [
+                  3.0,
+                  4.0
+                ],
+                [
+                  5.0,
+                  6.0
+                ],
+                [
+                  7.0,
+                  8.0
+                ]
+              ]
+            },
+            {
+              "category": "male",
+              "category_score": 0.25,
+              "labeled": [
+                true,
+                true,
+                true,
+                true
+              ],
+              "point_scores": [
+                0.9,
+                0.8,
+                0.7,
+                0.6
+              ],
+              "score": 0.5,
+              "states": [
+                2,
+                2,
+                2,
+                2
+              ],
+              "track": null,
+              "type": "predicted",
+              "verified": [
+                false,
+                false,
+                false,
+                false
+              ],
+              "visible": [
+                true,
+                true,
+                true,
+                true
+              ],
+              "xy": [
+                [
+                  21.0,
+                  22.0
+                ],
+                [
+                  23.0,
+                  24.0
+                ],
+                [
+                  25.0,
+                  26.0
+                ],
+                [
+                  27.0,
+                  28.0
+                ]
+              ]
+            }
+          ],
+          "video": 0
+        },
+        {
+          "frame_idx": 1,
+          "instances": [
+            {
+              "category": "plain",
+              "category_score": null,
+              "labeled": [
+                true,
+                true,
+                true,
+                true
+              ],
+              "states": [
+                2,
+                2,
+                2,
+                2
+              ],
+              "track": null,
+              "type": "user",
+              "verified": [
+                false,
+                false,
+                false,
+                false
+              ],
+              "visible": [
+                true,
+                true,
+                true,
+                true
+              ],
+              "xy": [
+                [
+                  11.0,
+                  12.0
+                ],
+                [
+                  13.0,
+                  14.0
+                ],
+                [
+                  15.0,
+                  16.0
+                ],
+                [
+                  17.0,
+                  18.0
+                ]
+              ]
+            }
+          ],
+          "video": 0
+        }
+      ]
+    }
+  },
+  "py_legacy_hidden.slp": {
+    "format_id": 1.4,
+    "reads": {
+      "default": [
+        {
+          "frame_idx": 0,
+          "instances": [
+            {
+              "category": null,
+              "category_score": null,
+              "labeled": [
+                true,
+                true,
+                true,
+                true
+              ],
+              "states": [
+                2,
+                3,
+                3,
+                3
+              ],
+              "track": "t0",
+              "type": "user",
+              "verified": [
+                true,
+                false,
+                false,
+                false
+              ],
+              "visible": [
+                true,
+                false,
+                false,
+                false
+              ],
+              "xy": [
+                [
+                  10.0,
+                  20.0
+                ],
+                [
+                  null,
+                  null
+                ],
+                [
+                  null,
+                  null
+                ],
+                [
+                  null,
+                  null
+                ]
+              ]
+            },
+            {
+              "category": null,
+              "category_score": null,
+              "labeled": [
+                true,
+                true,
+                true,
+                true
+              ],
+              "point_scores": [
+                0.9,
+                0.8,
+                0.7,
+                0.6
+              ],
+              "score": 0.75,
+              "states": [
+                2,
+                3,
+                3,
+                2
+              ],
+              "track": "t0",
+              "type": "predicted",
+              "verified": [
+                false,
+                false,
+                false,
+                false
+              ],
+              "visible": [
+                true,
+                false,
+                false,
+                true
+              ],
+              "xy": [
+                [
+                  11.0,
+                  21.0
+                ],
+                [
+                  null,
+                  null
+                ],
+                [
+                  null,
+                  null
+                ],
+                [
+                  51.0,
+                  61.0
+                ]
+              ]
+            }
+          ],
+          "video": 0
+        },
+        {
+          "frame_idx": 3,
+          "instances": [
+            {
+              "category": null,
+              "category_score": null,
+              "labeled": [
+                true,
+                true,
+                true,
+                true
+              ],
+              "states": [
+                2,
+                2,
+                2,
+                3
+              ],
+              "track": null,
+              "type": "user",
+              "verified": [
+                false,
+                false,
+                false,
+                false
+              ],
+              "visible": [
+                true,
+                true,
+                true,
+                false
+              ],
+              "xy": [
+                [
+                  12.0,
+                  22.0
+                ],
+                [
+                  32.0,
+                  42.0
+                ],
+                [
+                  52.0,
+                  62.0
+                ],
+                [
+                  null,
+                  null
+                ]
+              ]
+            }
+          ],
+          "video": 0
+        }
+      ],
+      "lazy": [
+        {
+          "frame_idx": 0,
+          "instances": [
+            {
+              "category": null,
+              "category_score": null,
+              "labeled": [
+                true,
+                true,
+                true,
+                true
+              ],
+              "states": [
+                2,
+                3,
+                3,
+                3
+              ],
+              "track": "t0",
+              "type": "user",
+              "verified": [
+                true,
+                false,
+                false,
+                false
+              ],
+              "visible": [
+                true,
+                false,
+                false,
+                false
+              ],
+              "xy": [
+                [
+                  10.0,
+                  20.0
+                ],
+                [
+                  null,
+                  null
+                ],
+                [
+                  null,
+                  null
+                ],
+                [
+                  null,
+                  null
+                ]
+              ]
+            },
+            {
+              "category": null,
+              "category_score": null,
+              "labeled": [
+                true,
+                true,
+                true,
+                true
+              ],
+              "point_scores": [
+                0.9,
+                0.8,
+                0.7,
+                0.6
+              ],
+              "score": 0.75,
+              "states": [
+                2,
+                3,
+                3,
+                2
+              ],
+              "track": "t0",
+              "type": "predicted",
+              "verified": [
+                false,
+                false,
+                false,
+                false
+              ],
+              "visible": [
+                true,
+                false,
+                false,
+                true
+              ],
+              "xy": [
+                [
+                  11.0,
+                  21.0
+                ],
+                [
+                  null,
+                  null
+                ],
+                [
+                  null,
+                  null
+                ],
+                [
+                  51.0,
+                  61.0
+                ]
+              ]
+            }
+          ],
+          "video": 0
+        },
+        {
+          "frame_idx": 3,
+          "instances": [
+            {
+              "category": null,
+              "category_score": null,
+              "labeled": [
+                true,
+                true,
+                true,
+                true
+              ],
+              "states": [
+                2,
+                2,
+                2,
+                3
+              ],
+              "track": null,
+              "type": "user",
+              "verified": [
+                false,
+                false,
+                false,
+                false
+              ],
+              "visible": [
+                true,
+                true,
+                true,
+                false
+              ],
+              "xy": [
+                [
+                  12.0,
+                  22.0
+                ],
+                [
+                  32.0,
+                  42.0
+                ],
+                [
+                  52.0,
+                  62.0
+                ],
+                [
+                  null,
+                  null
+                ]
+              ]
+            }
+          ],
+          "video": 0
+        }
+      ],
+      "raw": [
+        {
+          "frame_idx": 0,
+          "instances": [
+            {
+              "category": null,
+              "category_score": null,
+              "labeled": [
+                true,
+                true,
+                true,
+                true
+              ],
+              "states": [
+                2,
+                1,
+                3,
+                3
+              ],
+              "track": "t0",
+              "type": "user",
+              "verified": [
+                true,
+                false,
+                false,
+                false
+              ],
+              "visible": [
+                true,
+                false,
+                true,
+                false
+              ],
+              "xy": [
+                [
+                  10.0,
+                  20.0
+                ],
+                [
+                  30.0,
+                  40.0
+                ],
+                [
+                  null,
+                  null
+                ],
+                [
+                  null,
+                  null
+                ]
+              ]
+            },
+            {
+              "category": null,
+              "category_score": null,
+              "labeled": [
+                true,
+                true,
+                true,
+                true
+              ],
+              "point_scores": [
+                0.9,
+                0.8,
+                0.7,
+                0.6
+              ],
+              "score": 0.75,
+              "states": [
+                2,
+                1,
+                3,
+                2
+              ],
+              "track": "t0",
+              "type": "predicted",
+              "verified": [
+                false,
+                false,
+                false,
+                false
+              ],
+              "visible": [
+                true,
+                false,
+                true,
+                true
+              ],
+              "xy": [
+                [
+                  11.0,
+                  21.0
+                ],
+                [
+                  31.0,
+                  41.0
+                ],
+                [
+                  null,
+                  null
+                ],
+                [
+                  51.0,
+                  61.0
+                ]
+              ]
+            }
+          ],
+          "video": 0
+        },
+        {
+          "frame_idx": 3,
+          "instances": [
+            {
+              "category": null,
+              "category_score": null,
+              "labeled": [
+                true,
+                true,
+                true,
+                true
+              ],
+              "states": [
+                2,
+                2,
+                2,
+                1
+              ],
+              "track": null,
+              "type": "user",
+              "verified": [
+                false,
+                false,
+                false,
+                false
+              ],
+              "visible": [
+                true,
+                true,
+                true,
+                false
+              ],
+              "xy": [
+                [
+                  12.0,
+                  22.0
+                ],
+                [
+                  32.0,
+                  42.0
+                ],
+                [
+                  52.0,
+                  62.0
+                ],
+                [
+                  72.0,
+                  82.0
+                ]
+              ]
+            }
+          ],
+          "video": 0
+        }
+      ],
+      "unlabeled": [
+        {
+          "frame_idx": 0,
+          "instances": [
+            {
+              "category": null,
+              "category_score": null,
+              "labeled": [
+                true,
+                false,
+                false,
+                false
+              ],
+              "states": [
+                2,
+                0,
+                0,
+                0
+              ],
+              "track": "t0",
+              "type": "user",
+              "verified": [
+                true,
+                false,
+                false,
+                false
+              ],
+              "visible": [
+                true,
+                false,
+                false,
+                false
+              ],
+              "xy": [
+                [
+                  10.0,
+                  20.0
+                ],
+                [
+                  null,
+                  null
+                ],
+                [
+                  null,
+                  null
+                ],
+                [
+                  null,
+                  null
+                ]
+              ]
+            },
+            {
+              "category": null,
+              "category_score": null,
+              "labeled": [
+                true,
+                false,
+                false,
+                true
+              ],
+              "point_scores": [
+                0.9,
+                0.8,
+                0.7,
+                0.6
+              ],
+              "score": 0.75,
+              "states": [
+                2,
+                0,
+                0,
+                2
+              ],
+              "track": "t0",
+              "type": "predicted",
+              "verified": [
+                false,
+                false,
+                false,
+                false
+              ],
+              "visible": [
+                true,
+                false,
+                false,
+                true
+              ],
+              "xy": [
+                [
+                  11.0,
+                  21.0
+                ],
+                [
+                  null,
+                  null
+                ],
+                [
+                  null,
+                  null
+                ],
+                [
+                  51.0,
+                  61.0
+                ]
+              ]
+            }
+          ],
+          "video": 0
+        },
+        {
+          "frame_idx": 3,
+          "instances": [
+            {
+              "category": null,
+              "category_score": null,
+              "labeled": [
+                true,
+                true,
+                true,
+                false
+              ],
+              "states": [
+                2,
+                2,
+                2,
+                0
+              ],
+              "track": null,
+              "type": "user",
+              "verified": [
+                false,
+                false,
+                false,
+                false
+              ],
+              "visible": [
+                true,
+                true,
+                true,
+                false
+              ],
+              "xy": [
+                [
+                  12.0,
+                  22.0
+                ],
+                [
+                  32.0,
+                  42.0
+                ],
+                [
+                  52.0,
+                  62.0
+                ],
+                [
+                  null,
+                  null
+                ]
+              ]
+            }
+          ],
+          "video": 0
+        }
+      ]
+    },
+    "stored_points": [
+      [
+        10.0,
+        20.0,
+        1,
+        1
+      ],
+      [
+        30.0,
+        40.0,
+        0,
+        0
+      ],
+      [
+        null,
+        null,
+        1,
+        0
+      ],
+      [
+        null,
+        null,
+        0,
+        0
+      ],
+      [
+        12.0,
+        22.0,
+        1,
+        0
+      ],
+      [
+        32.0,
+        42.0,
+        1,
+        0
+      ],
+      [
+        52.0,
+        62.0,
+        1,
+        0
+      ],
+      [
+        72.0,
+        82.0,
+        0,
+        0
+      ]
+    ],
+    "stored_pred_points": [
+      [
+        11.0,
+        21.0,
+        1,
+        0
+      ],
+      [
+        31.0,
+        41.0,
+        0,
+        0
+      ],
+      [
+        null,
+        null,
+        1,
+        0
+      ],
+      [
+        51.0,
+        61.0,
+        1,
+        0
+      ]
+    ]
+  },
+  "py_point_states.slp": {
+    "format_id": 3.0,
+    "reads": {
+      "default": [
+        {
+          "frame_idx": 1,
+          "instances": [
+            {
+              "category": null,
+              "category_score": null,
+              "labeled": [
+                true,
+                true,
+                true,
+                false
+              ],
+              "states": [
+                2,
+                1,
+                3,
+                0
+              ],
+              "track": null,
+              "type": "user",
+              "verified": [
+                true,
+                false,
+                false,
+                false
+              ],
+              "visible": [
+                true,
+                false,
+                false,
+                false
+              ],
+              "xy": [
+                [
+                  10.0,
+                  20.0
+                ],
+                [
+                  30.0,
+                  40.0
+                ],
+                [
+                  null,
+                  null
+                ],
+                [
+                  null,
+                  null
+                ]
+              ]
+            },
+            {
+              "category": null,
+              "category_score": null,
+              "labeled": [
+                false,
+                true,
+                true,
+                true
+              ],
+              "point_scores": [
+                0.1,
+                0.9,
+                0.4,
+                0.2
+              ],
+              "score": 0.5,
+              "states": [
+                0,
+                2,
+                1,
+                3
+              ],
+              "track": null,
+              "type": "predicted",
+              "verified": [
+                false,
+                false,
+                false,
+                false
+              ],
+              "visible": [
+                false,
+                true,
+                false,
+                false
+              ],
+              "xy": [
+                [
+                  null,
+                  null
+                ],
+                [
+                  11.0,
+                  21.0
+                ],
+                [
+                  31.0,
+                  41.0
+                ],
+                [
+                  null,
+                  null
+                ]
+              ]
+            }
+          ],
+          "video": 0
+        }
+      ],
+      "lazy": [
+        {
+          "frame_idx": 1,
+          "instances": [
+            {
+              "category": null,
+              "category_score": null,
+              "labeled": [
+                true,
+                true,
+                true,
+                false
+              ],
+              "states": [
+                2,
+                1,
+                3,
+                0
+              ],
+              "track": null,
+              "type": "user",
+              "verified": [
+                true,
+                false,
+                false,
+                false
+              ],
+              "visible": [
+                true,
+                false,
+                false,
+                false
+              ],
+              "xy": [
+                [
+                  10.0,
+                  20.0
+                ],
+                [
+                  30.0,
+                  40.0
+                ],
+                [
+                  null,
+                  null
+                ],
+                [
+                  null,
+                  null
+                ]
+              ]
+            },
+            {
+              "category": null,
+              "category_score": null,
+              "labeled": [
+                false,
+                true,
+                true,
+                true
+              ],
+              "point_scores": [
+                0.1,
+                0.9,
+                0.4,
+                0.2
+              ],
+              "score": 0.5,
+              "states": [
+                0,
+                2,
+                1,
+                3
+              ],
+              "track": null,
+              "type": "predicted",
+              "verified": [
+                false,
+                false,
+                false,
+                false
+              ],
+              "visible": [
+                false,
+                true,
+                false,
+                false
+              ],
+              "xy": [
+                [
+                  null,
+                  null
+                ],
+                [
+                  11.0,
+                  21.0
+                ],
+                [
+                  31.0,
+                  41.0
+                ],
+                [
+                  null,
+                  null
+                ]
+              ]
+            }
+          ],
+          "video": 0
+        }
+      ],
+      "raw": [
+        {
+          "frame_idx": 1,
+          "instances": [
+            {
+              "category": null,
+              "category_score": null,
+              "labeled": [
+                true,
+                true,
+                true,
+                false
+              ],
+              "states": [
+                2,
+                1,
+                3,
+                0
+              ],
+              "track": null,
+              "type": "user",
+              "verified": [
+                true,
+                false,
+                false,
+                false
+              ],
+              "visible": [
+                true,
+                false,
+                false,
+                false
+              ],
+              "xy": [
+                [
+                  10.0,
+                  20.0
+                ],
+                [
+                  30.0,
+                  40.0
+                ],
+                [
+                  null,
+                  null
+                ],
+                [
+                  null,
+                  null
+                ]
+              ]
+            },
+            {
+              "category": null,
+              "category_score": null,
+              "labeled": [
+                false,
+                true,
+                true,
+                true
+              ],
+              "point_scores": [
+                0.1,
+                0.9,
+                0.4,
+                0.2
+              ],
+              "score": 0.5,
+              "states": [
+                0,
+                2,
+                1,
+                3
+              ],
+              "track": null,
+              "type": "predicted",
+              "verified": [
+                false,
+                false,
+                false,
+                false
+              ],
+              "visible": [
+                false,
+                true,
+                false,
+                false
+              ],
+              "xy": [
+                [
+                  null,
+                  null
+                ],
+                [
+                  11.0,
+                  21.0
+                ],
+                [
+                  31.0,
+                  41.0
+                ],
+                [
+                  null,
+                  null
+                ]
+              ]
+            }
+          ],
+          "video": 0
+        }
+      ],
+      "unlabeled": [
+        {
+          "frame_idx": 1,
+          "instances": [
+            {
+              "category": null,
+              "category_score": null,
+              "labeled": [
+                true,
+                true,
+                true,
+                false
+              ],
+              "states": [
+                2,
+                1,
+                3,
+                0
+              ],
+              "track": null,
+              "type": "user",
+              "verified": [
+                true,
+                false,
+                false,
+                false
+              ],
+              "visible": [
+                true,
+                false,
+                false,
+                false
+              ],
+              "xy": [
+                [
+                  10.0,
+                  20.0
+                ],
+                [
+                  30.0,
+                  40.0
+                ],
+                [
+                  null,
+                  null
+                ],
+                [
+                  null,
+                  null
+                ]
+              ]
+            },
+            {
+              "category": null,
+              "category_score": null,
+              "labeled": [
+                false,
+                true,
+                true,
+                true
+              ],
+              "point_scores": [
+                0.1,
+                0.9,
+                0.4,
+                0.2
+              ],
+              "score": 0.5,
+              "states": [
+                0,
+                2,
+                1,
+                3
+              ],
+              "track": null,
+              "type": "predicted",
+              "verified": [
+                false,
+                false,
+                false,
+                false
+              ],
+              "visible": [
+                false,
+                true,
+                false,
+                false
+              ],
+              "xy": [
+                [
+                  null,
+                  null
+                ],
+                [
+                  11.0,
+                  21.0
+                ],
+                [
+                  31.0,
+                  41.0
+                ],
+                [
+                  null,
+                  null
+                ]
+              ]
+            }
+          ],
+          "video": 0
+        }
+      ]
+    }
+  },
+  "py_preview.slp": {
+    "format_id": 1.4,
+    "preview_frames": [
+      {
+        "data_length": 385,
+        "data_sha256": "249c7e962043aab2b195961f491070373e11a87005cb2ed08f922ecd4ede9e1c",
+        "frame_idx": 2,
+        "height": 24,
+        "image_shape": [
+          24,
+          32,
+          3
+        ],
+        "orig_height": 48,
+        "orig_width": 64,
+        "video": 0,
+        "width": 32
+      }
+    ],
+    "reads": {
+      "default": [
+        {
+          "frame_idx": 2,
+          "instances": [
+            {
+              "category": null,
+              "category_score": null,
+              "labeled": [
+                true,
+                true,
+                true,
+                true
+              ],
+              "states": [
+                2,
+                2,
+                2,
+                2
+              ],
+              "track": null,
+              "type": "user",
+              "verified": [
+                false,
+                false,
+                false,
+                false
+              ],
+              "visible": [
+                true,
+                true,
+                true,
+                true
+              ],
+              "xy": [
+                [
+                  5.0,
+                  6.0
+                ],
+                [
+                  7.0,
+                  8.0
+                ],
+                [
+                  9.0,
+                  10.0
+                ],
+                [
+                  11.0,
+                  12.0
+                ]
+              ]
+            }
+          ],
+          "video": 0
+        }
+      ]
+    }
+  }
+}
