@@ -20,6 +20,7 @@ import {
   injectSessionFrameResolver,
 } from "./camera.js";
 import type { Identity } from "./identity.js";
+import { Embedding } from "./embedding.js";
 import type { Category } from "./category.js";
 import type { SlpSourceFormat } from "../codecs/slp/format3.js";
 import { ColumnCarry } from "../codecs/slp/column-carry.js";
@@ -171,6 +172,30 @@ function filenameRepr(filename: string | string[]): string {
 interface DeferredInstanceRef {
   _instanceIdx: number | null;
   instance: Instance | null;
+}
+
+/**
+ * Give a copied instance the identity and category (with their scores and
+ * embeddings) of the instance it copies. `identityMap` maps the identities of
+ * the source labels to those of the copy, when the copy has its own.
+ */
+function copyDetectionLinks(
+  from: Instance | PredictedInstance,
+  to: Instance | PredictedInstance,
+  identityMap?: Map<Identity, Identity>,
+): void {
+  to.identity = from.identity
+    ? (identityMap?.get(from.identity) ?? from.identity)
+    : (from.identity ?? null);
+  to.identityScore = from.identityScore ?? null;
+  to.identityEmbedding = from.identityEmbedding
+    ? new Embedding(from.identityEmbedding.vector)
+    : null;
+  to.category = from.category ?? null;
+  to.categoryScore = from.categoryScore ?? null;
+  to.categoryEmbedding = from.categoryEmbedding
+    ? new Embedding(from.categoryEmbedding.vector)
+    : null;
 }
 
 export class Labels {
@@ -1409,7 +1434,14 @@ export class Labels {
       return nt;
     });
 
-    // Helper: clone an instance with remapped skeleton/track
+    // The copy's identities, and the instances' identities mapped onto them.
+    const newIdentities = structuredClone(this.identities);
+    const identityMap = new Map<Identity, Identity>(
+      this.identities.map((id, i) => [id, newIdentities[i]]),
+    );
+
+    // Helper: clone an instance with remapped skeleton/track, keeping its
+    // identity and category.
     const cloneInstance = (
       inst: Instance | PredictedInstance,
     ): Instance | PredictedInstance => {
@@ -1419,17 +1451,16 @@ export class Labels {
         ? (trackMap.get(inst.track) ?? inst.track)
         : null;
       if (inst instanceof PredictedInstance) {
-        return withSourceMark(
-          inst,
-          new PredictedInstance({
-            points: newPoints as any,
-            skeleton: newSkeleton,
-            track: newTrack,
-            score: inst.score,
-            trackingScore: inst.trackingScore,
-            metadata: inst.metadata,
-          }),
-        );
+        const np = new PredictedInstance({
+          points: newPoints as any,
+          skeleton: newSkeleton,
+          track: newTrack,
+          score: inst.score,
+          trackingScore: inst.trackingScore,
+          metadata: inst.metadata,
+        });
+        copyDetectionLinks(inst, np, identityMap);
+        return withSourceMark(inst, np);
       }
       const ni = new Instance({
         points: newPoints,
@@ -1438,6 +1469,7 @@ export class Labels {
         trackingScore: inst.trackingScore,
         metadata: inst.metadata,
       });
+      copyDetectionLinks(inst, ni, identityMap);
       // fromPredicted can't be fully remapped (would need global instance identity),
       // so we leave it null on the copy.
       return withSourceMark(inst, ni);
@@ -1624,7 +1656,7 @@ export class Labels {
         ),
         provenance: { ...this.provenance },
         rois: cloneAncillary(this._staticRois),
-        identities: structuredClone(this.identities),
+        identities: newIdentities,
         categories: this.categories.map((c) => c.copy()),
         previewFrames: this.previewFrames.map(
           (pf) =>
@@ -2017,6 +2049,7 @@ export class Labels {
         metadata: instance.metadata,
       });
     }
+    copyDetectionLinks(instance, newInstance);
     copySourceMark(instance, newInstance);
     if (memo !== undefined) memo.set(instance, newInstance);
     return newInstance;
@@ -2426,6 +2459,14 @@ export class Labels {
             }),
           );
         }
+      }
+
+      // Category catalog: union by name; the entries of these labels win.
+      const categoryNames = new Set(this.categories.map((c) => c.name));
+      for (const category of other.categories) {
+        if (categoryNames.has(category.name)) continue;
+        categoryNames.add(category.name);
+        this.categories.push(category.copy());
       }
 
       // ----- §6.9 success tail --------------------------------------------
@@ -3301,28 +3342,26 @@ export class Labels {
       const newTrack = mapTrack(inst.track);
       if (inst.constructor === PredictedInstance) {
         const predicted = inst as PredictedInstance;
-        return withSourceMark(
-          inst,
-          new PredictedInstance({
-            points: newPoints as unknown as PredictedPointsArray,
-            skeleton: newSkeleton,
-            track: newTrack,
-            score: predicted.score,
-            trackingScore: predicted.trackingScore,
-            metadata: predicted.metadata,
-          }),
-        );
-      }
-      return withSourceMark(
-        inst,
-        new Instance({
-          points: newPoints,
+        const np = new PredictedInstance({
+          points: newPoints as unknown as PredictedPointsArray,
           skeleton: newSkeleton,
           track: newTrack,
-          trackingScore: inst.trackingScore,
-          metadata: inst.metadata,
-        }),
-      );
+          score: predicted.score,
+          trackingScore: predicted.trackingScore,
+          metadata: predicted.metadata,
+        });
+        copyDetectionLinks(inst, np);
+        return withSourceMark(inst, np);
+      }
+      const ni = new Instance({
+        points: newPoints,
+        skeleton: newSkeleton,
+        track: newTrack,
+        trackingScore: inst.trackingScore,
+        metadata: inst.metadata,
+      });
+      copyDetectionLinks(inst, ni);
+      return withSourceMark(inst, ni);
     };
 
     // Clone an ancillary annotation: shallow-clone preserving prototype, then

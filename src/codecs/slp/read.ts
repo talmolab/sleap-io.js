@@ -129,7 +129,8 @@ import {
   RecordingSession,
 } from "../../model/camera.js";
 import { Identity } from "../../model/identity.js";
-import { type Category, categoriesFromCatalog } from "../../model/category.js";
+import type { Category } from "../../model/category.js";
+import { categoriesFromCatalog } from "./category-catalog.js";
 import { Embedding } from "../../model/embedding.js";
 import { LazyDataStore, LazyFrameList } from "../../model/lazy.js";
 import { buildVideoIdMap } from "../../model/video-id-map.js";

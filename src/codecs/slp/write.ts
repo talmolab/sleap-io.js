@@ -44,10 +44,8 @@ import type {
 } from "../../model/label-image.js";
 import { deflate } from "pako";
 import type { Identity } from "../../model/identity.js";
-import {
-  type Category,
-  categoryCatalogForWrite,
-} from "../../model/category.js";
+import type { Category } from "../../model/category.js";
+import { categoryCatalogForWrite } from "./category-catalog.js";
 import { PredictedInstance3D } from "../../model/instance3d.js";
 import type { LazyDataStore } from "../../model/lazy.js";
 import { buildVideoIdMap } from "../../model/video-id-map.js";
@@ -3008,6 +3006,17 @@ export async function openSlpWriter(
       frameless.identities,
       layout === "v3" ? { carry: new CarrySession(null) } : null,
     );
+    // The 2.x layout writes the header's category catalog now, as the
+    // identities above (its writer writes no category links); a format 3.0
+    // writer writes it when it finishes, with the links of what it appended.
+    if (layout !== "v3") {
+      writeCategoryLinks(
+        file,
+        { instance: [], centroid: [], mask: [], bbox: [], roi: [] },
+        null,
+        frameless.categories,
+      );
+    }
 
     if (layout === "v3") {
       for (const table of ["frames", "instances", "points", "pred_points"]) {
@@ -4327,7 +4336,11 @@ function hasPerDetectionIdentity(labels: Labels): boolean {
   );
 }
 
-/** Whether any detection carries a category or category embedding (format 2.7). */
+/**
+ * Whether the labels need the category subsystem (format 2.7): a category
+ * catalog (`Labels.categories`), or a detection carrying a category or a
+ * category embedding.
+ */
 function hasPerDetectionCategory(labels: Labels): boolean {
   // The catalog alone counts, as in Python (`bool(labels.categories)`).
   if (labels.categories.length > 0) return true;
@@ -5900,12 +5913,18 @@ export function onDiskTablesFromFile(file: any): OnDiskTables {
  * The video SET is covered SEMANTICALLY via `videos` (per-video signatures, see
  * {@link buildVideoSignatures}) rather than a byte-exact `videos_json` compare.
  *
+ * The category catalog (`/categories/name` and `meta_*`) is covered by
+ * `categories` when the caller gives it on both sides (build `onDisk` with
+ * {@link buildExpectedSidecars} from the labels as loaded): an edit of
+ * `Labels.categories` then refuses, so the caller re-saves the whole file.
+ *
  * NOT covered here (the in-place path is only safe for edits that leave these
  * unchanged; the caller must guarantee it, and the app's post-write verify is the
- * final backstop): `identities_json`, `sessions_json`, and the annotation
- * datasets (rois/masks/bboxes/centroids/label_images) — their serializers are
- * complex and reproducing them risks spurious refusals. Extending the gate to
- * those is a follow-up.
+ * final backstop): `identities_json`, `sessions_json`, the per-detection
+ * identity and category links (`/identity/links`, `/categories/links`), and the
+ * annotation datasets (rois/masks/bboxes/centroids/label_images) — their
+ * serializers are complex and reproducing them risks spurious refusals.
+ * Extending the gate to those is a follow-up.
  */
 export interface OnDiskSidecars {
   tracksJson: string[] | null;
@@ -5913,6 +5932,11 @@ export interface OnDiskSidecars {
   metadataJson: string | null;
   /** Per-video signatures (see {@link buildVideoSignatures}). */
   videos: string[] | null;
+  /**
+   * The category catalog (`Labels.categories`, names and metadata) as JSON,
+   * `null` when empty. Optional: compared only when both sides give it.
+   */
+  categories?: string | null;
 }
 
 /**
@@ -5928,6 +5952,9 @@ export function buildExpectedSidecars(labels: Labels): OnDiskSidecars {
     suggestionsJson: buildSuggestionsJson(labels.suggestions, labels.videos),
     metadataJson: buildMetadataJson(labels),
     videos: buildVideoSignatures(labels.videos),
+    categories: labels.categories.length
+      ? JSON.stringify(labels.categories.map((c) => [c.name, c.metadata]))
+      : null,
   };
 }
 
@@ -6175,6 +6202,17 @@ function checkSidecarsUnchanged(
       ok: false,
       reason:
         "the suggestions changed; an in-place save cannot update suggestions_json — re-save the whole file instead",
+    };
+  }
+  if (
+    sidecars.onDisk.categories !== undefined &&
+    sidecars.expected.categories !== undefined &&
+    sidecars.onDisk.categories !== sidecars.expected.categories
+  ) {
+    return {
+      ok: false,
+      reason:
+        "the category catalog changed; an in-place save cannot update /categories — re-save the whole file instead",
     };
   }
   if (!sameStringArray(sidecars.onDisk.videos, sidecars.expected.videos)) {

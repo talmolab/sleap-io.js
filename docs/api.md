@@ -962,15 +962,33 @@ Detections name their category with a string (`instance.category`,
 `bbox.category`, ...). `labels.categories` is the catalog, as Python
 sleap-io's `Labels.categories`: each `Category` has a `name` and string
 `metadata` (for example a color), and the catalog may list categories no
-detection uses. A detection's string matches the first entry of that name.
+detection uses.
 
 The SLP readers (2.x and format 3.0, every read path) and the analysis HDF5
 reader fill it from the file (`/categories/name` with
 `meta_owner`/`meta_key`/`meta_val`, or `category_names` with
 `category_metadata`). The writers write it first, then any other category a
-detection names, so metadata and unused categories survive a round trip.
-`copy()` copies it; `extract()` keeps the categories the extracted detections
-use, as Python does.
+detection names, so metadata and unused categories survive a round trip. The
+2.x streaming writer (`openSlpWriter` with the 2.x layout, and
+`saveSlpMergedFromStores` when it writes 2.x) writes the header's `categories`
+but no per-detection category links.
+
+- `copy()` copies the catalog and each instance's category; `extract()` keeps
+  the catalog entries the extracted detections use, as Python does;
+  `merge()` adds the other labels' entries whose names these labels lack (an
+  entry of the same name here wins).
+- **Names identify categories.** A detection's string names the *first*
+  catalog entry with that name. If the catalog holds two entries of the same
+  name (Python allows it), every detection linked to the second one is linked
+  to the first when this library writes the file.
+- Metadata values are strings, as Python declares them
+  (`dict[str, str]`). An analysis HDF5 file whose `category_metadata` holds
+  other JSON values (numbers, booleans, objects, `null`) reads them back as
+  their JSON text (`true` becomes `"true"`, where Python's `str()` would give
+  `"True"`).
+- An in-place save refuses when `labels.categories` changed, if the caller
+  gives the catalog on both sides of the check (`buildExpectedSidecars`), so
+  the whole file is saved instead.
 
 ```ts
 import { Category } from "@talmolab/sleap-io.js";

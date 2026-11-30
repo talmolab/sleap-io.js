@@ -14,7 +14,7 @@ JavaScript/TypeScript utilities for reading and writing SLEAP `.slp` files with 
 - SLP read/write with format compatibility (formats 1.x, 2.x and 3.0; saves write the 2.x layout or format 3.0, including embedded frames via HDF5 video datasets).
 - Browser-compatible SLP writing via `saveSlpToBytes()`.
 - Streaming-friendly file access (URL, `File`, `FileSystemFileHandle`, `Blob`).
-- Core data model (`Labels`, `LabeledFrame`, `Instance`, `Skeleton`, `Video`, `Centroid`, `Identity`, `Instance3D`, etc.).
+- Core data model (`Labels`, `LabeledFrame`, `Instance`, `Skeleton`, `Video`, `Centroid`, `Identity`, `Category`, `Instance3D`, etc.).
 - ROI, segmentation mask, bounding box, and label image annotations with GeoJSON I/O.
 - Browser-safe segmentation rendering: `SegmentationMask.contours()` boundary tracing (real outlines, not just the bbox) plus `drawMasks`/`drawLabelImage` raster compositing for client-side UIs.
 - Ultralytics YOLO dataset reader/writer (pose, detection, segmentation; Node.js).

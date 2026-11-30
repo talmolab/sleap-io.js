@@ -134,7 +134,8 @@ import {
   RecordingSession,
 } from "../../model/camera.js";
 import { Identity } from "../../model/identity.js";
-import { type Category, categoriesFromCatalog } from "../../model/category.js";
+import type { Category } from "../../model/category.js";
+import { categoriesFromCatalog } from "./category-catalog.js";
 import { Embedding } from "../../model/embedding.js";
 import { StreamingHdf5VideoBackend } from "../../video/streaming-hdf5-video.js";
 import { CropVideoBackend } from "../../video/crop-backend.js";
@@ -1692,31 +1693,29 @@ async function readIdentitiesStreaming(
 /**
  * Read the `/categories` group (SLP 2.7) as `Labels.categories`: the `name`
  * catalog with its optional `meta_owner`/`meta_key`/`meta_val` metadata, as
- * the in-memory reader does. Empty when absent or unreadable.
+ * the in-memory reader does. Empty when absent.
  */
 async function readCategoriesStreaming(
   file: StreamingH5File,
 ): Promise<Category[]> {
-  try {
-    if (!file.keys().includes("categories")) return [];
-    const children = await file.getKeys("categories");
-    if (!children.includes("name")) return [];
-    const text = async (path: string) =>
-      normalizeDatasetArray((await file.getDatasetValue(path)).value).map(
-        (v) => decodeEntryText(v) ?? "",
-      );
-    const names = await text("categories/name");
-    if (!children.includes("meta_owner")) return categoriesFromCatalog(names);
-    return categoriesFromCatalog(names, {
-      owners: normalizeDatasetArray(
-        (await file.getDatasetValue("categories/meta_owner")).value,
-      ).map(Number),
-      keys: await text("categories/meta_key"),
-      values: await text("categories/meta_val"),
-    });
-  } catch {
-    return [];
-  }
+  // Errors propagate, as in the in-memory reader: an unreadable catalog must
+  // not read as "no categories".
+  if (!file.keys().includes("categories")) return [];
+  const children = await file.getKeys("categories");
+  if (!children.includes("name")) return [];
+  const text = async (path: string) =>
+    normalizeDatasetArray((await file.getDatasetValue(path)).value).map(
+      (v) => decodeEntryText(v) ?? "",
+    );
+  const names = await text("categories/name");
+  if (!children.includes("meta_owner")) return categoriesFromCatalog(names);
+  return categoriesFromCatalog(names, {
+    owners: normalizeDatasetArray(
+      (await file.getDatasetValue("categories/meta_owner")).value,
+    ).map(Number),
+    keys: await text("categories/meta_key"),
+    values: await text("categories/meta_val"),
+  });
 }
 
 /**

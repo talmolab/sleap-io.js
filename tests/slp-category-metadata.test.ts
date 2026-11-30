@@ -14,12 +14,21 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, expect } from "./bun-test";
 import { readSlp } from "../src/codecs/slp/read.js";
-import { openSlpWriter, saveSlpToBytes } from "../src/codecs/slp/write.js";
 import {
-  Category,
+  buildExpectedSidecars,
+  buildLabelTableUpdate,
+  checkInPlaceWritable,
+  onDiskTablesFromFile,
+  openSlpWriter,
+  saveSlpMergedFromStores,
+  saveSlpToBytes,
+} from "../src/codecs/slp/write.js";
+import { ready, File as H5File } from "h5wasm/node";
+import { Category } from "../src/model/category.js";
+import {
   categoriesFromCatalog,
   categoryCatalogForWrite,
-} from "../src/model/category.js";
+} from "../src/codecs/slp/category-catalog.js";
 import {
   Instance,
   LabeledFrame,
@@ -276,6 +285,44 @@ describe("labels built here", () => {
     expect(catalog(back)).toEqual(WRITTEN);
   });
 
+  it("keep the catalog through the 2.x streaming writer, as Python reads it", async () => {
+    const labels = labelsWithCatalog();
+    const writer = await openSlpWriter(
+      {
+        skeletons: labels.skeletons,
+        videos: labels.videos,
+        tracks: labels.tracks,
+        categories: labels.categories,
+      },
+      { slpVersion: "v2" },
+    );
+    let bytes: Uint8Array;
+    try {
+      writer.appendFrames(labels.labeledFrames);
+    } finally {
+      bytes = writer.close();
+    }
+    const back = await loadSlp(bytes, { openVideos: false });
+    // The header's catalog; the 2.x streaming writer writes no links, so the
+    // category a detection names outside the catalog is not added.
+    expect(catalog(back)).toEqual(WRITTEN.slice(0, 3));
+  });
+
+  it("keep the catalog through saveSlpMergedFromStores (auto, 2.x stores)", async () => {
+    const stored = await loadSlp(slpBytes(PY_FIXTURE), {
+      openVideos: false,
+      lazy: true,
+    });
+    const store = stored._lazyDataStore;
+    if (!store) throw new Error("no lazy store");
+    const bytes = await saveSlpMergedFromStores([store], {
+      categories: stored.categories,
+    });
+    const back = await loadSlp(bytes, { openVideos: false });
+    expect(back.sourceFormat).toBeNull(); // the 2.x layout
+    expect(catalog(back)).toEqual(catalog(stored));
+  });
+
   it("copy the catalog with copy() and keep the used part with extract()", () => {
     const labels = labelsWithCatalog();
     const copied = labels.copy();
@@ -287,6 +334,96 @@ describe("labels built here", () => {
     expect(catalog(extracted)).toEqual([
       { name: "adult", metadata: { color: "#ff0000", group: "g" } },
     ]);
+  });
+});
+
+describe("copies, extracts and merges keep instance categories", () => {
+  /** Instances only (no annotation names a category). */
+  async function instanceOnly(): Promise<Labels> {
+    return loadSlp(slpBytes(PY_FIXTURE), { openVideos: false });
+  }
+
+  it("copy() keeps each instance's category, score and identity", async () => {
+    const labels = await instanceOnly();
+    const copied = labels.copy();
+    expect(instanceCategories(copied)).toEqual(instanceCategories(labels));
+    expect(catalog(copied)).toEqual(catalog(labels));
+  });
+
+  for (const copy of [true, false]) {
+    it(`extract(copy: ${copy}) keeps instance categories and their catalog entries`, async () => {
+      const labels = await instanceOnly();
+      const extracted = labels.extract([0], copy);
+      expect(instanceCategories(extracted)).toEqual([
+        instanceCategories(labels)[0],
+      ]);
+      // Frame 0 holds "female" and "male".
+      expect(catalog(extracted).map((c) => c.name)).toEqual(["female", "male"]);
+      expect(catalog(extracted)[0].metadata).toEqual({
+        color: "#e6194b",
+        group: "x",
+      });
+    });
+  }
+
+  it("merge() keeps instance categories and unions the catalogs by name", async () => {
+    const target = new Labels({
+      categories: [new Category({ name: "female", metadata: { mine: "1" } })],
+    });
+    const source = await instanceOnly();
+    await target.merge(source);
+    const merged = target.labeledFrames
+      .flatMap((f) => f.instances)
+      .map((i) => i.category ?? null)
+      .sort();
+    expect(merged).toEqual(["female", "male", "plain"]);
+    // The target's entry wins; the others come from the source.
+    expect(catalog(target)).toEqual([
+      { name: "female", metadata: { mine: "1" } },
+      { name: "male", metadata: { color: "#3cb44b" } },
+      { name: "plain", metadata: {} },
+      { name: "unused", metadata: { note: "kept in the catalog" } },
+    ]);
+  });
+});
+
+describe("in-place saves", () => {
+  it("refuse when the category catalog changed, so the whole file is saved", async () => {
+    await ready;
+    const bytes = await saveSlpToBytes(labelsWithCatalog(), {
+      slpVersion: "v2",
+    });
+    const dir = mkdtempSync(join(tmpdir(), "category-inplace-"));
+    const file = join(dir, "cats.slp");
+    writeFileSync(file, bytes);
+    try {
+      const labels = await loadSlp(bytes, { openVideos: false });
+      const onDisk = buildExpectedSidecars(labels);
+      const h5 = new H5File(file, "r");
+      try {
+        const tables = onDiskTablesFromFile(h5);
+        const unchanged = checkInPlaceWritable(
+          buildLabelTableUpdate(labels),
+          tables,
+          { onDisk, expected: buildExpectedSidecars(labels) },
+        );
+        expect(unchanged).toEqual({ ok: true });
+        labels.categories[0].metadata.color = "#00ff00";
+        const changed = checkInPlaceWritable(
+          buildLabelTableUpdate(labels),
+          tables,
+          { onDisk, expected: buildExpectedSidecars(labels) },
+        );
+        expect(changed.ok).toBe(false);
+        expect((changed as { reason: string }).reason).toContain(
+          "category catalog changed",
+        );
+      } finally {
+        h5.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -382,6 +519,22 @@ describe("Python sleap-io reads the catalog this library writes", () => {
         });
         files["analysis.h5"] = await saveAnalysisH5ToBytes(labelsWithCatalog());
       }
+      // The 2.x streaming writer writes the header's catalog (no links).
+      const streamed = labelsWithCatalog();
+      const writer = await openSlpWriter(
+        {
+          skeletons: streamed.skeletons,
+          videos: streamed.videos,
+          tracks: streamed.tracks,
+          categories: streamed.categories,
+        },
+        { slpVersion: "v2" },
+      );
+      try {
+        writer.appendFrames(streamed.labeledFrames);
+      } finally {
+        files["stream_v2.slp"] = writer.close();
+      }
       const paths = Object.entries(files).map(([name, bytes]) => {
         const path = join(dir, name);
         writeFileSync(path, bytes);
@@ -395,6 +548,16 @@ describe("Python sleap-io reads the catalog this library writes", () => {
         ).toString(),
       );
       for (const path of paths) {
+        if (path.endsWith("stream_v2.slp")) {
+          // The header's catalog comes first, with its metadata. The 2.x
+          // streaming writer writes no category links, so Python adds its own
+          // entry for the box's "adult" string after it.
+          expect([path, python[path].slice(0, 3)]).toEqual([
+            path,
+            WRITTEN.slice(0, 3),
+          ]);
+          continue;
+        }
         expect([path, python[path]]).toEqual([path, WRITTEN]);
       }
     } finally {
