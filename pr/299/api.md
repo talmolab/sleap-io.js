@@ -88,6 +88,7 @@ const labels = await loadSlp("/data/session.slp", {
 - `options.format3`: what a later save may do with an SLP format 3.0 file: `"keep"` (default) loads it editable and saves keep format 3.0; `"view"` marks it view-only, so every SLP writer refuses it; `"edit"` saves it in the 2.x layout, dropping what that layout cannot store; `"ask"` throws `SlpFormat3ChoiceError` with a summary of the file, for applications that ask the user first. Without the option, a file holding content this version does not read (the summary's `unreadTables`) throws as `"ask"` does. Ignored for files before 3.0; any other value throws a `TypeError`. See "Opening a format 3.0 file" in the usage guide.
 - `options.cleanLegacyPoints`: whether to clean up the points of a file older than SLP format 3.0, as Python sleap-io's `clean_legacy_points` (default `true`): hidden points get NaN coordinates and stay labelled (absent), and visible points without coordinates become hidden. `false` keeps the stored points as they are. Files in format 3.0 are never changed.
 - `options.legacyHidden`: how hidden points in a file older than 3.0 are read, as Python's `legacy_hidden`: `"absent"` (default) or `"unlabeled"` (not labelled). `"unlabeled"` with `cleanLegacyPoints: false` throws a `TypeError`, as does any other value of either option, before anything is read. The same two options are taken by `loadSlpSet`, `readSlp`, `readSlpLazy` and `readSlpStreaming`. See "Hidden points in files older than format 3.0" in the usage guide.
+- After a raw load, `labels.cleanLegacyPoints(legacyHidden?)` applies the same cleanup in memory and returns the number of points changed (0 unless `labels.sourceFormatId`, the `format_id` of the source file or of the last save, is below 3.0). `sourceFormatId` is `null` for labels built in memory; a save in format 3.0 sets it to 3.0, and a 2.x save keeps a value below 3.0 and otherwise leaves `null`, as Python's `Labels.source_format_id`.
 
 ### `saveSlp(labels, filename, options)`
 Write `.slp` (Node/Electron).
@@ -112,7 +113,7 @@ await saveSlp(labels, "/tmp/roundtrip.slp", {
 - `options.imageFormat`: the image format embedded frames are stored in, as Python's `image_format`: `"png"` (lossless) or `"jpg"` (lossy, smaller); `"jpeg"` is stored as `"jpg"`. With it, frames already encoded in that format are stored verbatim and the rest are decoded and encoded in it, including the images of already-embedded videos stored in another format (a PNG package becomes a JPEG one); a grayscale video stores one-channel images. Omitted (default): new frames are stored as PNG and already-embedded images are copied as they are. See "Image format" in the usage guide.
 - `options.imageQuality`: JPEG quality (0-100, default 95) with `"jpg"`, or PNG compression level (0-9) with `"png"`, as Python's `image_quality`. Needs an explicit `imageFormat`. Frames stored verbatim keep their bytes.
 - Invalid `imageFormat` / `imageQuality` throw before anything is written.
-- `options.slpVersion`: the layout written. `"auto"` (default) writes format 3.0 when the labels were last saved in format 3.0; otherwise the 2.x layout for labels loaded with `format3: "edit"`; otherwise format 3.0 when the format 3.0 defaults are on (`setV3Defaults`), the labels were loaded from a 3.0 file (and not since saved in the 2.x layout), or they hold what only 3.0 can store (with a warning); and the 2.x layout in every other case. `"v2"` always writes the 2.x layout and `"v3"` always format 3.0. Any other value throws before anything is written. See "Which layout a save writes" in the usage guide.
+- `options.slpVersion`: the layout written. `"auto"` (default) writes format 3.0 when the labels were last saved in format 3.0; otherwise the 2.x layout for labels loaded with `format3: "edit"`; otherwise format 3.0 when the format 3.0 defaults are on (`setV3Defaults`), the labels were loaded from a 3.0 file (and not since saved in the 2.x layout), or they hold what only 3.0 can store, including occluded estimates (hidden points with coordinates) unless the labels were loaded raw (`cleanLegacyPoints: false`) from a file older than 3.0 (with a warning); and the 2.x layout in every other case. `"v2"` always writes the 2.x layout and `"v3"` always format 3.0. Any other value throws before anything is written. See "Which layout a save writes" in the usage guide.
 
 ### `saveSlpToBytes(labels, options)`
 Serialize Labels to SLP format and return the bytes. Works in both Node.js and browser environments.
@@ -994,7 +995,14 @@ but no per-detection category links.
   `categories` (from `buildExpectedSidecars` of the labels as loaded), and
   when it doesn't, the check uses the catalog the labels were read with (or
   last saved). Labels not read from a file that have a catalog refuse, since
-  the file's catalog is unknown.
+  the file's catalog is unknown. It also refuses when an instance's
+  category or identity (or their scores) changed since it was read or last
+  saved, since an in-place save does not rewrite `/categories/links` or
+  `/identity/links`. Every full save of the labels (`saveSlp`,
+  `saveSlpToBytes`, `saveSlpSet`, a streaming writer opened with the labels)
+  records the catalog and links it wrote, so the fast path comes back after
+  it. Categories of boxes, centroids, masks and ROIs are not checked (no
+  annotation edit is).
 
 ```ts
 import { Category } from "@talmolab/sleap-io.js";

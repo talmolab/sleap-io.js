@@ -5560,6 +5560,132 @@ var Embedding = class {
   }
 };
 
+// src/codecs/slp/legacy-points.ts
+var LEGACY_HIDDEN_MODES = [
+  "absent",
+  "unlabeled"
+];
+function checkLegacyPointsOptions(options) {
+  const clean = options?.cleanLegacyPoints;
+  const hidden = options?.legacyHidden;
+  if (clean !== void 0 && clean !== null && typeof clean !== "boolean") {
+    throw new TypeError(
+      `cleanLegacyPoints must be a boolean, got ${JSON.stringify(clean)}.`
+    );
+  }
+  if (hidden !== void 0 && !LEGACY_HIDDEN_MODES.includes(hidden)) {
+    throw new TypeError(
+      `legacyHidden must be "absent" or "unlabeled", got ${JSON.stringify(hidden)}.`
+    );
+  }
+  if (clean === false && hidden === "unlabeled") {
+    throw new TypeError(
+      `cleanLegacyPoints: false can't be combined with legacyHidden: "unlabeled".`
+    );
+  }
+  return {
+    clean: clean !== false,
+    hidden: hidden ?? "absent"
+  };
+}
+function isLegacyPointTable(table) {
+  return !!table && !isColumnarTable(table) && Object.keys(table).includes("x");
+}
+function loadedRawLegacyPoints(formatId, choice) {
+  return formatId < 3 && !choice.clean;
+}
+function needsCleanup(x, y, visible, unlabeled, located) {
+  const n = x.length;
+  if (ArrayBuffer.isView(x) && ArrayBuffer.isView(y) && ArrayBuffer.isView(visible) && !(x instanceof BigInt64Array || x instanceof BigUint64Array) && !(y instanceof BigInt64Array || y instanceof BigUint64Array) && !(visible instanceof BigInt64Array || visible instanceof BigUint64Array)) {
+    const xs = x;
+    const ys = y;
+    const vs = visible;
+    for (let i = 0; i < n; i += 1) {
+      const xi = xs[i];
+      const yi = ys[i];
+      const here = !Number.isNaN(xi) && !Number.isNaN(yi);
+      if (vs[i] !== 0 ? !here : unlabeled || here) return true;
+    }
+    return false;
+  }
+  for (let i = 0; i < n; i += 1) {
+    const shown = !!Number(visible[i]);
+    if (shown ? !located(i) : unlabeled || located(i)) return true;
+  }
+  return false;
+}
+function countLegacyCleanup(table, unlabeled) {
+  if (!isLegacyPointTable(table)) return 0;
+  const x = table.x;
+  const y = table.y ?? [];
+  const visible = table.visible ?? [];
+  const labeled = table.labeled;
+  let changed = 0;
+  for (let i = 0; i < x.length; i += 1) {
+    const located = !Number.isNaN(Number(x[i])) && !Number.isNaN(Number(y[i]));
+    const stored = !!Number(visible[i]);
+    const shown = stored && located;
+    const stale = !shown && located;
+    const unlabel = unlabeled && !shown && (labeled ? !!Number(labeled[i]) : true);
+    if (shown !== stored || stale || unlabel) changed += 1;
+  }
+  return changed;
+}
+function copyColumn(column) {
+  const sliceable = column;
+  return typeof sliceable.slice === "function" ? sliceable.slice() : Array.from(column);
+}
+function cleanLegacyPointTable(table, choice) {
+  if (!choice.clean || !isLegacyPointTable(table)) return table;
+  const x = table.x;
+  const y = table.y ?? [];
+  const visible = table.visible ?? [];
+  const n = x.length;
+  const unlabeled = choice.hidden === "unlabeled";
+  const located = (i) => !Number.isNaN(Number(x[i])) && !Number.isNaN(Number(y[i]));
+  if (!needsCleanup(x, y, visible, unlabeled, located)) return table;
+  const outX = copyColumn(x);
+  const outY = copyColumn(y);
+  const outVisible = copyColumn(visible);
+  const labeled = unlabeled ? new Uint8Array(n).fill(1) : null;
+  const typedVisible = ArrayBuffer.isView(outVisible);
+  for (let i = 0; i < n; i += 1) {
+    const shown = !!Number(visible[i]) && located(i);
+    if (shown) continue;
+    outVisible[i] = typedVisible ? 0 : typeof visible[i] === "boolean" ? false : 0;
+    outX[i] = Number.NaN;
+    outY[i] = Number.NaN;
+    if (labeled) labeled[i] = 0;
+  }
+  const out = { ...table, x: outX, y: outY, visible: outVisible };
+  if (labeled) out.labeled = labeled;
+  return out;
+}
+function cleanInstanceLegacyPoints(inst, unlabeled) {
+  const xy = inst._xy;
+  const visible = inst._visible;
+  let labeled = inst._labeled;
+  let changed = 0;
+  for (let i = 0; i < inst._n; i += 1) {
+    const located = !Number.isNaN(xy[2 * i]) && !Number.isNaN(xy[2 * i + 1]);
+    const shown = !!visible[i] && located;
+    const stale = !shown && located;
+    const unlabel = unlabeled && !shown && (labeled ? !!labeled[i] : true);
+    if (shown !== !!visible[i] || stale || unlabel) changed += 1;
+    visible[i] = shown ? 1 : 0;
+    if (stale) {
+      xy[2 * i] = Number.NaN;
+      xy[2 * i + 1] = Number.NaN;
+    }
+    if (unlabel) {
+      labeled ??= new Uint8Array(inst._n).fill(1);
+      labeled[i] = 0;
+    }
+  }
+  inst._labeled = labeled;
+  return changed;
+}
+
 // src/video/libav-h264-decoder.ts
 import {
   CustomVideoDecoder,
@@ -6330,6 +6456,30 @@ function resolveSkeleton(options) {
   throw new Error("fromNumpy requires a skeleton.");
 }
 
+// src/model/loaded-links.ts
+var recorded = /* @__PURE__ */ new WeakMap();
+function stateOf(det) {
+  return {
+    category: det.category || null,
+    categoryScore: det.categoryScore ?? null,
+    identity: det.identity ?? null,
+    identityScore: det.identityScore ?? null
+  };
+}
+var hasLink = (s) => s.category !== null || s.identity !== null;
+function recordLinks(det) {
+  const state = stateOf(det);
+  if (hasLink(state)) recorded.set(det, state);
+  else recorded.delete(det);
+}
+function linksChanged(det) {
+  const now = stateOf(det);
+  const was = recorded.get(det);
+  if (!was) return hasLink(now);
+  const same = (a, b) => a === b || a !== null && b !== null && Number.isNaN(a) && Number.isNaN(b);
+  return now.category !== was.category || now.identity !== was.identity || !same(now.categoryScore, was.categoryScore) || !same(now.identityScore, was.identityScore);
+}
+
 // src/model/video-id-map.ts
 function buildVideoIdMap(framesData, videos) {
   if (framesData[VIDEO_IS_INDEX]) {
@@ -6463,6 +6613,12 @@ var LazyDataStore = class _LazyDataStore {
    * would drop them. @internal
    */
   sourceSessionCount = 0;
+  /**
+   * The store was read from an SLP file older than format 3.0 with
+   * `cleanLegacyPoints: false`, so its hidden coordinates are the file's
+   * stale positions (see `Labels._rawLegacyPoints`). @internal
+   */
+  rawLegacyPoints = false;
   /** Identity catalog for resolving per-instance identity links (SLP 2.5). @internal */
   identities;
   /** owner_id (global instance_id) → [identity_idx, score|null], OWNER_INSTANCE. @internal */
@@ -6520,6 +6676,7 @@ var LazyDataStore = class _LazyDataStore {
       instanceCategoryEmbeddings: this._instanceCategoryEmbeddings
     });
     newStore.sourceSessionCount = this.sourceSessionCount;
+    newStore.rawLegacyPoints = this.rawLegacyPoints;
     newStore.unknownColumns = this.unknownColumns;
     newStore.annotationCarry = this.annotationCarry;
     newStore._centroidByFrame = copyAnnMap(this._centroidByFrame);
@@ -6636,6 +6793,7 @@ var LazyDataStore = class _LazyDataStore {
       }
       const catEmb = this._instanceCategoryEmbeddings?.get(instIdx);
       if (catEmb) instance.categoryEmbedding = catEmb;
+      if (link || catLink) recordLinks(instance);
       instanceById.set(instIdx, instance);
       this._instanceRow.set(instance, instIdx);
       if (Number.isNaN(rawTrackingScore) && this.formatId < 3) {
@@ -7065,6 +7223,95 @@ var Labels = class _Labels {
    * @internal
    */
   _slpLayout = null;
+  /**
+   * Set when the labels were loaded from an SLP file older than format 3.0
+   * with `cleanLegacyPoints: false`: their hidden points with coordinates are
+   * the file's stale positions, not occluded estimates, so a save with
+   * `slpVersion: "auto"` keeps the 2.x layout for them (as Python sleap-io's
+   * `Labels._raw_legacy_points`). Carried by {@link copy}, {@link extract} and
+   * {@link materialize}; cleared by a save in format 3.0.
+   * @internal
+   */
+  _rawLegacyPoints = false;
+  /** @internal See {@link sourceFormatId}. */
+  _sourceFormatId = null;
+  /**
+   * The SLP `format_id` of the file the labels were loaded from or last saved
+   * to, as Python sleap-io's `Labels.source_format_id`. `null` for labels
+   * built in memory or loaded from another format. Below 3.0, the labels came
+   * from a file older than format 3.0 (a file without a `format_id` counts as
+   * 1.0), whose hidden coordinates the readers clear by default (see
+   * {@link cleanLegacyPoints}); the value stays below 3.0 after a clean-up.
+   *
+   * It follows the labels through {@link copy}, {@link extract} and
+   * {@link materialize}; {@link merge} keeps the value of the labels merged
+   * into. New `Labels` built from the frames of loaded labels start with
+   * `null`. A save in format 3.0 sets it to 3.0; a save in the 2.x layout keeps
+   * a value below 3.0 and otherwise leaves `null`, so labels built in memory
+   * are never taken for an old file.
+   */
+  get sourceFormatId() {
+    return this._sourceFormatId;
+  }
+  /**
+   * Clean up, in memory, the points of labels loaded from an SLP file older
+   * than format 3.0, as the readers do on load by default and as Python
+   * sleap-io's `Labels.clean_legacy_points`: hidden points lose their stale
+   * coordinates (SLEAP keeps the last position of a node it hides) and visible
+   * points without coordinates become hidden. With `legacyHidden: "absent"`
+   * (the default) hidden points stay labelled (`PointState.ABSENT`); with
+   * `"unlabeled"` they become not labelled (`PointState.UNLABELED`).
+   *
+   * Labels read with the default cleanup have nothing left to clean (with
+   * `"absent"`, this returns 0); labels read with `cleanLegacyPoints: false`
+   * are cleaned now, and a later `slpVersion: "auto"` save no longer treats
+   * their hidden coordinates as an old file's stale positions.
+   *
+   * Does nothing, and returns 0, unless {@link sourceFormatId} is below 3.0:
+   * labels loaded from (or last saved in) format 3.0, and labels built in
+   * memory, are left as they are, since their hidden points with coordinates
+   * are occluded estimates.
+   *
+   * @param legacyHidden `"absent"` (default) or `"unlabeled"`.
+   * @returns The number of points changed. For lazy labels the store's point
+   *   tables are cleaned, and so are the frames already read from them.
+   * @throws {TypeError} If `legacyHidden` is not `"absent"` or `"unlabeled"`.
+   */
+  cleanLegacyPoints(legacyHidden = "absent") {
+    const { hidden } = checkLegacyPointsOptions({ legacyHidden });
+    const source = this._sourceFormatId;
+    if (source === null || source >= 3) return 0;
+    this._rawLegacyPoints = false;
+    const unlabeled = hidden === "unlabeled";
+    const store = this.isLazy ? this._lazyDataStore : null;
+    if (store) {
+      store.rawLegacyPoints = false;
+      let changed2 = 0;
+      for (const key of ["pointsData", "predPointsData"]) {
+        changed2 += countLegacyCleanup(store[key], unlabeled);
+        store[key] = cleanLegacyPointTable(store[key], { clean: true, hidden });
+      }
+      const frames = this._lazyFrameList;
+      if (frames) {
+        for (const frame of [
+          ...frames._cachedFrames(),
+          ...frames._supplementary
+        ]) {
+          for (const inst of frame.instances) {
+            cleanInstanceLegacyPoints(inst, unlabeled);
+          }
+        }
+      }
+      return changed2;
+    }
+    let changed = 0;
+    for (const frame of this.labeledFrames) {
+      for (const inst of frame.instances) {
+        changed += cleanInstanceLegacyPoints(inst, unlabeled);
+      }
+    }
+    return changed;
+  }
   /**
    * Unknown table columns kept from a format 3.0 file, which a format 3.0
    * save writes back while their rows line up with the records (see
@@ -8216,6 +8463,8 @@ To use, first materialize:
     labelsCopy.sourceFormat = this.sourceFormat;
     labelsCopy._loadedCategories = this._loadedCategories;
     labelsCopy._slpLayout = this._slpLayout;
+    labelsCopy._rawLegacyPoints = this._rawLegacyPoints;
+    labelsCopy._sourceFormatId = this._sourceFormatId;
     labelsCopy._carriedColumns = this._carriedColumns;
     if (options?.openVideos !== void 0) {
       for (const video of labelsCopy.videos) {
@@ -8551,6 +8800,8 @@ To use, first materialize:
    * @param opts.errorMode - `"continue"` (default), `"strict"`, or `"warn"`.
    */
   async merge(other, opts = {}) {
+    const otherSource = other._sourceFormatId;
+    const adoptRawLegacy = this.labeledFrames.length === 0 && !this._lazyFrameList && other._rawLegacyPoints && otherSource !== null && otherSource < 3;
     const skeletonMatcher = coerceSkeletonMatcher(opts.skeleton);
     const videoMatcher = coerceVideoMatcher(opts.video);
     const trackMatcher = coerceTrackMatcher(opts.track);
@@ -8848,6 +9099,12 @@ To use, first materialize:
       }
     }
     this._invalidateIndices();
+    if (adoptRawLegacy) {
+      this._sourceFormatId = otherSource;
+      this._rawLegacyPoints = true;
+      this.sourceFormat = null;
+      this._slpLayout = null;
+    }
     progressCallback?.(total, total, "Merge complete");
     return result;
   }
@@ -9390,6 +9647,8 @@ To use, first materialize:
     labels.sourceFormat = this.sourceFormat;
     labels._loadedCategories = this._loadedCategories;
     labels._slpLayout = this._slpLayout;
+    labels._rawLegacyPoints = this._rawLegacyPoints;
+    labels._sourceFormatId = this._sourceFormatId;
     labels._carriedColumns = this._carriedColumns;
     return labels;
   }
@@ -16519,88 +16778,6 @@ function buildMessage(options) {
   return message;
 }
 
-// src/codecs/slp/legacy-points.ts
-var LEGACY_HIDDEN_MODES = [
-  "absent",
-  "unlabeled"
-];
-function checkLegacyPointsOptions(options) {
-  const clean = options?.cleanLegacyPoints;
-  const hidden = options?.legacyHidden;
-  if (clean !== void 0 && clean !== null && typeof clean !== "boolean") {
-    throw new TypeError(
-      `cleanLegacyPoints must be a boolean, got ${JSON.stringify(clean)}.`
-    );
-  }
-  if (hidden !== void 0 && !LEGACY_HIDDEN_MODES.includes(hidden)) {
-    throw new TypeError(
-      `legacyHidden must be "absent" or "unlabeled", got ${JSON.stringify(hidden)}.`
-    );
-  }
-  if (clean === false && hidden === "unlabeled") {
-    throw new TypeError(
-      `cleanLegacyPoints: false can't be combined with legacyHidden: "unlabeled".`
-    );
-  }
-  return {
-    clean: clean !== false,
-    hidden: hidden ?? "absent"
-  };
-}
-function isLegacyPointTable(table) {
-  return !!table && !isColumnarTable(table) && Object.keys(table).includes("x");
-}
-function needsCleanup(x, y, visible, unlabeled, located) {
-  const n = x.length;
-  if (ArrayBuffer.isView(x) && ArrayBuffer.isView(y) && ArrayBuffer.isView(visible) && !(x instanceof BigInt64Array || x instanceof BigUint64Array) && !(y instanceof BigInt64Array || y instanceof BigUint64Array) && !(visible instanceof BigInt64Array || visible instanceof BigUint64Array)) {
-    const xs = x;
-    const ys = y;
-    const vs = visible;
-    for (let i = 0; i < n; i += 1) {
-      const xi = xs[i];
-      const yi = ys[i];
-      const here = !Number.isNaN(xi) && !Number.isNaN(yi);
-      if (vs[i] !== 0 ? !here : unlabeled || here) return true;
-    }
-    return false;
-  }
-  for (let i = 0; i < n; i += 1) {
-    const shown = !!Number(visible[i]);
-    if (shown ? !located(i) : unlabeled || located(i)) return true;
-  }
-  return false;
-}
-function copyColumn(column) {
-  const sliceable = column;
-  return typeof sliceable.slice === "function" ? sliceable.slice() : Array.from(column);
-}
-function cleanLegacyPointTable(table, choice) {
-  if (!choice.clean || !isLegacyPointTable(table)) return table;
-  const x = table.x;
-  const y = table.y ?? [];
-  const visible = table.visible ?? [];
-  const n = x.length;
-  const unlabeled = choice.hidden === "unlabeled";
-  const located = (i) => !Number.isNaN(Number(x[i])) && !Number.isNaN(Number(y[i]));
-  if (!needsCleanup(x, y, visible, unlabeled, located)) return table;
-  const outX = copyColumn(x);
-  const outY = copyColumn(y);
-  const outVisible = copyColumn(visible);
-  const labeled = unlabeled ? new Uint8Array(n).fill(1) : null;
-  const typedVisible = ArrayBuffer.isView(outVisible);
-  for (let i = 0; i < n; i += 1) {
-    const shown = !!Number(visible[i]) && located(i);
-    if (shown) continue;
-    outVisible[i] = typedVisible ? 0 : typeof visible[i] === "boolean" ? false : 0;
-    outX[i] = Number.NaN;
-    outY[i] = Number.NaN;
-    if (labeled) labeled[i] = 0;
-  }
-  const out = { ...table, x: outX, y: outY, visible: outVisible };
-  if (labeled) out.labeled = labeled;
-  return out;
-}
-
 // src/codecs/slp/source-video.ts
 function buildSourceVideoFromDict(dict, labelsPath) {
   const backend = dict.backend ?? {};
@@ -17279,6 +17456,10 @@ async function readFromStreamingFile(file, url, filenameHint, openVideos = false
             inst.categoryScore = score;
           }
         }
+        for (const ownerId of [...links.keys(), ...catLinks.keys()]) {
+          const inst = allInstances(ownerId);
+          if (inst) recordLinks(inst);
+        }
         for (const [ownerId, emb] of catEmbs) {
           const inst = allInstances(ownerId);
           if (inst) inst.categoryEmbedding = emb;
@@ -17355,6 +17536,8 @@ async function readFromStreamingFile(file, url, filenameHint, openVideos = false
   });
   labels._loadedCategories = categoryCatalogSignature(labels.categories);
   labels.sourceFormat = format3?.sourceFormat ?? null;
+  labels._rawLegacyPoints = loadedRawLegacyPoints(formatId, legacy);
+  labels._sourceFormatId = formatId;
   if (format3) {
     const carried = [
       ...POSE_TABLES,
@@ -17429,6 +17612,7 @@ async function readFromStreamingFile(file, url, filenameHint, openVideos = false
     labels._lazyFrameList = new LazyFrameList(lazyStore);
     labels._lazyDataStore = lazyStore;
     lazyStore.sourceSessionCount = sessions.length;
+    lazyStore.rawLegacyPoints = loadedRawLegacyPoints(formatId, legacy);
   }
   injectSessionFrameResolver(labels);
   return labels;
@@ -19294,13 +19478,63 @@ function refuseFormat3StoreLosses(store, header, writesLinks = false) {
     );
   }
 }
+function once(compute) {
+  let done = false;
+  let value;
+  return () => {
+    if (!done) {
+      value = compute();
+      done = true;
+    }
+    return value;
+  };
+}
+function countsOccludedPoints(rawLegacyPoints) {
+  return !rawLegacyPoints;
+}
+function warnOccludedInLegacyLayout(occluded) {
+  if (occluded <= 0) return;
+  console.warn(
+    `Saving ${occluded} occluded point(s) (hidden, with estimated coordinates) in the SLP 2.x layout: the coordinates are written, but loading the file clears them by default (cleanLegacyPoints: true), reading the points as absent. Save in format 3.0 (slpVersion: "v3") to keep them, or load the file with cleanLegacyPoints: false.`
+  );
+}
+function countOccludedColumns(columns) {
+  const x = columns.x ?? [];
+  const y = columns.y ?? [];
+  const visible = columns.visible ?? [];
+  const labeled = columns.labeled;
+  let count = 0;
+  for (let i = 0; i < x.length; i += 1) {
+    if (Number(visible[i])) continue;
+    if (labeled && labeled[i] != null && !Number(labeled[i])) continue;
+    if (Number.isFinite(Number(x[i])) && Number.isFinite(Number(y[i]))) {
+      count += 1;
+    }
+  }
+  return count;
+}
+function countOccludedInstance(inst) {
+  const xy = inst._xy;
+  const visible = inst._visible;
+  const labeled = inst._labeled;
+  let count = 0;
+  for (let i = 0; i < inst._n; i += 1) {
+    if (visible[i]) continue;
+    if (labeled && !labeled[i]) continue;
+    if (Number.isFinite(xy[2 * i]) && Number.isFinite(xy[2 * i + 1])) {
+      count += 1;
+    }
+  }
+  return count;
+}
 function tablesWithKeys(tables) {
   return tables.filter(([, keys]) => keys.length > 0);
 }
 function ownContent(mark) {
   return !mark || mark.access === "keep";
 }
-function framesLegacyLosses(frames, staticRois = []) {
+function framesLegacyLosses(frames, staticRois = [], rawLegacyPoints = false) {
+  const instances = [];
   let viewOnly = null;
   let keep = false;
   let unlabeledEdit = 0;
@@ -19319,6 +19553,7 @@ function framesLegacyLosses(frames, staticRois = []) {
     if (ownContent(markOf(frame))) ownFrames.push(frame);
     for (const inst of frame.instances) {
       const mark = markOf(inst);
+      instances.push(inst);
       if (mark?.access === "edit") unlabeledEdit += inst.nUnlabeled;
       else if (ownContent(mark)) {
         unlabeledOwn += inst.nUnlabeled;
@@ -19346,7 +19581,10 @@ function framesLegacyLosses(frames, staticRois = []) {
       ["frames", metadataKeysOf(ownFrames)],
       ["bboxes", metadataKeysOf(ownBoxes)]
     ]),
-    keep
+    keep,
+    occluded: once(
+      () => countsOccludedPoints(rawLegacyPoints) ? instances.reduce((n, inst) => n + countOccludedInstance(inst), 0) : 0
+    )
   };
 }
 function refuseViewOnlyRecords(frames, staticRois = []) {
@@ -19404,7 +19642,10 @@ function storeLegacyLosses(store) {
       ["frames", edit ? [] : metadataKeys(store.frameMetadata)],
       ["bboxes", metadataKeysOf(ownBoxes)]
     ]),
-    keep
+    keep,
+    occluded: once(
+      () => countsOccludedPoints(store.rawLegacyPoints) ? countOccludedColumns(store.pointsData) + countOccludedColumns(store.predPointsData) : 0
+    )
   };
 }
 function enforceLegacyLayout(losses, unlabeledAs, options) {
@@ -19429,11 +19670,16 @@ function enforceLegacyLayout(losses, unlabeledAs, options) {
       `Instance, frame and bounding box metadata can't be stored in the SLP 2.x layout and was not saved (${named}).`
     );
   }
+  warnOccludedInLegacyLayout(losses.occluded());
 }
 function refuseViewOnlyLabels(labels) {
   refuseViewOnly(labels);
   const store = labels._lazyDataStore;
-  const losses = labels.isLazy && store ? storeLegacyLosses(store) : framesLegacyLosses(labels.labeledFrames, labels._staticRois);
+  const losses = labels.isLazy && store ? storeLegacyLosses(store) : framesLegacyLosses(
+    labels.labeledFrames,
+    labels._staticRois,
+    labels._rawLegacyPoints
+  );
   if (losses.viewOnly) throw new SlpViewOnlyError(losses.viewOnly);
 }
 function checkSlpSavable(labels, options) {
@@ -19446,7 +19692,11 @@ function checkSlpSavable(labels, options) {
     }
   );
   const store = labels._lazyDataStore;
-  const losses = labels.isLazy && store ? storeLegacyLosses(store) : framesLegacyLosses(labels.labeledFrames, labels._staticRois);
+  const losses = labels.isLazy && store ? storeLegacyLosses(store) : framesLegacyLosses(
+    labels.labeledFrames,
+    labels._staticRois,
+    labels._rawLegacyPoints
+  );
   if (layout === "v3") {
     enforceV3Layout(losses, options?.unlabeledAs);
     if (!labels.isLazy) checkV3Metadata(labels.labeledFrames);
@@ -19459,6 +19709,7 @@ function contentReasons(losses, carriedTables) {
   if (losses.unlabeledOwn > 0) {
     reasons.push(`${losses.unlabeledOwn} point(s) marked as not labelled`);
   }
+  const occludedAt = reasons.length;
   if (losses.metadataKeys.length > 0) {
     const named = losses.metadataKeys.map(([table, keys]) => `${table}: ${keys.join(", ")}`).join("; ");
     reasons.push(`metadata on instances, frames or bounding boxes (${named})`);
@@ -19467,6 +19718,16 @@ function contentReasons(losses, carriedTables) {
     reasons.push(
       `unknown columns kept from a newer file (${carriedTables.join(", ")})`
     );
+  }
+  if (reasons.length === 0) {
+    const occluded = losses.occluded();
+    if (occluded > 0) {
+      reasons.splice(
+        occludedAt,
+        0,
+        `${occluded} occluded point(s) (hidden, with estimated coordinates)`
+      );
+    }
   }
   return reasons;
 }
@@ -19478,7 +19739,11 @@ function sessionsKeep(sessions) {
 }
 function labelsLayoutFacts(labels) {
   const store = labels.isLazy ? labels._lazyDataStore : null;
-  const losses = store ? storeLegacyLosses(store) : framesLegacyLosses(labels.labeledFrames, labels._staticRois);
+  const losses = store ? storeLegacyLosses(store) : framesLegacyLosses(
+    labels.labeledFrames,
+    labels._staticRois,
+    labels._rawLegacyPoints
+  );
   const carried = [
     ...carriedNotEdited(labels._carriedColumns),
     ...store && store.sourceFormat?.access !== "edit" ? storeCarriedTables(store) : []
@@ -19488,7 +19753,7 @@ function labelsLayoutFacts(labels) {
     remembered: labels._slpLayout ?? null,
     editChoice: access === "edit",
     keep: access === "keep" || losses.keep || sessionsKeep(labels.sessions),
-    reasons: contentReasons(losses, carried)
+    reasons: () => contentReasons(losses, carried)
   };
 }
 function carriedNotEdited(carry) {
@@ -19513,7 +19778,7 @@ function storeLayoutFacts(store) {
     remembered: null,
     editChoice: store.sourceFormat?.access === "edit",
     keep: losses.keep,
-    reasons: contentReasons(losses, storeCarriedTables(store))
+    reasons: () => contentReasons(losses, storeCarriedTables(store))
   };
 }
 function framesLayoutFacts(frames) {
@@ -19522,7 +19787,7 @@ function framesLayoutFacts(frames) {
     remembered: null,
     editChoice: false,
     keep: losses.keep,
-    reasons: contentReasons(losses, [])
+    reasons: () => contentReasons(losses, [])
   };
 }
 function decideLayout(facts, slpVersion, warn2 = true) {
@@ -19546,14 +19811,14 @@ function decideLayout(facts, slpVersion, warn2 = true) {
   const reasons = [];
   facts.forEach((f, i) => {
     if (kinds[i] === "edit") return;
-    for (const reason of f.reasons) {
+    for (const reason of f.reasons()) {
       if (!reasons.includes(reason)) reasons.push(reason);
     }
   });
   if (reasons.length === 0) return "v2";
   if (warn2) {
     console.warn(
-      `Saving in SLP format 3.0, which SLEAP and sleap-io < 0.10 cannot open, because the 2.x layout cannot store: ${reasons.join("; ")}. Pass slpVersion: "v3" to choose format 3.0 without this warning, or slpVersion: "v2" to write the 2.x layout, which drops that content or refuses it.`
+      `Saving in SLP format 3.0, which SLEAP and sleap-io < 0.10 cannot open, because the 2.x layout cannot store: ${reasons.join("; ")}. Pass slpVersion: "v3" to choose format 3.0 without this warning, or slpVersion: "v2" to write the 2.x layout, which drops, refuses or warns about that content.`
     );
   }
   return "v3";
@@ -19565,6 +19830,28 @@ function resolveSlpVersion(labels, slpVersion = "auto", options) {
     slpVersion,
     options?.warn ?? true
   );
+}
+function editableInstances(labels) {
+  const frames = labels._lazyFrameList ? [
+    ...labels._lazyFrameList._cachedFrames(),
+    ...labels._lazyFrameList._supplementary
+  ] : labels.labeledFrames;
+  return frames.flatMap((f) => f.instances);
+}
+function rememberSavedLayout(labels, layout, wroteLinks = true) {
+  labels._loadedCategories = categoryCatalogSignature(labels.categories);
+  if (wroteLinks) {
+    for (const inst of editableInstances(labels)) recordLinks(inst);
+  }
+  labels._slpLayout = layout;
+  if (layout === "v3") {
+    labels._sourceFormatId = SLP_FORMAT3_ID;
+    labels._rawLegacyPoints = false;
+    if (labels._lazyDataStore) labels._lazyDataStore.rawLegacyPoints = false;
+    return;
+  }
+  const source = labels._sourceFormatId;
+  labels._sourceFormatId = source !== null && source < 3 ? source : null;
 }
 function enforceV3Layout(losses, unlabeledAs) {
   if (losses.viewOnly) throw new SlpViewOnlyError(losses.viewOnly);
@@ -20878,7 +21165,9 @@ var SlpStreamWriter = class {
     const fs = getH5FileSystem(this.module);
     const bytes = fs.readFile(this.memPath);
     fs.unlink(this.memPath);
-    if (this.headerLabels) this.headerLabels._slpLayout = this.layout;
+    if (this.headerLabels) {
+      rememberSavedLayout(this.headerLabels, this.layout, this.layout === "v3");
+    }
     return bytes;
   }
   /**
@@ -20926,7 +21215,13 @@ var SlpStreamWriter = class {
         }
       }
       if (sink.close) await sink.close();
-      if (this.headerLabels) this.headerLabels._slpLayout = this.layout;
+      if (this.headerLabels) {
+        rememberSavedLayout(
+          this.headerLabels,
+          this.layout,
+          this.layout === "v3"
+        );
+      }
     } finally {
       fs.unlink(this.memPath);
     }
@@ -20959,7 +21254,7 @@ async function openSlpWriter(header, options) {
         remembered: headerLabels?._slpLayout ?? null,
         editChoice: sourceFormat?.access === "edit",
         keep: sourceFormat?.access === "keep" || sessionsKeep(header.sessions ?? []),
-        reasons: []
+        reasons: () => []
       }
     ],
     options?.slpVersion
@@ -21158,8 +21453,7 @@ async function writeSlpBytes(labels, options, { includeEmbeddedData }) {
     includeEmbeddedData,
     imageFormat
   });
-  labels._loadedCategories = categoryCatalogSignature(labels.categories);
-  labels._slpLayout = layout;
+  rememberSavedLayout(labels, layout);
   return bytes;
 }
 async function writeSlpBytesIn(labels, options, layout, {
@@ -21233,13 +21527,21 @@ async function writeSlpBytesIn(labels, options, layout, {
   }
   if (layout === "v3") {
     enforceV3Layout(
-      framesLegacyLosses(labels.labeledFrames, labels._staticRois),
+      framesLegacyLosses(
+        labels.labeledFrames,
+        labels._staticRois,
+        labels._rawLegacyPoints
+      ),
       options?.unlabeledAs
     );
     checkV3Metadata(labels.labeledFrames);
   } else {
     enforceLegacyLayout(
-      framesLegacyLosses(labels.labeledFrames, labels._staticRois),
+      framesLegacyLosses(
+        labels.labeledFrames,
+        labels._staticRois,
+        labels._rawLegacyPoints
+      ),
       options?.unlabeledAs
     );
     for (const table of carriedNotEdited(labels._carriedColumns)) {
@@ -22625,7 +22927,11 @@ function columnsToRows(spec, columns) {
 function buildLabelTableUpdateV3(labels, opts) {
   if (labels.isLazy) labels.materialize();
   enforceV3Layout(
-    framesLegacyLosses(labels.labeledFrames, labels._staticRois),
+    framesLegacyLosses(
+      labels.labeledFrames,
+      labels._staticRois,
+      labels._rawLegacyPoints
+    ),
     opts?.unlabeledAs
   );
   const pose = buildPoseColumnsV3(labels);
@@ -22677,9 +22983,21 @@ function buildLabelTableUpdate(labels, opts) {
   const layout = resolveSlpVersion(labels, checkSlpVersion(opts?.slpVersion), {
     warn: false
   });
-  if (layout === "v3") return buildLabelTableUpdateV3(labels, opts);
+  if (layout === "v3") {
+    const update2 = buildLabelTableUpdateV3(labels, opts);
+    const facts = labelsLayoutFacts(labels);
+    if (facts.remembered !== "v3" && !facts.keep && !facts.editChoice && !getV3Defaults()) {
+      const reasons = facts.reasons();
+      if (reasons.length > 0) update2.layoutReasons = reasons;
+    }
+    return update2;
+  }
   enforceLegacyLayout(
-    framesLegacyLosses(labels.labeledFrames, labels._staticRois),
+    framesLegacyLosses(
+      labels.labeledFrames,
+      labels._staticRois,
+      labels._rawLegacyPoints
+    ),
     opts?.unlabeledAs
   );
   const r = buildLabelTableRows(labels);
@@ -22826,8 +23144,15 @@ function buildExpectedSidecars(labels) {
     metadataJson: buildMetadataJson(labels),
     videos: buildVideoSignatures(labels.videos),
     categories: categoryCatalogSignature(labels.categories),
-    ...labels._loadedCategories !== void 0 ? { loadedCategories: labels._loadedCategories } : {}
+    ...labels._loadedCategories !== void 0 ? { loadedCategories: labels._loadedCategories } : {},
+    linksChanged: instanceLinksChanged(labels)
   };
+}
+function instanceLinksChanged(labels) {
+  for (const inst of editableInstances(labels)) {
+    if (linksChanged(inst)) return true;
+  }
+  return false;
 }
 function sameStringArray(a, b) {
   const aa = a ?? [];
@@ -22870,7 +23195,7 @@ function checkTablesWritable(update, onDisk) {
       if (!od || od.layout !== "columns") {
         return {
           ok: false,
-          reason: `table "${name}" is ${od ? "in the SLP 2.x layout" : "absent"} on disk but the update is in format 3.0 \u2014 re-save the whole file instead`
+          reason: `table "${name}" is ${od ? "in the SLP 2.x layout" : "absent"} on disk but the update is in format 3.0` + (update.layoutReasons?.length ? ` (the labels hold what only format 3.0 stores: ${update.layoutReasons.join("; ")})` : "") + " \u2014 re-save the whole file instead"
         };
       }
       if (table.rows.length !== od.rows) {
@@ -22975,6 +23300,12 @@ function checkSidecarsUnchanged(update, sidecars) {
     return {
       ok: false,
       reason: "the suggestions changed; an in-place save cannot update suggestions_json \u2014 re-save the whole file instead"
+    };
+  }
+  if (sidecars.expected.linksChanged) {
+    return {
+      ok: false,
+      reason: "an instance's category or identity changed; an in-place save cannot update /categories/links or /identity/links \u2014 re-save the whole file instead"
     };
   }
   const current = sidecars.expected.categories;
@@ -30092,6 +30423,8 @@ async function readSlp(source, options) {
     });
     labels._loadedCategories = categoryCatalogSignature(labels.categories);
     labels.sourceFormat = format3?.sourceFormat ?? null;
+    labels._rawLegacyPoints = loadedRawLegacyPoints(formatId, legacy);
+    labels._sourceFormatId = formatId;
     if (format3) {
       const nFrameRows = (framesData.frame_idx ?? []).length;
       const nInstanceRows = (instancesData.instance_type ?? []).length;
@@ -30420,10 +30753,13 @@ async function readSlpLazy(source, options) {
     });
     markSessionSource(sessions, format3?.sourceFormat);
     store.sourceSessionCount = sessions.length;
+    store.rawLegacyPoints = loadedRawLegacyPoints(formatId, legacy);
     labels._lazyFrameList = lazyFrames;
     labels._lazyDataStore = store;
     labels._loadedCategories = categoryCatalogSignature(labels.categories);
     labels.sourceFormat = format3?.sourceFormat ?? null;
+    labels._rawLegacyPoints = loadedRawLegacyPoints(formatId, legacy);
+    labels._sourceFormatId = formatId;
     injectSessionFrameResolver(labels);
     onProgress?.(total, total, "Finalizing");
     return labels;
@@ -30932,6 +31268,14 @@ function attachOwnerType(maps, ownerType, owners, identities) {
     maps.catLinks.get(ownerType),
     maps.catEmbs.get(ownerType)
   );
+  if (ownerType === 0) {
+    for (const links of [maps.idLinks.get(0), maps.catLinks.get(0)]) {
+      for (const ownerId of links?.keys() ?? []) {
+        const owner = owners[ownerId];
+        if (owner) recordLinks(owner);
+      }
+    }
+  }
 }
 function readSessionDataEager(file, labelsPath, nFrames, emscripten) {
   if (!file.get("session_data")) return null;
@@ -34662,6 +35006,7 @@ export {
   Video,
   Identity,
   Embedding,
+  LEGACY_HIDDEN_MODES,
   configureLibavDecoder,
   isLibavDecoderConfigured,
   overrideNativeH264Decodable,
@@ -34739,7 +35084,6 @@ export {
   UnsupportedVideoFormatError,
   createVideoBackend,
   SlpPointSpanError,
-  LEGACY_HIDDEN_MODES,
   StreamingIncompleteError,
   readSlpStreaming,
   V3_DEFAULTS_ENV,

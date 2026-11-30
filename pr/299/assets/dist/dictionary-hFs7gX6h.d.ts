@@ -3066,6 +3066,50 @@ declare class ColumnCarry {
 }
 
 /**
+ * How the SLP readers clean up the points of files older than format 3.0, as
+ * Python sleap-io does (`clean_legacy_points` and `legacy_hidden` of
+ * `load_slp`).
+ *
+ * SLEAP hides a node by clearing its `visible` flag and keeping its last
+ * position, so in a file older than 3.0 a hidden point's coordinates are
+ * stale, not an estimate. By default (`cleanLegacyPoints: true`) a point table
+ * in the 2.x layout is read with:
+ *
+ * - visible points without coordinates made hidden;
+ * - hidden points given NaN coordinates, and kept labelled (Python's
+ *   `PointState.ABSENT`), or, with `legacyHidden: "unlabeled"`, marked as not
+ *   labelled (`PointState.UNLABELED`).
+ *
+ * `cleanLegacyPoints: false` keeps the stored points as they are.
+ * Point tables in the format 3.0 layout are never changed.
+ *
+ * This module has no HDF5 dependency.
+ */
+
+/** How hidden points in SLP files older than 3.0 are read. */
+type LegacyHidden = "absent" | "unlabeled";
+/** The values of {@link LegacyHidden}. */
+declare const LEGACY_HIDDEN_MODES: readonly LegacyHidden[];
+/** The legacy point options of every SLP reader. */
+interface LegacyPointsOptions {
+    /**
+     * Whether to clean up the points of a file older than format 3.0 (default
+     * `true`): hidden points lose their stale coordinates and stay labelled
+     * (absent), and visible points without coordinates become hidden. `false`
+     * keeps the stored points as they are. Files in format 3.0 are never
+     * changed.
+     */
+    cleanLegacyPoints?: boolean;
+    /**
+     * How hidden points in a file older than 3.0 are read: `"absent"` (the
+     * default: labelled, not visible, NaN coordinates) or `"unlabeled"` (not
+     * labelled, not visible, NaN coordinates). `"unlabeled"` can't be combined
+     * with `cleanLegacyPoints: false`.
+     */
+    legacyHidden?: LegacyHidden;
+}
+
+/**
  * Raw data store holding HDF5 dataset arrays for lazy materialization.
  * Keeps the parsed column data from frames/instances/points datasets
  * so individual frames can be materialized on demand.
@@ -3154,6 +3198,12 @@ declare class LazyDataStore {
      * would drop them. @internal
      */
     sourceSessionCount: number;
+    /**
+     * The store was read from an SLP file older than format 3.0 with
+     * `cleanLegacyPoints: false`, so its hidden coordinates are the file's
+     * stale positions (see `Labels._rawLegacyPoints`). @internal
+     */
+    rawLegacyPoints: boolean;
     /** Identity catalog for resolving per-instance identity links (SLP 2.5). @internal */
     identities?: Identity[];
     /** owner_id (global instance_id) → [identity_idx, score|null], OWNER_INSTANCE. @internal */
@@ -3316,6 +3366,59 @@ declare class Labels {
      * @internal
      */
     _slpLayout: "v2" | "v3" | null;
+    /**
+     * Set when the labels were loaded from an SLP file older than format 3.0
+     * with `cleanLegacyPoints: false`: their hidden points with coordinates are
+     * the file's stale positions, not occluded estimates, so a save with
+     * `slpVersion: "auto"` keeps the 2.x layout for them (as Python sleap-io's
+     * `Labels._raw_legacy_points`). Carried by {@link copy}, {@link extract} and
+     * {@link materialize}; cleared by a save in format 3.0.
+     * @internal
+     */
+    _rawLegacyPoints: boolean;
+    /** @internal See {@link sourceFormatId}. */
+    _sourceFormatId: number | null;
+    /**
+     * The SLP `format_id` of the file the labels were loaded from or last saved
+     * to, as Python sleap-io's `Labels.source_format_id`. `null` for labels
+     * built in memory or loaded from another format. Below 3.0, the labels came
+     * from a file older than format 3.0 (a file without a `format_id` counts as
+     * 1.0), whose hidden coordinates the readers clear by default (see
+     * {@link cleanLegacyPoints}); the value stays below 3.0 after a clean-up.
+     *
+     * It follows the labels through {@link copy}, {@link extract} and
+     * {@link materialize}; {@link merge} keeps the value of the labels merged
+     * into. New `Labels` built from the frames of loaded labels start with
+     * `null`. A save in format 3.0 sets it to 3.0; a save in the 2.x layout keeps
+     * a value below 3.0 and otherwise leaves `null`, so labels built in memory
+     * are never taken for an old file.
+     */
+    get sourceFormatId(): number | null;
+    /**
+     * Clean up, in memory, the points of labels loaded from an SLP file older
+     * than format 3.0, as the readers do on load by default and as Python
+     * sleap-io's `Labels.clean_legacy_points`: hidden points lose their stale
+     * coordinates (SLEAP keeps the last position of a node it hides) and visible
+     * points without coordinates become hidden. With `legacyHidden: "absent"`
+     * (the default) hidden points stay labelled (`PointState.ABSENT`); with
+     * `"unlabeled"` they become not labelled (`PointState.UNLABELED`).
+     *
+     * Labels read with the default cleanup have nothing left to clean (with
+     * `"absent"`, this returns 0); labels read with `cleanLegacyPoints: false`
+     * are cleaned now, and a later `slpVersion: "auto"` save no longer treats
+     * their hidden coordinates as an old file's stale positions.
+     *
+     * Does nothing, and returns 0, unless {@link sourceFormatId} is below 3.0:
+     * labels loaded from (or last saved in) format 3.0, and labels built in
+     * memory, are left as they are, since their hidden points with coordinates
+     * are occluded estimates.
+     *
+     * @param legacyHidden `"absent"` (default) or `"unlabeled"`.
+     * @returns The number of points changed. For lazy labels the store's point
+     *   tables are cleaned, and so are the frames already read from them.
+     * @throws {TypeError} If `legacyHidden` is not `"absent"` or `"unlabeled"`.
+     */
+    cleanLegacyPoints(legacyHidden?: LegacyHidden): number;
     /**
      * Unknown table columns kept from a format 3.0 file, which a format 3.0
      * save writes back while their rows line up with the records (see
@@ -4009,4 +4112,4 @@ declare function toDict(labels: Labels, options?: {
 }): LabelsDict;
 declare function fromDict(data: LabelsDict): Labels;
 
-export { IOU_MATCHER as $, InstanceMatcher as A, BoundingBox as B, Centroid as C, TrackMatcher as D, Edge as E, FrameGroup as F, VideoMatcher as G, ConflictResolution as H, Instance as I, MergeError as J, SkeletonMismatchError as K, LOSSLESS_FORMAT3_ASKS as L, type MetadataKindsByTable as M, Node as N, MergeResult as O, type PreviewMetadata as P, MatchResult as Q, ROI as R, Skeleton as S, Track as T, UserROI as U, Video as V, MergeProgressBar as W, STRUCTURE_SKELETON_MATCHER as X, SUBSET_SKELETON_MATCHER as Y, OVERLAP_SKELETON_MATCHER as Z, DUPLICATE_MATCHER as _, type Format3Summary as a, AnnotationType as a$, IDENTITY_INSTANCE_MATCHER as a0, NAME_TRACK_MATCHER as a1, IDENTITY_TRACK_MATCHER as a2, AUTO_VIDEO_MATCHER as a3, PATH_VIDEO_MATCHER as a4, BASENAME_VIDEO_MATCHER as a5, IMAGE_DEDUP_VIDEO_MATCHER as a6, SHAPE_VIDEO_MATCHER as a7, setFsResolver as a8, type FsResolver as a9, type VideoBackendError as aA, SuggestionFrame as aB, PREVIEW_FORMAT_VERSION as aC, DEFAULT_PREVIEW_MAX_SIZE as aD, DEFAULT_PREVIEW_QUALITY as aE, type PreviewFrameOptions as aF, PreviewFrame as aG, type EncodePreviewOptions as aH, encodePreviewJpeg as aI, createPreviewFrameFromPixels as aJ, createPreviewFrameFromVideoFrame as aK, rodriguesTransformation as aL, Camera as aM, CameraGroup as aN, InstanceGroup as aO, RecordingSession as aP, injectSessionFrameResolver as aQ, cloneRecordingSession as aR, makeCameraFromDict as aS, Identity as aT, Category as aU, Embedding as aV, Instance3D as aW, PredictedInstance3D as aX, LazyDataStore as aY, LazyFrameList as aZ, _registerMaskFactory as a_, type MergeStrategy as aa, _relinkFromPredicted as ab, _annotationCentroidXy as ac, _findAnnotationMatches as ad, _findAnnotationLinkMatches as ae, _resolveMergedIsNegative as af, _registerCentroidFactory as ag, _registerBboxFactory as ah, type Point as ai, type PredictedPoint as aj, type PointsArray as ak, type PredictedPointsArray as al, type PointColumns as am, pointsEmpty as an, predictedPointsEmpty as ao, clonePoint as ap, pointsFromArray as aq, predictedPointsFromArray as ar, PointView as as, pointsFromDict as at, predictedPointsFromDict as au, type NodeOrIndex as av, EXISTS_TTL_MS as aw, type CropOptions as ax, resolveCropRect as ay, type VideoBackendErrorKind as az, Symmetry as b, type Geometry as b0, type ROIOptions as b1, rasterizeGeometry as b2, encodeWkb as b3, decodeWkb as b4, PredictedROI as b5, encodeRle as b6, decodeRle as b7, resizeNearest as b8, traceMaskContours as b9, fromDict as bA, cropPoints as bB, uncropPoints as bC, type CropRect as bD, type FlatPoints as bE, type PointPairs as bF, cropFrame as bG, detectGrayscale as bH, grayscaleFrame as bI, type FrameLike as bJ, type RawFrame as bK, type Fill as bL, type RangeSource as bM, type MetadataColumn as bN, type MetadataKind as bO, groupRingsIntoPolygons as ba, type SegmentationMaskOptions as bb, type UserSegmentationMaskOptions as bc, UserSegmentationMask as bd, PredictedSegmentationMask as be, type BboxPadding as bf, type BboxFromInstanceOptions as bg, type BoundingBoxOptions as bh, UserBoundingBox as bi, PredictedBoundingBox as bj, normalizeCentroidSource as bk, getCentroidSkeleton as bl, CENTROID_SKELETON as bm, type CentroidOptions as bn, UserCentroid as bo, PredictedCentroid as bp, type LabelImageObjectInfo as bq, type LabelImageOptions as br, UserLabelImage as bs, PredictedLabelImage as bt, normalizeLabelIds as bu, type VideoFrame as bv, type GetFrameOptions as bw, type VideoBackend as bx, type LabelsDict as by, toDict as bz, SlpFormatError as c, SLP_FORMAT_ID_LIMIT as d, SLP_SUPPORTED_FEATURES as e, SlpFormat3ChoiceError as f, SlpViewOnlyError as g, SlpTableError as h, type Format3Access as i, type Format3Option as j, type SlpSourceFormat as k, Labels as l, LabeledFrame as m, LabelsSet as n, PredictedInstance as o, LabelImage as p, SegmentationMask as q, type RecordMetadata as r, type RecordMetadataValue as s, SkeletonMatchMethod as t, InstanceMatchMethod as u, TrackMatchMethod as v, VideoMatchMethod as w, FrameStrategy as x, ErrorMode as y, SkeletonMatcher as z };
+export { SUBSET_SKELETON_MATCHER as $, FrameStrategy as A, BoundingBox as B, Centroid as C, ErrorMode as D, Edge as E, FrameGroup as F, SkeletonMatcher as G, InstanceMatcher as H, Instance as I, TrackMatcher as J, VideoMatcher as K, LOSSLESS_FORMAT3_ASKS as L, type MetadataKindsByTable as M, Node as N, ConflictResolution as O, type PreviewMetadata as P, MergeError as Q, ROI as R, Skeleton as S, Track as T, UserROI as U, Video as V, SkeletonMismatchError as W, MergeResult as X, MatchResult as Y, MergeProgressBar as Z, STRUCTURE_SKELETON_MATCHER as _, type Format3Summary as a, LazyDataStore as a$, OVERLAP_SKELETON_MATCHER as a0, DUPLICATE_MATCHER as a1, IOU_MATCHER as a2, IDENTITY_INSTANCE_MATCHER as a3, NAME_TRACK_MATCHER as a4, IDENTITY_TRACK_MATCHER as a5, AUTO_VIDEO_MATCHER as a6, PATH_VIDEO_MATCHER as a7, BASENAME_VIDEO_MATCHER as a8, IMAGE_DEDUP_VIDEO_MATCHER as a9, type CropOptions as aA, resolveCropRect as aB, type VideoBackendErrorKind as aC, type VideoBackendError as aD, SuggestionFrame as aE, PREVIEW_FORMAT_VERSION as aF, DEFAULT_PREVIEW_MAX_SIZE as aG, DEFAULT_PREVIEW_QUALITY as aH, type PreviewFrameOptions as aI, PreviewFrame as aJ, type EncodePreviewOptions as aK, encodePreviewJpeg as aL, createPreviewFrameFromPixels as aM, createPreviewFrameFromVideoFrame as aN, rodriguesTransformation as aO, Camera as aP, CameraGroup as aQ, InstanceGroup as aR, RecordingSession as aS, injectSessionFrameResolver as aT, cloneRecordingSession as aU, makeCameraFromDict as aV, Identity as aW, Category as aX, Embedding as aY, Instance3D as aZ, PredictedInstance3D as a_, SHAPE_VIDEO_MATCHER as aa, setFsResolver as ab, type FsResolver as ac, type MergeStrategy as ad, _relinkFromPredicted as ae, _annotationCentroidXy as af, _findAnnotationMatches as ag, _findAnnotationLinkMatches as ah, _resolveMergedIsNegative as ai, _registerCentroidFactory as aj, _registerBboxFactory as ak, type Point as al, type PredictedPoint as am, type PointsArray as an, type PredictedPointsArray as ao, type PointColumns as ap, pointsEmpty as aq, predictedPointsEmpty as ar, clonePoint as as, pointsFromArray as at, predictedPointsFromArray as au, PointView as av, pointsFromDict as aw, predictedPointsFromDict as ax, type NodeOrIndex as ay, EXISTS_TTL_MS as az, Symmetry as b, LazyFrameList as b0, _registerMaskFactory as b1, AnnotationType as b2, type Geometry as b3, type ROIOptions as b4, rasterizeGeometry as b5, encodeWkb as b6, decodeWkb as b7, PredictedROI as b8, encodeRle as b9, type VideoBackend as bA, type LabelsDict as bB, toDict as bC, fromDict as bD, cropPoints as bE, uncropPoints as bF, type CropRect as bG, type FlatPoints as bH, type PointPairs as bI, cropFrame as bJ, detectGrayscale as bK, grayscaleFrame as bL, type FrameLike as bM, type RawFrame as bN, type Fill as bO, type RangeSource as bP, type MetadataColumn as bQ, type MetadataKind as bR, decodeRle as ba, resizeNearest as bb, traceMaskContours as bc, groupRingsIntoPolygons as bd, type SegmentationMaskOptions as be, type UserSegmentationMaskOptions as bf, UserSegmentationMask as bg, PredictedSegmentationMask as bh, type BboxPadding as bi, type BboxFromInstanceOptions as bj, type BoundingBoxOptions as bk, UserBoundingBox as bl, PredictedBoundingBox as bm, normalizeCentroidSource as bn, getCentroidSkeleton as bo, CENTROID_SKELETON as bp, type CentroidOptions as bq, UserCentroid as br, PredictedCentroid as bs, type LabelImageObjectInfo as bt, type LabelImageOptions as bu, UserLabelImage as bv, PredictedLabelImage as bw, normalizeLabelIds as bx, type VideoFrame as by, type GetFrameOptions as bz, SlpFormatError as c, SLP_FORMAT_ID_LIMIT as d, SLP_SUPPORTED_FEATURES as e, SlpFormat3ChoiceError as f, SlpViewOnlyError as g, SlpTableError as h, type Format3Access as i, type Format3Option as j, type SlpSourceFormat as k, Labels as l, LabeledFrame as m, LabelsSet as n, PredictedInstance as o, LabelImage as p, SegmentationMask as q, LEGACY_HIDDEN_MODES as r, type LegacyHidden as s, type LegacyPointsOptions as t, type RecordMetadata as u, type RecordMetadataValue as v, SkeletonMatchMethod as w, InstanceMatchMethod as x, TrackMatchMethod as y, VideoMatchMethod as z };
