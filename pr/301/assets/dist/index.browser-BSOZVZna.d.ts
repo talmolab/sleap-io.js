@@ -1101,6 +1101,16 @@ declare class SlpStreamWriter {
  *
  * `header` may be a `Labels`; labels loaded with `format3: "view"` are refused
  * with {@link SlpViewOnlyError} before anything is created.
+ *
+ * The layout (`slpVersion: "auto"`) is decided from the header's own fields
+ * (a layout remembered from a save, the `format3` choice, the v3 defaults),
+ * not from what the labels hold, unlike `saveSlp` and
+ * `saveSlpMergedFromStores`. So labels whose content needs format 3.0 (for
+ * example points read as unlabelled with `legacyHidden: "unlabeled"` from a
+ * 2.x file, or occluded estimates) open a 2.x writer: `appendStore` and
+ * `appendFrames` then refuse unlabelled points (unless
+ * `unlabeledAs: "absent"`) and warn about occluded estimates. Pass
+ * `slpVersion: "v3"` to keep such content.
  */
 declare function openSlpWriter(header: SlpWriteHeader, options?: {
     slpVersion?: SlpVersion;
