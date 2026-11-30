@@ -9000,6 +9000,8 @@ To use, first materialize:
     if (adoptRawLegacy) {
       this._sourceFormatId = otherSource;
       this._rawLegacyPoints = true;
+      this.sourceFormat = null;
+      this._slpLayout = null;
     }
     progressCallback?.(total, total, "Merge complete");
     return result;

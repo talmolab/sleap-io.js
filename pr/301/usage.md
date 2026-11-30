@@ -514,7 +514,9 @@ frames, and labels with frames they are merged into, are not exempt. An explicit
 `slpVersion: "v2"` writes the coordinates and warns that a default load
 clears them; it does not refuse. Labels with no frames that raw legacy labels
 are merged into take on their exception (and `sourceFormatId`), as in
-Python.
+Python, also when they were themselves read from a 3.0 file and emptied
+(they then count as read from the old file); estimates merged into them
+later count as stale positions too.
 
 A save remembers the layout it wrote, whatever its target: after
 `saveSlp(labels, "share.slp", { slpVersion: "v2" })`, the next default save of
