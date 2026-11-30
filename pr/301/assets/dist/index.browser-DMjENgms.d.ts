@@ -1,4 +1,4 @@
-import { bz as VideoBackend, bO as RangeSource$1, by as GetFrameOptions, bx as VideoFrame, k as SlpSourceFormat, bP as MetadataColumn, l as Labels, V as Video, S as Skeleton, T as Track, aE as SuggestionFrame, aW as Identity, aS as RecordingSession, a_ as LazyDataStore, m as LabeledFrame, bQ as MetadataKind, ac as FsResolver, bF as CropRect, bN as Fill, bG as FlatPoints, bH as PointPairs, bu as UserLabelImage, j as Format3Option, t as LegacyPointsOptions, n as LabelsSet, b2 as Geometry, R as ROI, I as Instance, q as SegmentationMask, o as PredictedInstance, p as LabelImage, B as BoundingBox } from './dictionary-Dva4RfaQ.js';
+import { bz as VideoBackend, bO as RangeSource$1, by as GetFrameOptions, bx as VideoFrame, k as SlpSourceFormat, bP as MetadataColumn, l as Labels, V as Video, S as Skeleton, T as Track, aE as SuggestionFrame, aW as Identity, aS as RecordingSession, a_ as LazyDataStore, m as LabeledFrame, bQ as MetadataKind, ac as FsResolver, bF as CropRect, bN as Fill, bG as FlatPoints, bH as PointPairs, bu as UserLabelImage, j as Format3Option, t as LegacyPointsOptions, n as LabelsSet, b2 as Geometry, R as ROI, I as Instance, q as SegmentationMask, o as PredictedInstance, p as LabelImage, B as BoundingBox } from './dictionary-Bkfvbg78.js';
 import { CustomVideoDecoder, EncodedPacket } from 'mediabunny';
 
 /**
@@ -1272,6 +1272,12 @@ interface LabelTableUpdate {
      * column.
      */
     layout?: SlpLayout;
+    /**
+     * Why `"auto"` chose format 3.0 for the update, when the labels' content
+     * decided it (for example occluded points): named by
+     * {@link checkInPlaceWritable} when a 2.x file can't take the update.
+     */
+    layoutReasons?: string[];
     /** Format 3.0: the record metadata of `/instances` and `/frames`. */
     metadata?: {
         instances: Record<string, MetadataColumn>;

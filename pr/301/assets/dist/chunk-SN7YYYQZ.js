@@ -7192,8 +7192,7 @@ var Labels = class _Labels {
    *
    * @param legacyHidden `"absent"` (default) or `"unlabeled"`.
    * @returns The number of points changed. For lazy labels the store's point
-   *   tables are cleaned: frames read afterwards are cleaned, frames read
-   *   before keep their points.
+   *   tables are cleaned, and so are the frames already read from them.
    * @throws {TypeError} If `legacyHidden` is not `"absent"` or `"unlabeled"`.
    */
   cleanLegacyPoints(legacyHidden = "absent") {
@@ -7209,6 +7208,17 @@ var Labels = class _Labels {
       for (const key of ["pointsData", "predPointsData"]) {
         changed2 += countLegacyCleanup(store[key], unlabeled);
         store[key] = cleanLegacyPointTable(store[key], { clean: true, hidden });
+      }
+      const frames = this._lazyFrameList;
+      if (frames) {
+        for (const frame of [
+          ...frames._cachedFrames(),
+          ...frames._supplementary
+        ]) {
+          for (const inst of frame.instances) {
+            cleanInstanceLegacyPoints(inst, unlabeled);
+          }
+        }
       }
       return changed2;
     }
@@ -8694,6 +8704,8 @@ To use, first materialize:
    * @param opts.errorMode - `"continue"` (default), `"strict"`, or `"warn"`.
    */
   async merge(other, opts = {}) {
+    const otherSource = other._sourceFormatId;
+    const adoptRawLegacy = this.labeledFrames.length === 0 && !this._lazyFrameList && other._rawLegacyPoints && otherSource !== null && otherSource < 3;
     const skeletonMatcher = coerceSkeletonMatcher(opts.skeleton);
     const videoMatcher = coerceVideoMatcher(opts.video);
     const trackMatcher = coerceTrackMatcher(opts.track);
@@ -8985,6 +8997,10 @@ To use, first materialize:
       }
     }
     this._invalidateIndices();
+    if (adoptRawLegacy) {
+      this._sourceFormatId = otherSource;
+      this._rawLegacyPoints = true;
+    }
     progressCallback?.(total, total, "Merge complete");
     return result;
   }
@@ -19264,6 +19280,17 @@ function refuseFormat3StoreLosses(store, header, writesLinks = false) {
     );
   }
 }
+function once(compute) {
+  let done = false;
+  let value;
+  return () => {
+    if (!done) {
+      value = compute();
+      done = true;
+    }
+    return value;
+  };
+}
 function countsOccludedPoints(rawLegacyPoints) {
   return !rawLegacyPoints;
 }
@@ -19309,8 +19336,7 @@ function ownContent(mark) {
   return !mark || mark.access === "keep";
 }
 function framesLegacyLosses(frames, staticRois = [], rawLegacyPoints = false) {
-  const countOccluded = countsOccludedPoints(rawLegacyPoints);
-  let occluded = 0;
+  const instances = [];
   let viewOnly = null;
   let keep = false;
   let unlabeledEdit = 0;
@@ -19329,7 +19355,7 @@ function framesLegacyLosses(frames, staticRois = [], rawLegacyPoints = false) {
     if (ownContent(markOf(frame))) ownFrames.push(frame);
     for (const inst of frame.instances) {
       const mark = markOf(inst);
-      if (countOccluded) occluded += countOccludedInstance(inst);
+      instances.push(inst);
       if (mark?.access === "edit") unlabeledEdit += inst.nUnlabeled;
       else if (ownContent(mark)) {
         unlabeledOwn += inst.nUnlabeled;
@@ -19358,7 +19384,9 @@ function framesLegacyLosses(frames, staticRois = [], rawLegacyPoints = false) {
       ["bboxes", metadataKeysOf(ownBoxes)]
     ]),
     keep,
-    occluded
+    occluded: once(
+      () => countsOccludedPoints(rawLegacyPoints) ? instances.reduce((n, inst) => n + countOccludedInstance(inst), 0) : 0
+    )
   };
 }
 function refuseViewOnlyRecords(frames, staticRois = []) {
@@ -19417,7 +19445,9 @@ function storeLegacyLosses(store) {
       ["bboxes", metadataKeysOf(ownBoxes)]
     ]),
     keep,
-    occluded: countsOccludedPoints(store.rawLegacyPoints) ? countOccludedColumns(store.pointsData) + countOccludedColumns(store.predPointsData) : 0
+    occluded: once(
+      () => countsOccludedPoints(store.rawLegacyPoints) ? countOccludedColumns(store.pointsData) + countOccludedColumns(store.predPointsData) : 0
+    )
   };
 }
 function enforceLegacyLayout(losses, unlabeledAs, options) {
@@ -19442,7 +19472,7 @@ function enforceLegacyLayout(losses, unlabeledAs, options) {
       `Instance, frame and bounding box metadata can't be stored in the SLP 2.x layout and was not saved (${named}).`
     );
   }
-  warnOccludedInLegacyLayout(losses.occluded);
+  warnOccludedInLegacyLayout(losses.occluded());
 }
 function refuseViewOnlyLabels(labels) {
   refuseViewOnly(labels);
@@ -19481,11 +19511,7 @@ function contentReasons(losses, carriedTables) {
   if (losses.unlabeledOwn > 0) {
     reasons.push(`${losses.unlabeledOwn} point(s) marked as not labelled`);
   }
-  if (losses.occluded > 0) {
-    reasons.push(
-      `${losses.occluded} occluded point(s) (hidden, with estimated coordinates)`
-    );
-  }
+  const occludedAt = reasons.length;
   if (losses.metadataKeys.length > 0) {
     const named = losses.metadataKeys.map(([table, keys]) => `${table}: ${keys.join(", ")}`).join("; ");
     reasons.push(`metadata on instances, frames or bounding boxes (${named})`);
@@ -19494,6 +19520,16 @@ function contentReasons(losses, carriedTables) {
     reasons.push(
       `unknown columns kept from a newer file (${carriedTables.join(", ")})`
     );
+  }
+  if (reasons.length === 0) {
+    const occluded = losses.occluded();
+    if (occluded > 0) {
+      reasons.splice(
+        occludedAt,
+        0,
+        `${occluded} occluded point(s) (hidden, with estimated coordinates)`
+      );
+    }
   }
   return reasons;
 }
@@ -19519,7 +19555,7 @@ function labelsLayoutFacts(labels) {
     remembered: labels._slpLayout ?? null,
     editChoice: access === "edit",
     keep: access === "keep" || losses.keep || sessionsKeep(labels.sessions),
-    reasons: contentReasons(losses, carried)
+    reasons: () => contentReasons(losses, carried)
   };
 }
 function carriedNotEdited(carry) {
@@ -19544,7 +19580,7 @@ function storeLayoutFacts(store) {
     remembered: null,
     editChoice: store.sourceFormat?.access === "edit",
     keep: losses.keep,
-    reasons: contentReasons(losses, storeCarriedTables(store))
+    reasons: () => contentReasons(losses, storeCarriedTables(store))
   };
 }
 function framesLayoutFacts(frames) {
@@ -19553,7 +19589,7 @@ function framesLayoutFacts(frames) {
     remembered: null,
     editChoice: false,
     keep: losses.keep,
-    reasons: contentReasons(losses, [])
+    reasons: () => contentReasons(losses, [])
   };
 }
 function decideLayout(facts, slpVersion, warn2 = true) {
@@ -19577,14 +19613,14 @@ function decideLayout(facts, slpVersion, warn2 = true) {
   const reasons = [];
   facts.forEach((f, i) => {
     if (kinds[i] === "edit") return;
-    for (const reason of f.reasons) {
+    for (const reason of f.reasons()) {
       if (!reasons.includes(reason)) reasons.push(reason);
     }
   });
   if (reasons.length === 0) return "v2";
   if (warn2) {
     console.warn(
-      `Saving in SLP format 3.0, which SLEAP and sleap-io < 0.10 cannot open, because the 2.x layout cannot store: ${reasons.join("; ")}. Pass slpVersion: "v3" to choose format 3.0 without this warning, or slpVersion: "v2" to write the 2.x layout, which drops that content or refuses it.`
+      `Saving in SLP format 3.0, which SLEAP and sleap-io < 0.10 cannot open, because the 2.x layout cannot store: ${reasons.join("; ")}. Pass slpVersion: "v3" to choose format 3.0 without this warning, or slpVersion: "v2" to write the 2.x layout, which drops, refuses or warns about that content.`
     );
   }
   return "v3";
@@ -20999,7 +21035,7 @@ async function openSlpWriter(header, options) {
         remembered: headerLabels?._slpLayout ?? null,
         editChoice: sourceFormat?.access === "edit",
         keep: sourceFormat?.access === "keep" || sessionsKeep(header.sessions ?? []),
-        reasons: []
+        reasons: () => []
       }
     ],
     options?.slpVersion
@@ -22713,7 +22749,12 @@ function buildLabelTableUpdate(labels, opts) {
   const layout = resolveSlpVersion(labels, checkSlpVersion(opts?.slpVersion), {
     warn: false
   });
-  if (layout === "v3") return buildLabelTableUpdateV3(labels, opts);
+  if (layout === "v3") {
+    const update2 = buildLabelTableUpdateV3(labels, opts);
+    const reasons = labelsLayoutFacts(labels).reasons();
+    if (reasons.length > 0) update2.layoutReasons = reasons;
+    return update2;
+  }
   enforceLegacyLayout(
     framesLegacyLosses(
       labels.labeledFrames,
@@ -22908,7 +22949,7 @@ function checkTablesWritable(update, onDisk) {
       if (!od || od.layout !== "columns") {
         return {
           ok: false,
-          reason: `table "${name}" is ${od ? "in the SLP 2.x layout" : "absent"} on disk but the update is in format 3.0 \u2014 re-save the whole file instead`
+          reason: `table "${name}" is ${od ? "in the SLP 2.x layout" : "absent"} on disk but the update is in format 3.0` + (update.layoutReasons?.length ? ` (the labels hold what only format 3.0 stores: ${update.layoutReasons.join("; ")})` : "") + " \u2014 re-save the whole file instead"
         };
       }
       if (table.rows.length !== od.rows) {

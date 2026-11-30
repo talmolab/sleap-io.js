@@ -3370,8 +3370,7 @@ declare class Labels {
      *
      * @param legacyHidden `"absent"` (default) or `"unlabeled"`.
      * @returns The number of points changed. For lazy labels the store's point
-     *   tables are cleaned: frames read afterwards are cleaned, frames read
-     *   before keep their points.
+     *   tables are cleaned, and so are the frames already read from them.
      * @throws {TypeError} If `legacyHidden` is not `"absent"` or `"unlabeled"`.
      */
     cleanLegacyPoints(legacyHidden?: LegacyHidden): number;

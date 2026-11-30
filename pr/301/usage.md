@@ -508,10 +508,13 @@ the 2.x layout for them (also after `copy()`, `extract()` and
 `materialize()`, until they are saved once in format 3.0; a 2.x save keeps
 it). The exception belongs to the labels, not to points: every hidden
 coordinate in them counts as stale, also one set after loading, and labels
-merged into them stay exempt, while new labels built from their frames, or
-labels they are merged into, are not. An explicit
+merged into them stay exempt, and labels with no frames take the exception
+on when raw legacy labels are merged into them; new labels built from their
+frames, and labels with frames they are merged into, are not exempt. An explicit
 `slpVersion: "v2"` writes the coordinates and warns that a default load
-clears them; it does not refuse.
+clears them; it does not refuse. Labels with no frames that raw legacy labels
+are merged into take on their exception (and `sourceFormatId`), as in
+Python.
 
 A save remembers the layout it wrote, whatever its target: after
 `saveSlp(labels, "share.slp", { slpVersion: "v2" })`, the next default save of
@@ -538,6 +541,13 @@ before writing them, and names what would be lost. In format 3.0 it writes the
 links and embeddings, so only identities and sessions missing from the header
 are refused there. Save such labels with `saveSlp` or `saveSlpToBytes`, which
 keep everything.
+
+The streaming writer's layout is decided when it opens, from its header. A 2.x
+writer writes occluded estimates (hidden points with coordinates) appended
+later with `appendStore` or `appendFrames`, warning once per append that a
+default load clears them; open the writer with `slpVersion: "v3"` to keep
+them. Stores read raw from a file older than 3.0 (`cleanLegacyPoints: false`)
+don't warn: their hidden coordinates are stale positions.
 
 Files written together share one layout: `saveSlpSet` and
 `saveSlpMergedFromStores` decide once for all of them (format 3.0 if any needs
@@ -709,6 +719,15 @@ checked. Only h5py's booleans are written this way; a table with another
 HDF5 enum is sent to a full save. An in-place save writes back the NaN
 tracking scores of instances read from the file with one (the 2.x readers
 read them as 0), matched by instance, not by row.
+
+Labels read from a 2.x file with the defaults in which a point is then hidden
+but keeps its coordinates (an occluded estimate) need format 3.0 (see "Which
+layout a save writes"), so `buildLabelTableUpdate` builds a 3.0 update and
+`checkInPlaceWritable` refuses it for the 2.x file, naming the occluded points
+as the reason: do a full save (format 3.0, which SLEAP and sleap-io < 0.10
+can't open), clear the hidden point's coordinates, or pass
+`slpVersion: "v2"`. Labels read with `cleanLegacyPoints: false` keep the 2.x
+layout and patch in place.
 
 **If an in-place write throws, the file may be partly written: the caller
 must then do a full save to the same target.** `checkInPlaceWritable` and the
