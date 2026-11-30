@@ -1322,10 +1322,11 @@ interface LabelTableUpdate {
  * The layout follows `opts.slpVersion` (default `"auto"`, decided without a
  * warning, see {@link resolveSlpVersion}): labels loaded from a format 3.0 file
  * (without `format3: "edit"`) build a 3.0 update, patched into their file
- * column by column. A 3.0 update of lazy labels materializes them.
+ * column by column. An update of lazy labels materializes them (in either
+ * layout: the update holds every row).
  *
- * @returns The update. For a 3.0 update of lazy labels, the labels are
- *   materialized first (`labels.materialize()`), so they are eager afterwards.
+ * @returns The update. Lazy labels are materialized first
+ *   (`labels.materialize()`), so they are eager afterwards.
  * @throws {SlpViewOnlyError} For labels loaded with `format3: "view"`.
  * @throws {Error} For unlabelled points with `unlabeledAs: "error"` (see
  *   {@link UnlabeledAs}), in the 2.x layout.
@@ -1490,6 +1491,12 @@ interface OnDiskSidecars {
      * `/categories/links`, so the check refuses then.
      */
     linksChanged?: boolean;
+    /**
+     * Set by {@link buildExpectedSidecars} on the expected side: whether any
+     * instance has an identity or category link. Then a change of the number
+     * of `/instances` rows refuses too, since the links index rows.
+     */
+    hasInstanceLinks?: boolean;
 }
 /**
  * Serialize the sidecars a `labels` would write, for exact comparison against

@@ -737,8 +737,10 @@ checks `writeLabelTablesInPlace` and the worker's `updateLabelsInPlace` run
 before their first write catch what they can, but a failure after the first
 write (an I/O error, a read-back check, a resize the caller's `onDisk` did not
 describe) leaves tables patched and others not, and only a full save repairs
-that. A 3.0 update of lazy labels materializes them
-(`buildLabelTableUpdate` calls `labels.materialize()`).
+that. An update of lazy labels materializes them, in either layout
+(`buildLabelTableUpdate` calls `labels.materialize()`); before 0.6.0-alpha.2 a
+2.x update of lazy labels held no rows, and writing it emptied the file's
+tables.
 
 Every reader (`loadSlp`, `readSlp`, `readSlpLazy`, `readSlpStreaming`, and
 `loadSlpMetadata` and `validateSlpBuffer` in the lite build) throws

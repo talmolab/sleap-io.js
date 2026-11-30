@@ -6467,10 +6467,15 @@ function stateOf(det) {
   };
 }
 var hasLink = (s) => s.category !== null || s.identity !== null;
-function recordLinks(det) {
+function recordLinks(det, row) {
   const state = stateOf(det);
+  if (row !== void 0) state.row = row;
   if (hasLink(state)) recorded.set(det, state);
   else recorded.delete(det);
+}
+function linkedRowMoved(det, row) {
+  const was = recorded.get(det)?.row;
+  return was !== void 0 && was !== row;
 }
 function linksChanged(det) {
   const now = stateOf(det);
@@ -6793,7 +6798,7 @@ var LazyDataStore = class _LazyDataStore {
       }
       const catEmb = this._instanceCategoryEmbeddings?.get(instIdx);
       if (catEmb) instance.categoryEmbedding = catEmb;
-      if (link || catLink) recordLinks(instance);
+      if (link || catLink) recordLinks(instance, instIdx);
       instanceById.set(instIdx, instance);
       this._instanceRow.set(instance, instIdx);
       if (Number.isNaN(rawTrackingScore) && this.formatId < 3) {
@@ -17458,7 +17463,7 @@ async function readFromStreamingFile(file, url, filenameHint, openVideos = false
         }
         for (const ownerId of [...links.keys(), ...catLinks.keys()]) {
           const inst = allInstances(ownerId);
-          if (inst) recordLinks(inst);
+          if (inst) recordLinks(inst, ownerId);
         }
         for (const [ownerId, emb] of catEmbs) {
           const inst = allInstances(ownerId);
@@ -19841,7 +19846,14 @@ function editableInstances(labels) {
 function rememberSavedLayout(labels, layout, wroteLinks = true) {
   labels._loadedCategories = categoryCatalogSignature(labels.categories);
   if (wroteLinks) {
-    for (const inst of editableInstances(labels)) recordLinks(inst);
+    if (labels._lazyFrameList) {
+      for (const inst of editableInstances(labels)) recordLinks(inst);
+    } else {
+      let row = 0;
+      for (const frame of labels.labeledFrames) {
+        for (const inst of frame.instances) recordLinks(inst, row++);
+      }
+    }
   }
   labels._slpLayout = layout;
   if (layout === "v3") {
@@ -22979,6 +22991,7 @@ function buildLabelTableUpdateV3(labels, opts) {
   return update;
 }
 function buildLabelTableUpdate(labels, opts) {
+  if (labels.isLazy) labels.materialize();
   refuseViewOnly(labels);
   const layout = resolveSlpVersion(labels, checkSlpVersion(opts?.slpVersion), {
     warn: false
@@ -23145,14 +23158,33 @@ function buildExpectedSidecars(labels) {
     videos: buildVideoSignatures(labels.videos),
     categories: categoryCatalogSignature(labels.categories),
     ...labels._loadedCategories !== void 0 ? { loadedCategories: labels._loadedCategories } : {},
-    linksChanged: instanceLinksChanged(labels)
+    ...(() => {
+      const links = instanceLinksChanged(labels);
+      return { linksChanged: links.changed, hasInstanceLinks: links.linked };
+    })()
   };
 }
 function instanceLinksChanged(labels) {
-  for (const inst of editableInstances(labels)) {
-    if (linksChanged(inst)) return true;
+  const store = labels._lazyDataStore;
+  let linked = !!(labels._lazyFrameList && (store?._instanceIdentityLinks?.size || store?._instanceCategoryLinks?.size));
+  if (labels._lazyFrameList) {
+    for (const inst of editableInstances(labels)) {
+      if (inst.category || inst.identity) linked = true;
+      if (linksChanged(inst)) return { changed: true, linked: true };
+    }
+    return { changed: false, linked };
   }
-  return false;
+  let row = 0;
+  for (const frame of labels.labeledFrames) {
+    for (const inst of frame.instances) {
+      if (inst.category || inst.identity) linked = true;
+      if (linksChanged(inst) || linkedRowMoved(inst, row)) {
+        return { changed: true, linked: true };
+      }
+      row += 1;
+    }
+  }
+  return { changed: false, linked };
 }
 function sameStringArray(a, b) {
   const aa = a ?? [];
@@ -23165,6 +23197,12 @@ function checkInPlaceWritable(update, onDisk, sidecars) {
   refuseViewOnly(update);
   const tables = checkTablesWritable(update, onDisk);
   if (!tables.ok) return tables;
+  if (sidecars.expected.hasInstanceLinks && onDisk.instances && update.instances.rows.length !== onDisk.instances.rows) {
+    return {
+      ok: false,
+      reason: "instances were added or removed while some carry a category or identity; /categories/links and /identity/links index instance rows, which an in-place save cannot update \u2014 re-save the whole file instead"
+    };
+  }
   return checkSidecarsUnchanged(update, sidecars);
 }
 function isH5pyBool(size, members) {
@@ -31272,7 +31310,7 @@ function attachOwnerType(maps, ownerType, owners, identities) {
     for (const links of [maps.idLinks.get(0), maps.catLinks.get(0)]) {
       for (const ownerId of links?.keys() ?? []) {
         const owner = owners[ownerId];
-        if (owner) recordLinks(owner);
+        if (owner) recordLinks(owner, ownerId);
       }
     }
   }
