@@ -13,7 +13,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, expect } from "./bun-test";
-import { readSlp } from "../src/codecs/slp/read.js";
+import { readSlp, readSlpLazy } from "../src/codecs/slp/read.js";
+import { readFromStreamingFile } from "../src/codecs/slp/read-streaming.js";
 import {
   buildExpectedSidecars,
   buildLabelTableUpdate,
@@ -25,6 +26,7 @@ import {
 } from "../src/codecs/slp/write.js";
 import { ready, File as H5File } from "h5wasm/node";
 import { Category } from "../src/model/category.js";
+import { Identity } from "../src/model/identity.js";
 import {
   categoriesFromCatalog,
   categoryCatalogForWrite,
@@ -41,7 +43,7 @@ import {
   Video,
 } from "../src/index.js";
 import type { SlpVersion } from "../src/codecs/slp/slp-version.js";
-import { slpBytes } from "./slp-format3-files";
+import { slpBytes, streamingFile } from "./slp-format3-files";
 import {
   logSleapIoVersion,
   SLEAP_IO_REQUIREMENT,
@@ -388,6 +390,176 @@ describe("copies, extracts and merges keep instance categories", () => {
   });
 });
 
+describe("identities in copies and extracts", () => {
+  const FILE = "py_written_25_identity.slp";
+  const names = (labels: Labels) =>
+    labels.labeledFrames.map((f) =>
+      f.instances.map((i) => i.identity?.name ?? null),
+    );
+
+  it("extract() keeps the used identities as its own copies, and saves them", async () => {
+    const labels = await loadSlp(slpBytes(FILE), { openVideos: false });
+    const extracted = labels.extract([0]);
+    expect(extracted.identities.map((i) => i.name)).toEqual(["A"]);
+    expect(extracted.identities[0]).toBeInstanceOf(Identity);
+    const inst = extracted.labeledFrames[0].instances[0];
+    expect(inst.identity).toBe(extracted.identities[0]);
+    // A copy: renaming it leaves the original alone.
+    extracted.identities[0].name = "renamed";
+    expect(labels.identities.map((i) => i.name)).toEqual(["A", "B"]);
+    // Saved, the identity reads back.
+    extracted.identities[0].name = "A";
+    const back = await loadSlp(await saveSlpToBytes(extracted), {
+      openVideos: false,
+    });
+    expect(names(back)).toEqual([["A"]]);
+  });
+
+  for (const lazy of [false, true]) {
+    it(`copy() gives the copy its own Identity objects (${lazy ? "lazy" : "eager"})`, async () => {
+      const labels = await loadSlp(slpBytes(FILE), {
+        openVideos: false,
+        lazy,
+      });
+      const copied = labels.copy();
+      if (lazy) {
+        copied.materialize();
+        labels.materialize();
+      }
+      expect(copied.identities.every((i) => i instanceof Identity)).toBe(true);
+      expect(copied.identities[0]).not.toBe(labels.identities[0]);
+      expect(names(copied)).toEqual(names(labels));
+      for (const inst of copied.labeledFrames.flatMap((f) => f.instances)) {
+        if (inst.identity) expect(copied.identities).toContain(inst.identity);
+      }
+      copied.identities[0].name = "renamed";
+      expect(labels.identities[0].name).toBe("A");
+    });
+  }
+});
+
+describe("in-place saves without the catalog on the on-disk side", () => {
+  /** On-disk sidecars as a caller builds them without `categories`. */
+  function withoutCatalog(sidecars: ReturnType<typeof buildExpectedSidecars>) {
+    const { categories: _c, loadedCategories: _l, ...rest } = sidecars;
+    return rest;
+  }
+
+  async function gate(edit: (labels: Labels) => void) {
+    await ready;
+    const bytes = await saveSlpToBytes(labelsWithCatalog(), {
+      slpVersion: "v2",
+    });
+    const dir = mkdtempSync(join(tmpdir(), "category-inplace-"));
+    const file = join(dir, "cats.slp");
+    writeFileSync(file, bytes);
+    try {
+      const labels = await loadSlp(bytes, { openVideos: false });
+      const onDisk = withoutCatalog(buildExpectedSidecars(labels));
+      edit(labels);
+      const h5 = new H5File(file, "r");
+      try {
+        return checkInPlaceWritable(
+          buildLabelTableUpdate(labels),
+          onDiskTablesFromFile(h5),
+          { onDisk, expected: buildExpectedSidecars(labels) },
+        );
+      } finally {
+        h5.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it("keep the fast path when the catalog did not change", async () => {
+    expect(
+      await gate((labels) => {
+        labels.labeledFrames[0].instances[0].points[0].xy = [9, 9];
+      }),
+    ).toEqual({ ok: true });
+  });
+
+  it("refuse an edit of the catalog, so it is not dropped", async () => {
+    const result = await gate((labels) => {
+      labels.categories[0].metadata.color = "#00ff00";
+    });
+    expect(result.ok).toBe(false);
+    expect((result as { reason: string }).reason).toContain(
+      "category catalog changed",
+    );
+  });
+
+  it("track the catalog a full save wrote", async () => {
+    const labels = labelsWithCatalog();
+    expect(labels._loadedCategories).toBeUndefined();
+    await saveSlpToBytes(labels);
+    expect(labels._loadedCategories).toBe(
+      buildExpectedSidecars(labels).categories,
+    );
+  });
+});
+
+describe("a /categories/name dataset of numbers", () => {
+  it("reads as the numbers' text in every reader, as Python's str()", async () => {
+    await ready;
+    const video = new Video({ filename: "n.mp4" });
+    const plain = new Labels({
+      labeledFrames: [
+        new LabeledFrame({
+          video,
+          frameIdx: 0,
+          instances: [
+            Instance.fromArray(
+              [
+                [1, 2],
+                [3, 4],
+              ],
+              SKELETON,
+            ),
+          ],
+        }),
+      ],
+      videos: [video],
+      skeletons: [SKELETON],
+    });
+    const dir = mkdtempSync(join(tmpdir(), "category-numbers-"));
+    const file = join(dir, "numbers.slp");
+    writeFileSync(file, await saveSlpToBytes(plain));
+    try {
+      const h5 = new H5File(file, "a");
+      try {
+        h5.create_group("categories");
+        h5.create_dataset({
+          name: "categories/name",
+          data: new Int32Array([7, 8]),
+          shape: [2],
+          dtype: "<i",
+        });
+      } finally {
+        h5.close();
+      }
+      const want = ["7", "8"];
+      const eager = await readSlp(file, { openVideos: false });
+      expect(eager.categories.map((c) => c.name)).toEqual(want);
+      const lazy = await readSlpLazy(file, { openVideos: false });
+      expect(lazy.categories.map((c) => c.name)).toEqual(want);
+      const { file: sf, close } = await streamingFile(file);
+      try {
+        const streamed = await readFromStreamingFile(
+          sf,
+          "https://example.com/numbers.slp",
+        );
+        expect(streamed.categories.map((c) => c.name)).toEqual(want);
+      } finally {
+        close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("in-place saves", () => {
   it("refuse when the category catalog changed, so the whole file is saved", async () => {
     await ready;
@@ -593,6 +765,29 @@ describe("Python sleap-io reads the catalog this library writes", () => {
           }
           expect([path, python[path]]).toEqual([path, WRITTEN]);
         }
+        // An extract of a Python-written file with identities, saved here:
+        // Python reads the identity of its instance.
+        const source = await loadSlp(slpBytes("py_written_25_identity.slp"), {
+          openVideos: false,
+        });
+        const extractPath = join(dir, "extract.slp");
+        writeFileSync(extractPath, await saveSlpToBytes(source.extract([0])));
+        const identities = JSON.parse(
+          execFileSync(
+            UV_SLEAP_IO_PYTHON.cmd,
+            [
+              ...UV_SLEAP_IO_PYTHON.args,
+              "-c",
+              "import json, sys, sleap_io as sio\n" +
+                "labels = sio.load_slp(sys.argv[1], open_videos=False)\n" +
+                "print(json.dumps([[i.identity.name if i.identity else None " +
+                "for i in lf.instances] for lf in labels.labeled_frames]))",
+              extractPath,
+            ],
+            { timeout: 120000, stdio: ["ignore", "pipe", "pipe"] },
+          ).toString(),
+        );
+        expect(identities).toEqual([["A"]]);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }

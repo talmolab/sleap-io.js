@@ -7,6 +7,18 @@
 import { Category } from "../../model/category.js";
 
 /**
+ * A signature of a category catalog (names and metadata, in order), to tell
+ * whether it changed; `null` for an empty catalog.
+ */
+export function categoryCatalogSignature(
+  categories: readonly Category[],
+): string | null {
+  return categories.length
+    ? JSON.stringify(categories.map((c) => [c.name, c.metadata]))
+    : null;
+}
+
+/**
  * The categories of a catalog read from a file: `names` in catalog order, and
  * entity-attribute-value metadata rows (`owners[i]` is the catalog index of
  * `keys[i]` = `values[i]`), as the SLP `/categories` group stores them. Rows

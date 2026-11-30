@@ -45,7 +45,10 @@ import type {
 import { deflate } from "pako";
 import type { Identity } from "../../model/identity.js";
 import type { Category } from "../../model/category.js";
-import { categoryCatalogForWrite } from "./category-catalog.js";
+import {
+  categoryCatalogForWrite,
+  categoryCatalogSignature,
+} from "./category-catalog.js";
 import { PredictedInstance3D } from "../../model/instance3d.js";
 import type { LazyDataStore } from "../../model/lazy.js";
 import { buildVideoIdMap } from "../../model/video-id-map.js";
@@ -1823,8 +1826,9 @@ export interface SlpWriteHeader {
   suggestions?: SuggestionFrame[];
   identities?: Identity[];
   /**
-   * The category catalog with its metadata (see `Labels.categories`), written
-   * by a format 3.0 writer when it finishes, before any other category a
+   * The category catalog with its metadata (see `Labels.categories`). A 2.x
+   * writer writes it when it opens (with no per-detection links); a format
+   * 3.0 writer writes it when it finishes, before any other category a
    * detection names.
    */
   categories?: Category[];
@@ -3318,6 +3322,8 @@ async function writeSlpBytes(
     includeEmbeddedData,
     imageFormat,
   });
+  // The catalog now on disk, for a later in-place save's check.
+  labels._loadedCategories = categoryCatalogSignature(labels.categories);
   // The next "auto" save of these labels keeps the layout just written.
   labels._slpLayout = layout;
   return bytes;
@@ -5913,10 +5919,11 @@ export function onDiskTablesFromFile(file: any): OnDiskTables {
  * The video SET is covered SEMANTICALLY via `videos` (per-video signatures, see
  * {@link buildVideoSignatures}) rather than a byte-exact `videos_json` compare.
  *
- * The category catalog (`/categories/name` and `meta_*`) is covered by
- * `categories` when the caller gives it on both sides (build `onDisk` with
- * {@link buildExpectedSidecars} from the labels as loaded): an edit of
- * `Labels.categories` then refuses, so the caller re-saves the whole file.
+ * The category catalog (`/categories/name` and `meta_*`) is covered: an edit
+ * of `Labels.categories` refuses, so the caller re-saves the whole file.
+ * `expected` must come from {@link buildExpectedSidecars}; `onDisk` may give
+ * `categories` (build it with `buildExpectedSidecars` from the labels as
+ * loaded), and otherwise the catalog the labels were read with is used.
  *
  * NOT covered here (the in-place path is only safe for edits that leave these
  * unchanged; the caller must guarantee it, and the app's post-write verify is the
@@ -5934,9 +5941,16 @@ export interface OnDiskSidecars {
   videos: string[] | null;
   /**
    * The category catalog (`Labels.categories`, names and metadata) as JSON,
-   * `null` when empty. Optional: compared only when both sides give it.
+   * `null` when empty. Optional on the on-disk side: without it, the check
+   * uses the expected side's {@link loadedCategories}.
    */
   categories?: string | null;
+  /**
+   * Set by {@link buildExpectedSidecars} on the expected side: the catalog
+   * as the labels read it from (or last saved it to) a file. Used when the
+   * on-disk side gives no `categories`.
+   */
+  loadedCategories?: string | null;
 }
 
 /**
@@ -5952,9 +5966,10 @@ export function buildExpectedSidecars(labels: Labels): OnDiskSidecars {
     suggestionsJson: buildSuggestionsJson(labels.suggestions, labels.videos),
     metadataJson: buildMetadataJson(labels),
     videos: buildVideoSignatures(labels.videos),
-    categories: labels.categories.length
-      ? JSON.stringify(labels.categories.map((c) => [c.name, c.metadata]))
-      : null,
+    categories: categoryCatalogSignature(labels.categories),
+    ...(labels._loadedCategories !== undefined
+      ? { loadedCategories: labels._loadedCategories }
+      : {}),
   };
 }
 
@@ -6204,10 +6219,19 @@ function checkSidecarsUnchanged(
         "the suggestions changed; an in-place save cannot update suggestions_json — re-save the whole file instead",
     };
   }
+  // The catalog: compared with the on-disk side's when it gives one, else
+  // with the catalog the labels were read with. Labels not read from a file
+  // with a catalog of their own refuse, since the file's is unknown.
+  const current = sidecars.expected.categories;
+  const onDiskCategories =
+    sidecars.onDisk.categories !== undefined
+      ? sidecars.onDisk.categories
+      : sidecars.expected.loadedCategories;
   if (
-    sidecars.onDisk.categories !== undefined &&
-    sidecars.expected.categories !== undefined &&
-    sidecars.onDisk.categories !== sidecars.expected.categories
+    current !== undefined &&
+    (onDiskCategories === undefined
+      ? current !== null
+      : onDiskCategories !== current)
   ) {
     return {
       ok: false,

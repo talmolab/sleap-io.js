@@ -140,7 +140,10 @@ import {
 } from "../../model/camera.js";
 import { Identity } from "../../model/identity.js";
 import type { Category } from "../../model/category.js";
-import { categoriesFromCatalog } from "./category-catalog.js";
+import {
+  categoriesFromCatalog,
+  categoryCatalogSignature,
+} from "./category-catalog.js";
 import { Embedding } from "../../model/embedding.js";
 import { StreamingHdf5VideoBackend } from "../../video/streaming-hdf5-video.js";
 import { CropVideoBackend } from "../../video/crop-backend.js";
@@ -991,6 +994,7 @@ export async function readFromStreamingFile(
     previewFrames,
   });
   labels.sourceFormat = format3?.sourceFormat ?? null;
+  labels._loadedCategories = categoryCatalogSignature(labels.categories);
   if (format3) {
     // Unknown columns of the tables this reader reads, kept to write back on
     // a format 3.0 save (the pose tables', and the links').
@@ -1719,7 +1723,8 @@ async function readCategoriesStreaming(
   if (!children.includes("name")) return [];
   const text = async (path: string) =>
     normalizeDatasetArray((await file.getDatasetValue(path)).value).map(
-      (v) => decodeEntryText(v) ?? "",
+      // A numeric dataset reads as its values' text, as Python's str().
+      (v) => decodeEntryText(v) ?? String(v ?? ""),
     );
   const names = await text("categories/name");
   if (!children.includes("meta_owner")) return categoriesFromCatalog(names);

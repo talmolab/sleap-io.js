@@ -130,7 +130,10 @@ import {
 } from "../../model/camera.js";
 import { Identity } from "../../model/identity.js";
 import type { Category } from "../../model/category.js";
-import { categoriesFromCatalog } from "./category-catalog.js";
+import {
+  categoriesFromCatalog,
+  categoryCatalogSignature,
+} from "./category-catalog.js";
 import { Embedding } from "../../model/embedding.js";
 import { LazyDataStore, LazyFrameList } from "../../model/lazy.js";
 import { buildVideoIdMap } from "../../model/video-id-map.js";
@@ -572,6 +575,7 @@ export async function readSlp(
       previewFrames,
     });
     labels.sourceFormat = format3?.sourceFormat ?? null;
+    labels._loadedCategories = categoryCatalogSignature(labels.categories);
     if (format3) {
       // Unknown columns, kept to write back on a format 3.0 save.
       const nFrameRows = (framesData.frame_idx ?? []).length;
@@ -1034,6 +1038,7 @@ export async function readSlpLazy(
     labels._lazyFrameList = lazyFrames;
     labels._lazyDataStore = store;
     labels.sourceFormat = format3?.sourceFormat ?? null;
+    labels._loadedCategories = categoryCatalogSignature(labels.categories);
 
     // Wire the lazy frame resolver AFTER _lazyFrameList is attached so ref-backed
     // grouping resolves a single frame on demand (never the full table).
@@ -1694,7 +1699,8 @@ const readCategoryLinks = (
 function readCategoryCatalog(file: any): string[] {
   const ds = file.get("categories/name");
   if (!ds) return [];
-  return (ds.value ?? []).map(decodeStr);
+  // Array.from: a numeric dataset reads as its values' text (Python's str()).
+  return Array.from(ds.value ?? [], decodeStr);
 }
 
 /**
@@ -1709,8 +1715,8 @@ function readCategoryGroup(file: any): Category[] {
   if (!owners) return categoriesFromCatalog(names);
   return categoriesFromCatalog(names, {
     owners: Array.from(owners.value ?? [], Number),
-    keys: (file.get("categories/meta_key")?.value ?? []).map(decodeStr),
-    values: (file.get("categories/meta_val")?.value ?? []).map(decodeStr),
+    keys: Array.from(file.get("categories/meta_key")?.value ?? [], decodeStr),
+    values: Array.from(file.get("categories/meta_val")?.value ?? [], decodeStr),
   });
 }
 

@@ -19,7 +19,7 @@ import {
   cloneRecordingSession,
   injectSessionFrameResolver,
 } from "./camera.js";
-import type { Identity } from "./identity.js";
+import { Identity } from "./identity.js";
 import { Embedding } from "./embedding.js";
 import type { Category } from "./category.js";
 import type { SlpSourceFormat } from "../codecs/slp/format3.js";
@@ -174,6 +174,15 @@ interface DeferredInstanceRef {
   instance: Instance | null;
 }
 
+/** A copy of an identity, with its own metadata object. */
+function copyIdentity(identity: Identity): Identity {
+  return new Identity({
+    name: identity.name,
+    color: identity.color,
+    metadata: structuredClone(identity.metadata ?? {}),
+  });
+}
+
 /**
  * Give a copied instance the identity and category (with their scores and
  * embeddings) of the instance it copies. `identityMap` maps the identities of
@@ -217,6 +226,15 @@ export class Labels {
    */
   categories: Category[];
   previewFrames: PreviewFrame[];
+
+  /**
+   * The signature of `categories` as read from (or last saved to) a file,
+   * for the in-place save's check that the catalog did not change (see
+   * `buildExpectedSidecars`); `undefined` for labels not read from a file.
+   * Carried by {@link copy} and {@link extract}.
+   * @internal
+   */
+  _loadedCategories: string | null | undefined = undefined;
 
   // Static ROIs: not tied to any specific frame (e.g., arena boundaries).
   _staticRois: ROI[];
@@ -1435,7 +1453,7 @@ export class Labels {
     });
 
     // The copy's identities, and the instances' identities mapped onto them.
-    const newIdentities = structuredClone(this.identities);
+    const newIdentities = this.identities.map(copyIdentity);
     const identityMap = new Map<Identity, Identity>(
       this.identities.map((id, i) => [id, newIdentities[i]]),
     );
@@ -1479,7 +1497,7 @@ export class Labels {
     const cloneAncillary = <T extends object>(items: T[]): T[] =>
       items.map((item) => {
         const saved: [string, any][] = [];
-        for (const key of ["video", "track", "instance"] as const) {
+        for (const key of ["video", "track", "instance", "identity"] as const) {
           if (key in item && (item as any)[key] != null) {
             saved.push([key, (item as any)[key]]);
             (item as any)[key] = null;
@@ -1519,6 +1537,8 @@ export class Labels {
           else if (key === "track")
             (clone as any).track = trackMap.get(val) ?? val;
           else if (key === "instance") (clone as any).instance = null;
+          else if (key === "identity")
+            (clone as any).identity = identityMap.get(val) ?? val;
         }
         if (objectRefs) {
           for (const [id, [track]] of objectRefs) {
@@ -1539,6 +1559,11 @@ export class Labels {
       // Annotations are stored on the lazy store's per-frame dicts
       // and will be attached to frames when they are materialized.
       const newStore = this._lazyDataStore!.copy();
+      // The store resolves its instances' identity links through its own
+      // catalog: point it at the copy's identities.
+      newStore.identities = (newStore.identities ?? this.identities).map(
+        (id) => identityMap.get(id) ?? copyIdentity(id),
+      );
       newStore.videos = newVideos;
       newStore.skeletons = newSkeletons;
       newStore.tracks = newTracks;
@@ -1588,7 +1613,7 @@ export class Labels {
           cloneRecordingSession(s, { videoMap }),
         ),
         provenance: { ...this.provenance },
-        identities: structuredClone(this.identities),
+        identities: newIdentities,
         categories: this.categories.map((c) => c.copy()),
         previewFrames: this.previewFrames.map(
           (pf) =>
@@ -1676,6 +1701,7 @@ export class Labels {
 
     labelsCopy.sourceFormat = this.sourceFormat;
     labelsCopy._slpLayout = this._slpLayout;
+    labelsCopy._loadedCategories = this._loadedCategories;
     labelsCopy._carriedColumns = this._carriedColumns;
 
     if (options?.openVideos !== undefined) {
@@ -3187,6 +3213,32 @@ export class Labels {
       .filter((c) => used.has(c.name))
       .map((c) => (copy ? c.copy() : c));
 
+    // The identities the extracted detections use, in catalog order (then any
+    // not in the catalog), as Python's extract keeps them: copies, with the
+    // detections pointing at the copies, when `copy` is set.
+    const detections = labels.labeledFrames.flatMap((lf) => [
+      ...lf.instances,
+      ...lf.centroids,
+      ...lf.bboxes,
+      ...lf.masks,
+      ...lf.rois,
+    ]) as Array<{ identity?: Identity | null }>;
+    const usedIds = new Set<Identity>();
+    for (const det of detections) if (det.identity) usedIds.add(det.identity);
+    const orderedIds = [
+      ...this.identities.filter((id) => usedIds.has(id)),
+      ...[...usedIds].filter((id) => !this.identities.includes(id)),
+    ];
+    if (copy) {
+      const idMap = new Map(orderedIds.map((id) => [id, copyIdentity(id)]));
+      for (const det of detections) {
+        if (det.identity) det.identity = idMap.get(det.identity) ?? null;
+      }
+      labels.identities = orderedIds.map((id) => idMap.get(id) as Identity);
+    } else {
+      labels.identities = orderedIds;
+    }
+
     labels.update();
 
     labels.provenance = { ...labels.provenance };
@@ -3194,6 +3246,7 @@ export class Labels {
       (this.provenance.filename as string | undefined) ?? null;
     labels.sourceFormat = this.sourceFormat;
     labels._slpLayout = this._slpLayout;
+    labels._loadedCategories = this._loadedCategories;
     labels._carriedColumns = this._carriedColumns;
 
     return labels;

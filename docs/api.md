@@ -988,9 +988,13 @@ but no per-detection category links.
   other JSON values (numbers, booleans, objects, `null`) reads them back as
   their JSON text (`true` becomes `"true"`, where Python's `str()` would give
   `"True"`).
-- An in-place save refuses when `labels.categories` changed, if the caller
-  gives the catalog on both sides of the check (`buildExpectedSidecars`), so
-  the whole file is saved instead.
+- An in-place save refuses when `labels.categories` changed, so the whole
+  file is saved instead. Build the `expected` side of `checkInPlaceWritable`
+  with `buildExpectedSidecars(labels)`; the `onDisk` side may give
+  `categories` (from `buildExpectedSidecars` of the labels as loaded), and
+  when it doesn't, the check uses the catalog the labels were read with (or
+  last saved). Labels not read from a file that have a catalog refuse, since
+  the file's catalog is unknown.
 
 ```ts
 import { Category } from "@talmolab/sleap-io.js";
