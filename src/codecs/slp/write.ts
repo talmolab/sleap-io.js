@@ -44,6 +44,10 @@ import type {
 } from "../../model/label-image.js";
 import { deflate } from "pako";
 import type { Identity } from "../../model/identity.js";
+import {
+  type Category,
+  categoryCatalogForWrite,
+} from "../../model/category.js";
 import { PredictedInstance3D } from "../../model/instance3d.js";
 import type { LazyDataStore } from "../../model/lazy.js";
 import { buildVideoIdMap } from "../../model/video-id-map.js";
@@ -1193,7 +1197,7 @@ function writeSlpToFile(
     roi: allRois,
   };
   writeIdentityLinks(file, labels.identities, detections, v3);
-  writeCategoryLinks(file, detections, v3);
+  writeCategoryLinks(file, detections, v3, labels.categories);
   writeEmbeddings(file, detections);
   writePreviewH5(file, previewFrames, labels.videos);
   v3?.carry.finish();
@@ -1281,6 +1285,7 @@ function makeLazySourceLabels(labels: Labels): Labels {
     suggestions: remappedSuggestions,
     sessions: labels.sessions, // safe: verified no swapped refs
     identities: labels.identities,
+    categories: labels.categories,
     provenance: labels.provenance,
     rois: labels._staticRois,
     previewFrames: remappedPreviews,
@@ -1557,7 +1562,7 @@ function writeSlpToFileLazy(
     roi: allRois,
   };
   writeIdentityLinks(file, labels.identities, detections, v3);
-  writeCategoryLinks(file, detections, v3);
+  writeCategoryLinks(file, detections, v3, labels.categories);
   writeEmbeddings(file, detections);
   writePreviewH5(file, previewFrames, labels.videos);
   v3?.carry.finish();
@@ -1819,6 +1824,12 @@ export interface SlpWriteHeader {
   tracks?: Track[];
   suggestions?: SuggestionFrame[];
   identities?: Identity[];
+  /**
+   * The category catalog with its metadata (see `Labels.categories`), written
+   * by a format 3.0 writer when it finishes, before any other category a
+   * detection names.
+   */
+  categories?: Category[];
   sessions?: RecordingSession[];
   provenance?: Record<string, unknown>;
 }
@@ -1923,6 +1934,7 @@ export class SlpStreamWriter {
   private headerLabels: Labels | null = null;
   /** The identity catalog written in the header. */
   private identities: Identity[] = [];
+  private categories: Category[] = [];
   /**
    * Format 3.0: the identity and category of each output instance row that
    * has any (links and embeddings are written at finalize).
@@ -1960,6 +1972,7 @@ export class SlpStreamWriter {
       skeletons: Skeleton[];
       tracks: Track[];
       identities?: Identity[];
+      categories?: Category[];
       sessions?: RecordingSession[];
     },
     layout: SlpLayout = "v2",
@@ -1976,6 +1989,7 @@ export class SlpStreamWriter {
       sessions: (header.sessions ?? []).length > 0,
     };
     this.identities = header.identities ?? [];
+    this.categories = header.categories ?? [];
     this.layout = layout;
     this.headerLabels = headerLabels;
   }
@@ -2800,7 +2814,7 @@ export class SlpStreamWriter {
       };
       const v3: V3Write = { carry: new CarrySession(null) };
       writeIdentityLinks(this.file, this.identities, detections, v3);
-      writeCategoryLinks(this.file, detections, v3);
+      writeCategoryLinks(this.file, detections, v3, this.categories);
       writeEmbeddings(this.file, detections);
       // Record metadata of the rows appended, by output row.
       for (const [table, map, rows] of [
@@ -2976,6 +2990,7 @@ export async function openSlpWriter(
       suggestions: header.suggestions ?? [],
       sessions: header.sessions ?? [],
       identities: header.identities ?? [],
+      categories: header.categories ?? [],
       provenance: header.provenance ?? {},
     });
 
@@ -3007,6 +3022,7 @@ export async function openSlpWriter(
           skeletons: header.skeletons,
           tracks: header.tracks ?? [],
           identities: header.identities ?? [],
+          categories: header.categories ?? [],
           sessions: header.sessions ?? [],
         },
         layout,
@@ -3110,6 +3126,8 @@ export interface MergeStoresOptions {
   slpVersion?: SlpVersion;
   sessions?: RecordingSession[];
   identities?: Identity[];
+  /** The category catalog with its metadata (see `Labels.categories`). */
+  categories?: Category[];
   suggestions?: SuggestionFrame[];
   provenance?: Record<string, unknown>;
   windowFrames?: number;
@@ -3166,6 +3184,7 @@ async function buildMergedWriter(
       tracks,
       suggestions: options?.suggestions,
       identities: options?.identities,
+      categories: options?.categories,
       sessions: options?.sessions,
       provenance: options?.provenance,
     },
@@ -3445,6 +3464,7 @@ async function writeSlpBytesIn(
       provenance: labels.provenance,
       rois: labels._staticRois,
       identities: labels.identities,
+      categories: labels.categories,
       previewFrames: labels.previewFrames.map((pf) => {
         const idx = labels.videos.indexOf(pf.video);
         const targetVideo = idx >= 0 ? restoredVideos[idx] : pf.video;
@@ -3641,7 +3661,8 @@ function writeMetadata(
   }
 
   // v2.7: class/category subsystem (/categories catalog + /categories/links +
-  // category_* embeddings), gated on a detection actually carrying a category.
+  // category_* embeddings), when the labels have a category catalog or a
+  // detection carries a category (Python: `bool(labels.categories)`).
   if (hasPerDetectionCategory(labels)) {
     formatId = Math.max(formatId, 2.7);
   }
@@ -4182,39 +4203,30 @@ function writeEmbeddings(file: any, c: DetectionCollections): void {
   );
 }
 
-/** Distinct non-empty category strings across all detections, in first-seen order
- * (the `/categories/name` catalog). JS categories are plain strings, so the catalog
- * is derived from the strings themselves (no per-category metadata). */
-function collectCategoryCatalog(c: DetectionCollections): string[] {
-  const seen = new Set<string>();
-  const catalog: string[] = [];
-  for (const [, list] of ownerCollections(c)) {
-    for (const det of list) {
-      const cat = det.category;
-      if (cat && !seen.has(cat)) {
-        seen.add(cat);
-        catalog.push(cat);
-      }
-    }
-  }
-  return catalog;
-}
-
 /**
- * Write the class/category subsystem (SLP 2.7): the `/categories/name` catalog
- * (distinct category strings) + `/categories/links` (owner_type, owner_id,
- * category_idx, category_score) — one row per detection with a non-empty category,
- * flat-2-D `<d`+field_names (the Python reader converts it, sleap-io#548). No-op
- * when no detection carries a category.
+ * Write the class/category subsystem (SLP 2.7), as Python writes it: the
+ * `/categories/name` catalog (`categories`, the labels' catalog, then every
+ * other category string a detection names, in first-seen order), its
+ * metadata as `meta_owner`/`meta_key`/`meta_val` rows when any category has
+ * some, and `/categories/links` (owner_type, owner_id, category_idx,
+ * category_score), one row per detection with a non-empty category, as a
+ * flat-2-D `<d`+field_names table (the Python reader converts it,
+ * sleap-io#548) or, in format 3.0, a group of columns. No-op when there is no
+ * category at all.
  */
 function writeCategoryLinks(
   file: any,
   c: DetectionCollections,
   v3?: V3Write | null,
+  categories?: readonly Category[] | null,
 ): void {
-  const catalog = collectCategoryCatalog(c);
-  if (!catalog.length) return;
-  const catToIdx = new Map<string, number>(catalog.map((n, i) => [n, i]));
+  const used = function* () {
+    for (const [, list] of ownerCollections(c)) {
+      for (const det of list) yield det.category;
+    }
+  };
+  const catalog = categoryCatalogForWrite(categories, used());
+  if (!catalog.names.length) return;
   const rows: number[][] = [];
   for (const [ownerType, list] of ownerCollections(c)) {
     list.forEach((det, ownerId) => {
@@ -4223,14 +4235,25 @@ function writeCategoryLinks(
       rows.push([
         ownerType,
         ownerId,
-        catToIdx.get(cat) as number,
+        catalog.index.get(cat) as number,
         det.categoryScore ?? Number.NaN,
       ]);
     });
   }
-  if (!rows.length) return;
   file.create_group("categories");
-  file.create_dataset({ name: "categories/name", data: catalog });
+  file.create_dataset({ name: "categories/name", data: catalog.names });
+  const { owners, keys, values } = catalog.metadata;
+  if (owners.length) {
+    file.create_dataset({
+      name: "categories/meta_owner",
+      data: new Int32Array(owners),
+      shape: [owners.length],
+      dtype: "<i", // int32, as Python writes it (see writeIdentities)
+    });
+    file.create_dataset({ name: "categories/meta_key", data: keys });
+    file.create_dataset({ name: "categories/meta_val", data: values });
+  }
+  if (!rows.length) return;
   if (v3) {
     writeLinkTableV3(file, "categories", rows, v3);
     return;
@@ -4306,6 +4329,8 @@ function hasPerDetectionIdentity(labels: Labels): boolean {
 
 /** Whether any detection carries a category or category embedding (format 2.7). */
 function hasPerDetectionCategory(labels: Labels): boolean {
+  // The catalog alone counts, as in Python (`bool(labels.categories)`).
+  if (labels.categories.length > 0) return true;
   const store = labels.isLazy ? labels._lazyDataStore : null;
   if (
     store?._instanceCategoryLinks?.size ||

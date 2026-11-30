@@ -129,6 +129,7 @@ import {
   RecordingSession,
 } from "../../model/camera.js";
 import { Identity } from "../../model/identity.js";
+import { type Category, categoriesFromCatalog } from "../../model/category.js";
 import { Embedding } from "../../model/embedding.js";
 import { LazyDataStore, LazyFrameList } from "../../model/lazy.js";
 import { buildVideoIdMap } from "../../model/video-id-map.js";
@@ -555,6 +556,7 @@ export async function readSlp(
       suggestions,
       sessions,
       identities,
+      categories: pdMaps.categories,
       provenance: (metadataJson?.provenance as Record<string, unknown>) ?? {},
       rois: staticRois,
       previewFrames,
@@ -1007,6 +1009,7 @@ export async function readSlpLazy(
       suggestions,
       sessions,
       identities,
+      categories: pdMaps.categories,
       provenance: (metadataJson?.provenance as Record<string, unknown>) ?? {},
       previewFrames,
     });
@@ -1681,6 +1684,23 @@ function readCategoryCatalog(file: any): string[] {
 }
 
 /**
+ * Read the `/categories` group (SLP 2.7) as `Labels.categories`: the `name`
+ * catalog with the optional entity-attribute-value metadata
+ * (`meta_owner`/`meta_key`/`meta_val`), as Python's `read_categories`. The
+ * same in every layout. Empty when the group is absent.
+ */
+function readCategoryGroup(file: any): Category[] {
+  const names = readCategoryCatalog(file);
+  const owners = file.get("categories/meta_owner");
+  if (!owners) return categoriesFromCatalog(names);
+  return categoriesFromCatalog(names, {
+    owners: Array.from(owners.value ?? [], Number),
+    keys: (file.get("categories/meta_key")?.value ?? []).map(decodeStr),
+    values: (file.get("categories/meta_val")?.value ?? []).map(decodeStr),
+  });
+}
+
+/**
  * Read one `/embeddings` triple — `(vectors, owner_type, owner_id)` (identity, SLP
  * 2.5) or `(category_vectors, category_owner_type, category_owner_id)` (category,
  * SLP 2.7) — a plain `(N, D)` float matrix + parallel join columns. Returns
@@ -1793,6 +1813,8 @@ interface PerDetectionMaps {
   catLinks: Map<number, Map<number, [number, number | null]>>;
   catEmbs: Map<number, Map<number, Embedding>>;
   categoryCatalog: string[];
+  /** The catalog with each category's metadata (`Labels.categories`). */
+  categories: Category[];
 }
 
 function readPerDetectionMaps(
@@ -1806,6 +1828,7 @@ function readPerDetectionMaps(
     catLinks: readCategoryLinks(file, labelsPath, emscripten),
     catEmbs: readCategoryEmbeddings(file),
     categoryCatalog: readCategoryCatalog(file),
+    categories: readCategoryGroup(file),
   };
 }
 

@@ -575,22 +575,15 @@ describe("format 3.0 tables read as their 2.x twins", () => {
 });
 
 describe("what the streaming reader does not read", () => {
-  const CATEGORY_META = [
-    "categories/meta_key",
-    "categories/meta_owner",
-    "categories/meta_val",
-  ];
-
   it("is in its summary, and an edit drops only what that lists", async () => {
     const eager = (await readSlp(slpPath(V3), EDIT)).sourceFormat?.summary;
-    expect(eager?.unreadTables).toEqual(CATEGORY_META);
+    expect(eager?.unreadTables).toEqual([]);
     const streamed = await readStreaming(V3);
     const summary = streamed.sourceFormat?.summary;
     // Its ROIs, masks and label images, and the links of detections other
     // than instances, are not read by the streaming reader.
     expect(summary?.unreadTables).toEqual(
       [
-        ...CATEGORY_META,
         "categories/links",
         "identity/links",
         "label_images",
@@ -600,8 +593,10 @@ describe("what the streaming reader does not read", () => {
     );
     expect(summary?.lossless).toBe(false);
     expect(streamed.labeledFrames.flatMap((f) => f.rois)).toEqual([]);
+    // The eager reader reads all of it, so an edit drops nothing there.
+    expect(eager?.lossless).toBe(true);
     // The rest of the summary is the eager reader's.
-    expect({ ...summary, unreadTables: [] }).toEqual({
+    expect({ ...summary, unreadTables: [], lossless: true }).toEqual({
       ...eager,
       unreadTables: [],
     });
@@ -638,7 +633,7 @@ describe("what the streaming reader does not read", () => {
   it("links of instances only are not listed", async () => {
     // format3_label_images_blob.slp links instances only (no other detection).
     const summary = (await readStreaming(BLOB)).sourceFormat?.summary;
-    expect(summary?.unreadTables).toEqual([...CATEGORY_META, "label_images"]);
+    expect(summary?.unreadTables).toEqual(["label_images"]);
     expect(
       (await readStreaming("format3_pose.slp")).sourceFormat?.summary
         .unreadTables,
@@ -766,11 +761,7 @@ describe("loadSlp in a browser does not lose what the streaming reader skips", (
     const s = describe3(labels);
     expect(s).toEqual(describe3(await readSlp(slpPath(V3), EDIT)));
     expect(s.frames.flatMap((f) => f.masks)).toHaveLength(3);
-    expect(labels.sourceFormat?.summary.unreadTables).toEqual([
-      "categories/meta_key",
-      "categories/meta_owner",
-      "categories/meta_val",
-    ]);
+    expect(labels.sourceFormat?.summary.unreadTables).toEqual([]);
   });
 
   it("streams a file the streaming reader reads in full", async () => {
@@ -1197,13 +1188,8 @@ describe("unknown columns of the format 3.0 tables", () => {
       const summary = (await readSlp(slpPath(name), EDIT)).sourceFormat
         ?.summary;
       expect([name, summary?.unknownColumns]).toEqual([name, []]);
-      // What they hold that an edit drops: the metadata of a category, which
-      // this version does not read (categories are plain strings).
-      expect([name, summary?.unreadTables]).toEqual([
-        name,
-        ["categories/meta_key", "categories/meta_owner", "categories/meta_val"],
-      ]);
-      expect(summary?.lossless).toBe(false);
+      // Their category metadata is read, and the 2.x layout stores it.
+      expect([name, summary?.unreadTables]).toEqual([name, []]);
     }
   });
 

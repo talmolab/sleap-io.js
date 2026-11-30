@@ -439,8 +439,8 @@ describe('the "auto" rule', () => {
 
   it("asks, without the option, for a file holding what this version does not read", async () => {
     // A save in either layout would drop what is not read: events and a
-    // table of a newer writer, category metadata, and (streaming reader)
-    // ROIs, masks and label images.
+    // table of a newer writer, and (streaming reader) ROIs, masks and label
+    // images. Category metadata is read (format3_tables.slp has some).
     const cases: Array<[string, string, () => Promise<Labels>, string[]]> = [
       [
         "readSlp",
@@ -461,22 +461,10 @@ describe('the "auto" rule', () => {
         ["event_types", "events", "future_table"],
       ],
       [
-        "readSlp",
-        "format3_tables.slp",
-        () => readSlp(slpPath("format3_tables.slp"), { openVideos: false }),
-        ["categories/meta_key"],
-      ],
-      [
-        "readSlpLazy",
-        "format3_tables.slp",
-        () => readSlpLazy(slpPath("format3_tables.slp"), { openVideos: false }),
-        ["categories/meta_key"],
-      ],
-      [
         "streaming",
         "format3_tables.slp",
         () => readStreaming("format3_tables.slp"),
-        ["categories/meta_key", "label_images", "masks", "rois"],
+        ["label_images", "masks", "rois"],
       ],
     ];
     for (const [label, name, read, unread] of cases) {

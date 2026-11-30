@@ -73,7 +73,7 @@ export interface Format3Summary {
   /**
    * Members of the file this version does not read at all, as paths: other
    * tables (for example `events` and `event_types`), and members of groups it
-   * reads in part (for example `categories/meta_key`). See
+   * reads in part (for example `session_data/future_member`). See
    * {@link unreadMembers}.
    */
   unreadTables: string[];
@@ -271,14 +271,10 @@ const READ_TOP_LEVEL: ReadonlySet<string> = new Set([
   "preview",
 ]);
 
-/**
- * The members of the groups this version reads that it reads. Category
- * metadata (`categories/meta_*`) is not read: categories are plain strings
- * here.
- */
+/** The members of the groups this version reads that it reads. */
 const READ_GROUP_MEMBERS: Readonly<Record<string, ReadonlySet<string>>> = {
   identity: new Set(["name", "meta_owner", "meta_key", "meta_val", "links"]),
-  categories: new Set(["name", "links"]),
+  categories: new Set(["name", "meta_owner", "meta_key", "meta_val", "links"]),
   embeddings: new Set([
     "vectors",
     "owner_type",

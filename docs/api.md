@@ -692,6 +692,7 @@ labels.bboxes;         // BoundingBox[]
 labels.centroids;      // Centroid[]
 labels.labelImages;    // LabelImage[]
 labels.identities;     // Identity[]
+labels.categories;     // Category[]: the category catalog with metadata (see below)
 labels.staticRois;     // Static (video-level) ROIs, e.g. arena boundaries
 labels.temporalRois;   // Frame-bound ROIs (flat view across frames)
 
@@ -953,6 +954,31 @@ const pred3d = new PredictedInstance3D({
   score: 0.95,
   pointScores: [0.99, 0.87],
 });
+```
+
+### Category catalog
+
+Detections name their category with a string (`instance.category`,
+`bbox.category`, ...). `labels.categories` is the catalog, as Python
+sleap-io's `Labels.categories`: each `Category` has a `name` and string
+`metadata` (for example a color), and the catalog may list categories no
+detection uses. A detection's string matches the first entry of that name.
+
+The SLP readers (2.x and format 3.0, every read path) and the analysis HDF5
+reader fill it from the file (`/categories/name` with
+`meta_owner`/`meta_key`/`meta_val`, or `category_names` with
+`category_metadata`). The writers write it first, then any other category a
+detection names, so metadata and unused categories survive a round trip.
+`copy()` copies it; `extract()` keeps the categories the extracted detections
+use, as Python does.
+
+```ts
+import { Category } from "@talmolab/sleap-io.js";
+
+labels.categories = [
+  new Category({ name: "adult", metadata: { color: "#ff0000" } }),
+];
+instance.category = "adult";
 ```
 
 ### 3D Fields on Existing Types

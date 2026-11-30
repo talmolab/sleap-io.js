@@ -20,6 +20,7 @@ import {
   injectSessionFrameResolver,
 } from "./camera.js";
 import type { Identity } from "./identity.js";
+import type { Category } from "./category.js";
 import type { SlpSourceFormat } from "../codecs/slp/format3.js";
 import { ColumnCarry } from "../codecs/slp/column-carry.js";
 import {
@@ -181,6 +182,15 @@ export class Labels {
   sessions: RecordingSession[];
   provenance: Record<string, unknown>;
   identities: Identity[];
+  /**
+   * The category catalog, in order, with each category's metadata (Python
+   * sleap-io's `Labels.categories`). Detections name their category with a
+   * string (`instance.category`); a string matches the first entry of that
+   * name. The SLP and analysis HDF5 readers fill it from the file, and the
+   * writers write it first, then any other category a detection names, so
+   * metadata and categories no detection uses survive a round trip.
+   */
+  categories: Category[];
   previewFrames: PreviewFrame[];
 
   // Static ROIs: not tied to any specific frame (e.g., arena boundaries).
@@ -256,6 +266,7 @@ export class Labels {
     provenance?: Record<string, unknown>;
     rois?: ROI[];
     identities?: Identity[];
+    categories?: Category[];
     previewFrames?: PreviewFrame[];
   }) {
     this.labeledFrames = options?.labeledFrames ?? [];
@@ -267,6 +278,7 @@ export class Labels {
     this.provenance = options?.provenance ?? {};
     this._staticRois = options?.rois ?? [];
     this.identities = options?.identities ?? [];
+    this.categories = options?.categories ?? [];
     this.previewFrames = options?.previewFrames ?? [];
 
     if (!this.videos.length && this.labeledFrames.length) {
@@ -1545,6 +1557,7 @@ export class Labels {
         ),
         provenance: { ...this.provenance },
         identities: structuredClone(this.identities),
+        categories: this.categories.map((c) => c.copy()),
         previewFrames: this.previewFrames.map(
           (pf) =>
             new PreviewFrame({
@@ -1612,6 +1625,7 @@ export class Labels {
         provenance: { ...this.provenance },
         rois: cloneAncillary(this._staticRois),
         identities: structuredClone(this.identities),
+        categories: this.categories.map((c) => c.copy()),
         previewFrames: this.previewFrames.map(
           (pf) =>
             new PreviewFrame({
@@ -3113,6 +3127,24 @@ export class Labels {
       }
     }
     labels.previewFrames.push(...previewFrames);
+
+    // Keep the catalog entries of the categories the extracted detections
+    // use, as Python's extract keeps their Category objects.
+    const used = new Set<string>();
+    for (const lf of labels.labeledFrames) {
+      for (const det of [
+        ...lf.instances,
+        ...lf.centroids,
+        ...lf.bboxes,
+        ...lf.masks,
+        ...lf.rois,
+      ]) {
+        if (det.category) used.add(det.category);
+      }
+    }
+    labels.categories = this.categories
+      .filter((c) => used.has(c.name))
+      .map((c) => (copy ? c.copy() : c));
 
     labels.update();
 

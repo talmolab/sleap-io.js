@@ -134,6 +134,7 @@ import {
   RecordingSession,
 } from "../../model/camera.js";
 import { Identity } from "../../model/identity.js";
+import { type Category, categoriesFromCatalog } from "../../model/category.js";
 import { Embedding } from "../../model/embedding.js";
 import { StreamingHdf5VideoBackend } from "../../video/streaming-hdf5-video.js";
 import { CropVideoBackend } from "../../video/crop-backend.js";
@@ -850,6 +851,7 @@ export async function readFromStreamingFile(
   // Read identities
   report(8);
   const identities = await readIdentitiesStreaming(file);
+  const categories = await readCategoriesStreaming(file);
 
   // Per-detection identity (SLP 2.5) + category (SLP 2.7), OWNER_INSTANCE. Applied
   // directly to concrete instances (non-lazy) or handed to the lazy store for
@@ -969,6 +971,7 @@ export async function readFromStreamingFile(
     suggestions,
     sessions,
     identities,
+    categories,
     provenance: (metadataJson?.provenance as Record<string, unknown>) ?? {},
     previewFrames,
   });
@@ -1681,6 +1684,36 @@ async function readIdentitiesStreaming(
       }
     }
     return [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Read the `/categories` group (SLP 2.7) as `Labels.categories`: the `name`
+ * catalog with its optional `meta_owner`/`meta_key`/`meta_val` metadata, as
+ * the in-memory reader does. Empty when absent or unreadable.
+ */
+async function readCategoriesStreaming(
+  file: StreamingH5File,
+): Promise<Category[]> {
+  try {
+    if (!file.keys().includes("categories")) return [];
+    const children = await file.getKeys("categories");
+    if (!children.includes("name")) return [];
+    const text = async (path: string) =>
+      normalizeDatasetArray((await file.getDatasetValue(path)).value).map(
+        (v) => decodeEntryText(v) ?? "",
+      );
+    const names = await text("categories/name");
+    if (!children.includes("meta_owner")) return categoriesFromCatalog(names);
+    return categoriesFromCatalog(names, {
+      owners: normalizeDatasetArray(
+        (await file.getDatasetValue("categories/meta_owner")).value,
+      ).map(Number),
+      keys: await text("categories/meta_key"),
+      values: await text("categories/meta_val"),
+    });
   } catch {
     return [];
   }
