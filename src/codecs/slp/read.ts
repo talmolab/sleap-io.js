@@ -164,6 +164,11 @@ import {
 import type { LabelImageObjectInfo } from "../../model/label-image.js";
 import { inflate } from "pako";
 import { checkPointSpans, columnLength } from "./point-spans.js";
+import {
+  checkLegacyPointsOptions,
+  cleanLegacyPointTable,
+  type LegacyPointsOptions,
+} from "./legacy-points.js";
 
 const textDecoder = new TextDecoder();
 
@@ -232,12 +237,13 @@ export async function readSlp(
      * drop. Files before 3.0 ignore it.
      */
     format3?: Format3Option;
-  },
+  } & LegacyPointsOptions,
 ): Promise<Labels> {
   // `total` is derived from the stage list (single source of truth) so the
   // count cannot drift from the labels. `report(i)` fires the i-th stage label.
   // A wrong option is the caller's error: refuse it before reading anything.
   checkFormat3Option(options?.format3);
+  const legacy = checkLegacyPointsOptions(options);
   const total = EAGER_STAGES.length;
   const onProgress = options?.onProgress;
   const report = (i: number) => onProgress?.(i, total, EAGER_STAGES[i]);
@@ -316,12 +322,15 @@ export async function readSlp(
       emscripten,
       labelsPath,
     );
-    const pointsData = readPoseTable(file, "points", emscripten, labelsPath);
-    const predPointsData = readPoseTable(
-      file,
-      "pred_points",
-      emscripten,
-      labelsPath,
+    // Points of a file older than 3.0 are cleaned up as Python sleap-io
+    // does (see legacy-points.ts) before anything is built from them.
+    const pointsData = cleanLegacyPointTable(
+      readPoseTable(file, "points", emscripten, labelsPath),
+      legacy,
+    );
+    const predPointsData = cleanLegacyPointTable(
+      readPoseTable(file, "pred_points", emscripten, labelsPath),
+      legacy,
     );
     // Format 3.0: range checks, record metadata, and the caller's choice
     // (throws SlpFormat3ChoiceError without one) before frames are built.
@@ -677,12 +686,13 @@ export async function readSlpLazy(
      * drop. Files before 3.0 ignore it.
      */
     format3?: Format3Option;
-  },
+  } & LegacyPointsOptions,
 ): Promise<Labels> {
   // `total` is derived from the stage list (single source of truth) so the
   // count cannot drift from the labels. `report(i)` fires the i-th stage label.
   // A wrong option is the caller's error: refuse it before reading anything.
   checkFormat3Option(options?.format3);
+  const legacy = checkLegacyPointsOptions(options);
   const total = LAZY_STAGES.length;
   const onProgress = options?.onProgress;
   const report = (i: number) => onProgress?.(i, total, LAZY_STAGES[i]);
@@ -756,12 +766,15 @@ export async function readSlpLazy(
       emscripten,
       labelsPath,
     );
-    const pointsData = readPoseTable(file, "points", emscripten, labelsPath);
-    const predPointsData = readPoseTable(
-      file,
-      "pred_points",
-      emscripten,
-      labelsPath,
+    // Points of a file older than 3.0 are cleaned up as Python sleap-io
+    // does (see legacy-points.ts) before anything is built from them.
+    const pointsData = cleanLegacyPointTable(
+      readPoseTable(file, "points", emscripten, labelsPath),
+      legacy,
+    );
+    const predPointsData = cleanLegacyPointTable(
+      readPoseTable(file, "pred_points", emscripten, labelsPath),
+      legacy,
     );
     // Format 3.0: range checks, record metadata, and the caller's choice
     // (throws SlpFormat3ChoiceError without one) before the store is built.
