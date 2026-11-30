@@ -376,6 +376,30 @@ describe("labels loaded raw from a file older than 3.0", () => {
     expect(warnings()).toEqual([]);
   });
 
+  it("an adopted flag wins over estimates merged in later, as in Python", async () => {
+    const labels = new Labels();
+    await labels.merge(await readSlp(slpPath(LEGACY), RAW));
+    await labels.merge(occludedLabels());
+    expect(labels._rawLegacyPoints).toBe(true);
+    const saved = await saveSlpToBytes(labels);
+    expect(await storedFormatId(saved)).toBeLessThan(3);
+    expect(warnings()).toEqual([]);
+  });
+
+  it("an emptied target read from a 3.0 file adopts the flag too, as in Python", async () => {
+    // Python decides by having no frames, and the adopted source format id
+    // then says the labels came from the old file.
+    const labels = await readSlp(slpPath("py_point_states.slp"), {
+      openVideos: false,
+    });
+    expect(labels.sourceFormatId).toBe(3);
+    labels.labeledFrames = [];
+    await labels.merge(await readSlp(slpPath(LEGACY), RAW));
+    expect(labels._rawLegacyPoints).toBe(true);
+    expect(labels.sourceFormatId).toBeCloseTo(1.4);
+    expect(resolveSlpVersion(labels, "auto", { warn: false })).toBe("v2");
+  });
+
   it("a 2.x save keeps the flag", async () => {
     const labels = await readSlp(slpPath(LEGACY), RAW);
     await saveSlpToBytes(labels, { slpVersion: "v2" });

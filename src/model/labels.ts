@@ -2558,8 +2558,13 @@ export class Labels {
     // Mutations occurred above (videos/tracks/skeletons/frames/suggestions).
     this._invalidateIndices();
     if (adoptRawLegacy) {
+      // As in Python, where the source format id alone says where labels
+      // came from: the target now counts as read raw from the old file, also
+      // when it was itself read from (or saved as) format 3.0 and emptied.
       this._sourceFormatId = otherSource;
       this._rawLegacyPoints = true;
+      this.sourceFormat = null;
+      this._slpLayout = null;
     }
 
     // ----- §6.11 final tail (OUTSIDE try, always runs) --------------------
