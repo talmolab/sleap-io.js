@@ -1700,8 +1700,8 @@ export class Labels {
     }
 
     labelsCopy.sourceFormat = this.sourceFormat;
-    labelsCopy._slpLayout = this._slpLayout;
     labelsCopy._loadedCategories = this._loadedCategories;
+    labelsCopy._slpLayout = this._slpLayout;
     labelsCopy._carriedColumns = this._carriedColumns;
 
     if (options?.openVideos !== undefined) {
@@ -3245,8 +3245,8 @@ export class Labels {
     labels.provenance.source_labels =
       (this.provenance.filename as string | undefined) ?? null;
     labels.sourceFormat = this.sourceFormat;
-    labels._slpLayout = this._slpLayout;
     labels._loadedCategories = this._loadedCategories;
+    labels._slpLayout = this._slpLayout;
     labels._carriedColumns = this._carriedColumns;
 
     return labels;

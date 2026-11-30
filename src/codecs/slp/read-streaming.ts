@@ -993,8 +993,8 @@ export async function readFromStreamingFile(
     provenance: (metadataJson?.provenance as Record<string, unknown>) ?? {},
     previewFrames,
   });
-  labels.sourceFormat = format3?.sourceFormat ?? null;
   labels._loadedCategories = categoryCatalogSignature(labels.categories);
+  labels.sourceFormat = format3?.sourceFormat ?? null;
   if (format3) {
     // Unknown columns of the tables this reader reads, kept to write back on
     // a format 3.0 save (the pose tables', and the links').

@@ -574,8 +574,8 @@ export async function readSlp(
       rois: staticRois,
       previewFrames,
     });
-    labels.sourceFormat = format3?.sourceFormat ?? null;
     labels._loadedCategories = categoryCatalogSignature(labels.categories);
+    labels.sourceFormat = format3?.sourceFormat ?? null;
     if (format3) {
       // Unknown columns, kept to write back on a format 3.0 save.
       const nFrameRows = (framesData.frame_idx ?? []).length;
@@ -1037,8 +1037,8 @@ export async function readSlpLazy(
     // Replace the eager labeledFrames with lazy proxy
     labels._lazyFrameList = lazyFrames;
     labels._lazyDataStore = store;
-    labels.sourceFormat = format3?.sourceFormat ?? null;
     labels._loadedCategories = categoryCatalogSignature(labels.categories);
+    labels.sourceFormat = format3?.sourceFormat ?? null;
 
     // Wire the lazy frame resolver AFTER _lazyFrameList is attached so ref-backed
     // grouping resolves a single frame on demand (never the full table).
