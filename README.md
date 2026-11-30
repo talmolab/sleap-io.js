@@ -46,6 +46,23 @@ await saveSlp(labels, "/tmp/session-roundtrip.slp", { embed: false });
 const bytes: Uint8Array = await saveSlpToBytes(labels);
 ```
 
+#### Upgrading: hidden points in files older than format 3.0
+
+Since 0.6.0-alpha.2, every SLP reader cleans up the points of a file older
+than format 3.0 the way Python sleap-io 0.10 does, so both libraries read the
+same file the same way:
+
+- hidden points get NaN coordinates (SLEAP keeps a hidden node's last,
+  stale position) and stay labelled, which Python calls `PointState.ABSENT`;
+- visible points without coordinates become hidden.
+
+`cleanLegacyPoints: false` reads the stored points as they are;
+`legacyHidden: "unlabeled"` reads hidden points as not labelled. Both are taken
+by `loadSlp`, `loadSlpSet`, `readSlp`, `readSlpLazy` and `readSlpStreaming`;
+format 3.0 files are never changed. A save after a default load writes the
+cleared coordinates. See "Hidden points in files older than format 3.0" in
+`docs/usage.md`.
+
 ### Load and save Ultralytics YOLO datasets
 
 ```ts

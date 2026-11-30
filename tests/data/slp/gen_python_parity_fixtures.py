@@ -428,25 +428,32 @@ def category_metadata(sidecar: dict) -> None:
     print(f"{path.name}: written")
 
 
-def main() -> None:
-    sidecar: dict = {}
-    legacy_hidden(sidecar)
-    point_states(sidecar)
-    preview(sidecar)
-    category_metadata(sidecar)
-    version = sio.__version__
+def installed_commit() -> str | None:
+    """The git commit sleap-io was installed from, or `None`."""
     try:
         direct = json.loads(
             md.distribution("sleap-io").read_text("direct_url.json") or "{}"
         )
-        commit = direct.get("vcs_info", {}).get("commit_id")
     except (md.PackageNotFoundError, json.JSONDecodeError):
-        commit = None
+        return None
+    return direct.get("vcs_info", {}).get("commit_id")
+
+
+def main() -> None:
+    # Check the sleap-io commit before writing anything, so a run with another
+    # sleap-io leaves the committed fixtures as they are.
+    version = sio.__version__
+    commit = installed_commit()
     if commit != SLEAP_IO_COMMIT:
         raise SystemExit(
             f"sleap-io must be installed from commit {SLEAP_IO_COMMIT}, got "
             f"{commit!r} (sleap-io {version}). See this script's docstring."
         )
+    sidecar: dict = {}
+    legacy_hidden(sidecar)
+    point_states(sidecar)
+    preview(sidecar)
+    category_metadata(sidecar)
     out = {
         "_generator": "tests/data/slp/gen_python_parity_fixtures.py",
         "_sleap_io": {"version": version, "commit": commit},
