@@ -86,6 +86,8 @@ const labels = await loadSlp("/data/session.slp", {
 - `options.h5.filenameHint`: helps name temporary files.
 - `options.lazy` (default `false`): use lazy loading for on-demand frame materialization.
 - `options.format3`: what a later save may do with an SLP format 3.0 file: `"keep"` (default) loads it editable and saves keep format 3.0; `"view"` marks it view-only, so every SLP writer refuses it; `"edit"` saves it in the 2.x layout, dropping what that layout cannot store; `"ask"` throws `SlpFormat3ChoiceError` with a summary of the file, for applications that ask the user first. Without the option, a file holding content this version does not read (the summary's `unreadTables`) throws as `"ask"` does. Ignored for files before 3.0; any other value throws a `TypeError`. See "Opening a format 3.0 file" in the usage guide.
+- `options.cleanLegacyPoints`: whether to clean up the points of a file older than SLP format 3.0, as Python sleap-io's `clean_legacy_points` (default `true`): hidden points get NaN coordinates and stay labelled (absent), and visible points without coordinates become hidden. `false` keeps the stored points as they are. Files in format 3.0 are never changed.
+- `options.legacyHidden`: how hidden points in a file older than 3.0 are read, as Python's `legacy_hidden`: `"absent"` (default) or `"unlabeled"` (not labelled). `"unlabeled"` with `cleanLegacyPoints: false` throws a `TypeError`, as does any other value of either option, before anything is read. The same two options are taken by `loadSlpSet`, `readSlp`, `readSlpLazy` and `readSlpStreaming`. See "Hidden points in files older than format 3.0" in the usage guide.
 
 ### `saveSlp(labels, filename, options)`
 Write `.slp` (Node/Electron).
@@ -986,9 +988,13 @@ but no per-detection category links.
   other JSON values (numbers, booleans, objects, `null`) reads them back as
   their JSON text (`true` becomes `"true"`, where Python's `str()` would give
   `"True"`).
-- An in-place save refuses when `labels.categories` changed, if the caller
-  gives the catalog on both sides of the check (`buildExpectedSidecars`), so
-  the whole file is saved instead.
+- An in-place save refuses when `labels.categories` changed, so the whole
+  file is saved instead. Build the `expected` side of `checkInPlaceWritable`
+  with `buildExpectedSidecars(labels)`; the `onDisk` side may give
+  `categories` (from `buildExpectedSidecars` of the labels as loaded), and
+  when it doesn't, the check uses the catalog the labels were read with (or
+  last saved). Labels not read from a file that have a catalog refuse, since
+  the file's catalog is unknown.
 
 ```ts
 import { Category } from "@talmolab/sleap-io.js";

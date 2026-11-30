@@ -3279,6 +3279,14 @@ declare class Labels {
      */
     categories: Category[];
     previewFrames: PreviewFrame[];
+    /**
+     * The signature of `categories` as read from (or last saved to) a file,
+     * for the in-place save's check that the catalog did not change (see
+     * `buildExpectedSidecars`); `undefined` for labels not read from a file.
+     * Carried by {@link copy} and {@link extract}.
+     * @internal
+     */
+    _loadedCategories: string | null | undefined;
     _staticRois: ROI[];
     /** @internal Lazy frame list for on-demand materialization. */
     _lazyFrameList: LazyFrameList | null;

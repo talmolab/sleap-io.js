@@ -28,6 +28,7 @@ import {
   InstanceContext,
   InstanceMatchMethod,
   InstanceMatcher,
+  LEGACY_HIDDEN_MODES,
   LabelImage,
   LabeledFrame,
   Labels,
@@ -262,7 +263,7 @@ import {
   writeGeoJSON,
   writeLabelTablesInPlace,
   writeSkeletonJson
-} from "./chunk-7QSAIREE.js";
+} from "./chunk-CQRJVWPW.js";
 import {
   Camera,
   CameraGroup,
@@ -3488,6 +3489,7 @@ export {
   JABS_DEFAULT_KEYPOINT_NAMES,
   JABS_DEFAULT_SKELETON,
   JABS_DEFAULT_SYMMETRY_INDICES,
+  LEGACY_HIDDEN_MODES,
   LOSSLESS_FORMAT3_ASKS,
   LabelImage,
   LabeledFrame,

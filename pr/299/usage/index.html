@@ -1063,6 +1063,35 @@ their skeleton, so fix or remove them before saving. The writers now refuse to s
 <span class="w">  </span><span class="nx">labels</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">await</span><span class="w"> </span><span class="nx">loadSlp</span><span class="p">(</span><span class="s2">"dataset.slp"</span><span class="p">,</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">repairPointSpans</span><span class="o">:</span><span class="w"> </span><span class="kt">true</span><span class="w"> </span><span class="p">});</span>
 <span class="p">}</span>
 </code></pre></div>
+<h3 id="hidden-points-in-files-older-than-format-30">Hidden points in files older than format 3.0<a class="headerlink" href="#hidden-points-in-files-older-than-format-30" title="Permanent link">&para;</a></h3>
+<p>SLEAP hides a node by clearing its <code>visible</code> flag and keeping its last
+position, so in a file older than SLP format 3.0 the coordinates of a hidden
+point are stale, not an estimate of where it is. Every SLP reader (<code>loadSlp</code>,
+<code>loadSlpSet</code>, <code>readSlp</code>, <code>readSlpLazy</code> and <code>readSlpStreaming</code>) cleans these up
+by default, as Python sleap-io 0.10 does:</p>
+<ul>
+<li>hidden points get NaN coordinates and stay labelled (Python's
+  <code>PointState.ABSENT</code>);</li>
+<li>visible points without coordinates become hidden.</li>
+</ul>
+<p>Two options change that, with the names and defaults of Python's
+<code>clean_legacy_points</code> and <code>legacy_hidden</code>:</p>
+<ul>
+<li><code>cleanLegacyPoints: false</code> keeps the stored points as they are (a later 2.x
+  save writes them back unchanged);</li>
+<li><code>legacyHidden: "unlabeled"</code> reads hidden points as not labelled
+  (<code>PointState.UNLABELED</code>). It can't be combined with
+  <code>cleanLegacyPoints: false</code>; saving such labels needs format 3.0.</li>
+</ul>
+<p>A wrong value throws a <code>TypeError</code> before anything is read. Files in format
+3.0 are never changed. It is the layout of the point tables that decides (a
+compound table is legacy, a group of columns is not), as in Python.</p>
+<p>A point that is hidden but has an estimated position (occluded) is only kept
+by format 3.0: saved in the 2.x layout, it reads back as absent by default, in
+this library and in Python.</p>
+<div class="highlight"><pre><span></span><code><span class="kd">const</span><span class="w"> </span><span class="nx">raw</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">await</span><span class="w"> </span><span class="nx">loadSlp</span><span class="p">(</span><span class="s2">"old.slp"</span><span class="p">,</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">cleanLegacyPoints</span><span class="o">:</span><span class="w"> </span><span class="kt">false</span><span class="w"> </span><span class="p">});</span>
+<span class="kd">const</span><span class="w"> </span><span class="nx">asUnlabeled</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">await</span><span class="w"> </span><span class="nx">loadSlp</span><span class="p">(</span><span class="s2">"old.slp"</span><span class="p">,</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">legacyHidden</span><span class="o">:</span><span class="w"> </span><span class="s2">"unlabeled"</span><span class="w"> </span><span class="p">});</span>
+</code></pre></div>
 <h3 id="format-30-files-and-formats-this-version-cannot-read">Format 3.0 files, and formats this version cannot read<a class="headerlink" href="#format-30-files-and-formats-this-version-cannot-read" title="Permanent link">&para;</a></h3>
 <p>sleap-io.js reads SLP formats 1.x, 2.x and 3.0, which Python sleap-io 0.10
 introduces, and writes both the 2.x layout and format 3.0. Format 3.0 stores

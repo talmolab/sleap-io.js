@@ -368,6 +368,40 @@ try {
 }
 ```
 
+### Hidden points in files older than format 3.0
+
+SLEAP hides a node by clearing its `visible` flag and keeping its last
+position, so in a file older than SLP format 3.0 the coordinates of a hidden
+point are stale, not an estimate of where it is. Every SLP reader (`loadSlp`,
+`loadSlpSet`, `readSlp`, `readSlpLazy` and `readSlpStreaming`) cleans these up
+by default, as Python sleap-io 0.10 does:
+
+- hidden points get NaN coordinates and stay labelled (Python's
+  `PointState.ABSENT`);
+- visible points without coordinates become hidden.
+
+Two options change that, with the names and defaults of Python's
+`clean_legacy_points` and `legacy_hidden`:
+
+- `cleanLegacyPoints: false` keeps the stored points as they are (a later 2.x
+  save writes them back unchanged);
+- `legacyHidden: "unlabeled"` reads hidden points as not labelled
+  (`PointState.UNLABELED`). It can't be combined with
+  `cleanLegacyPoints: false`; saving such labels needs format 3.0.
+
+A wrong value throws a `TypeError` before anything is read. Files in format
+3.0 are never changed. It is the layout of the point tables that decides (a
+compound table is legacy, a group of columns is not), as in Python.
+
+A point that is hidden but has an estimated position (occluded) is only kept
+by format 3.0: saved in the 2.x layout, it reads back as absent by default, in
+this library and in Python.
+
+```ts
+const raw = await loadSlp("old.slp", { cleanLegacyPoints: false });
+const asUnlabeled = await loadSlp("old.slp", { legacyHidden: "unlabeled" });
+```
+
 ### Format 3.0 files, and formats this version cannot read
 
 sleap-io.js reads SLP formats 1.x, 2.x and 3.0, which Python sleap-io 0.10

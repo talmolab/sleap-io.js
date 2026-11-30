@@ -5535,6 +5535,18 @@ function backendTypeName(video) {
   return video.backend?.constructor?.name ?? "";
 }
 
+// src/model/identity.ts
+var Identity = class {
+  name;
+  color;
+  metadata;
+  constructor(options) {
+    this.name = options?.name ?? "";
+    this.color = options?.color;
+    this.metadata = options?.metadata ?? {};
+  }
+};
+
 // src/model/embedding.ts
 var Embedding = class {
   /** The 1-D feature vector. */
@@ -6981,6 +6993,13 @@ function filenameRepr(filename) {
   }
   return reprStr(filename);
 }
+function copyIdentity(identity) {
+  return new Identity({
+    name: identity.name,
+    color: identity.color,
+    metadata: structuredClone(identity.metadata ?? {})
+  });
+}
 function copyDetectionLinks(from, to, identityMap) {
   to.identity = from.identity ? identityMap?.get(from.identity) ?? from.identity : from.identity ?? null;
   to.identityScore = from.identityScore ?? null;
@@ -7008,6 +7027,14 @@ var Labels = class _Labels {
    */
   categories;
   previewFrames;
+  /**
+   * The signature of `categories` as read from (or last saved to) a file,
+   * for the in-place save's check that the catalog did not change (see
+   * `buildExpectedSidecars`); `undefined` for labels not read from a file.
+   * Carried by {@link copy} and {@link extract}.
+   * @internal
+   */
+  _loadedCategories = void 0;
   // Static ROIs: not tied to any specific frame (e.g., arena boundaries).
   _staticRois;
   /** @internal Lazy frame list for on-demand materialization. */
@@ -7975,7 +8002,7 @@ To use, first materialize:
       trackMap.set(t, nt);
       return nt;
     });
-    const newIdentities = structuredClone(this.identities);
+    const newIdentities = this.identities.map(copyIdentity);
     const identityMap = new Map(
       this.identities.map((id, i) => [id, newIdentities[i]])
     );
@@ -8007,7 +8034,7 @@ To use, first materialize:
     };
     const cloneAncillary = (items) => items.map((item) => {
       const saved = [];
-      for (const key of ["video", "track", "instance"]) {
+      for (const key of ["video", "track", "instance", "identity"]) {
         if (key in item && item[key] != null) {
           saved.push([key, item[key]]);
           item[key] = null;
@@ -8041,6 +8068,8 @@ To use, first materialize:
         else if (key === "track")
           clone.track = trackMap.get(val) ?? val;
         else if (key === "instance") clone.instance = null;
+        else if (key === "identity")
+          clone.identity = identityMap.get(val) ?? val;
       }
       if (objectRefs) {
         for (const [id, [track]] of objectRefs) {
@@ -8056,6 +8085,9 @@ To use, first materialize:
     let labelsCopy;
     if (this.isLazy) {
       const newStore = this._lazyDataStore.copy();
+      newStore.identities = (newStore.identities ?? this.identities).map(
+        (id) => identityMap.get(id) ?? copyIdentity(id)
+      );
       newStore.videos = newVideos;
       newStore.skeletons = newSkeletons;
       newStore.tracks = newTracks;
@@ -8101,7 +8133,7 @@ To use, first materialize:
           (s) => cloneRecordingSession(s, { videoMap })
         ),
         provenance: { ...this.provenance },
-        identities: structuredClone(this.identities),
+        identities: newIdentities,
         categories: this.categories.map((c) => c.copy()),
         previewFrames: this.previewFrames.map(
           (pf) => new PreviewFrame({
@@ -8183,6 +8215,7 @@ To use, first materialize:
     }
     labelsCopy.sourceFormat = this.sourceFormat;
     labelsCopy._slpLayout = this._slpLayout;
+    labelsCopy._loadedCategories = this._loadedCategories;
     labelsCopy._carriedColumns = this._carriedColumns;
     if (options?.openVideos !== void 0) {
       for (const video of labelsCopy.videos) {
@@ -9329,11 +9362,34 @@ To use, first materialize:
       }
     }
     labels.categories = this.categories.filter((c) => used.has(c.name)).map((c) => copy ? c.copy() : c);
+    const detections = labels.labeledFrames.flatMap((lf) => [
+      ...lf.instances,
+      ...lf.centroids,
+      ...lf.bboxes,
+      ...lf.masks,
+      ...lf.rois
+    ]);
+    const usedIds = /* @__PURE__ */ new Set();
+    for (const det of detections) if (det.identity) usedIds.add(det.identity);
+    const orderedIds = [
+      ...this.identities.filter((id) => usedIds.has(id)),
+      ...[...usedIds].filter((id) => !this.identities.includes(id))
+    ];
+    if (copy) {
+      const idMap = new Map(orderedIds.map((id) => [id, copyIdentity(id)]));
+      for (const det of detections) {
+        if (det.identity) det.identity = idMap.get(det.identity) ?? null;
+      }
+      labels.identities = orderedIds.map((id) => idMap.get(id));
+    } else {
+      labels.identities = orderedIds;
+    }
     labels.update();
     labels.provenance = { ...labels.provenance };
     labels.provenance.source_labels = this.provenance.filename ?? null;
     labels.sourceFormat = this.sourceFormat;
     labels._slpLayout = this._slpLayout;
+    labels._loadedCategories = this._loadedCategories;
     labels._carriedColumns = this._carriedColumns;
     return labels;
   }
@@ -9911,18 +9967,6 @@ function validateDict(data) {
     }
   }
 }
-
-// src/model/identity.ts
-var Identity = class {
-  name;
-  color;
-  metadata;
-  constructor(options) {
-    this.name = options?.name ?? "";
-    this.color = options?.color;
-    this.metadata = options?.metadata ?? {};
-  }
-};
 
 // src/model/category.ts
 var Category = class _Category {
@@ -16475,6 +16519,88 @@ function buildMessage(options) {
   return message;
 }
 
+// src/codecs/slp/legacy-points.ts
+var LEGACY_HIDDEN_MODES = [
+  "absent",
+  "unlabeled"
+];
+function checkLegacyPointsOptions(options) {
+  const clean = options?.cleanLegacyPoints;
+  const hidden = options?.legacyHidden;
+  if (clean !== void 0 && clean !== null && typeof clean !== "boolean") {
+    throw new TypeError(
+      `cleanLegacyPoints must be a boolean, got ${JSON.stringify(clean)}.`
+    );
+  }
+  if (hidden !== void 0 && !LEGACY_HIDDEN_MODES.includes(hidden)) {
+    throw new TypeError(
+      `legacyHidden must be "absent" or "unlabeled", got ${JSON.stringify(hidden)}.`
+    );
+  }
+  if (clean === false && hidden === "unlabeled") {
+    throw new TypeError(
+      `cleanLegacyPoints: false can't be combined with legacyHidden: "unlabeled".`
+    );
+  }
+  return {
+    clean: clean !== false,
+    hidden: hidden ?? "absent"
+  };
+}
+function isLegacyPointTable(table) {
+  return !!table && !isColumnarTable(table) && Object.keys(table).includes("x");
+}
+function needsCleanup(x, y, visible, unlabeled, located) {
+  const n = x.length;
+  if (ArrayBuffer.isView(x) && ArrayBuffer.isView(y) && ArrayBuffer.isView(visible) && !(x instanceof BigInt64Array || x instanceof BigUint64Array) && !(y instanceof BigInt64Array || y instanceof BigUint64Array) && !(visible instanceof BigInt64Array || visible instanceof BigUint64Array)) {
+    const xs = x;
+    const ys = y;
+    const vs = visible;
+    for (let i = 0; i < n; i += 1) {
+      const xi = xs[i];
+      const yi = ys[i];
+      const here = !Number.isNaN(xi) && !Number.isNaN(yi);
+      if (vs[i] !== 0 ? !here : unlabeled || here) return true;
+    }
+    return false;
+  }
+  for (let i = 0; i < n; i += 1) {
+    const shown = !!Number(visible[i]);
+    if (shown ? !located(i) : unlabeled || located(i)) return true;
+  }
+  return false;
+}
+function copyColumn(column) {
+  const sliceable = column;
+  return typeof sliceable.slice === "function" ? sliceable.slice() : Array.from(column);
+}
+function cleanLegacyPointTable(table, choice) {
+  if (!choice.clean || !isLegacyPointTable(table)) return table;
+  const x = table.x;
+  const y = table.y ?? [];
+  const visible = table.visible ?? [];
+  const n = x.length;
+  const unlabeled = choice.hidden === "unlabeled";
+  const located = (i) => !Number.isNaN(Number(x[i])) && !Number.isNaN(Number(y[i]));
+  if (!needsCleanup(x, y, visible, unlabeled, located)) return table;
+  const outX = copyColumn(x);
+  const outY = copyColumn(y);
+  const outVisible = copyColumn(visible);
+  const labeled = unlabeled ? new Uint8Array(n).fill(1) : null;
+  const typedVisible = ArrayBuffer.isView(outVisible);
+  for (let i = 0; i < n; i += 1) {
+    const shown = !!Number(visible[i]) && located(i);
+    if (shown) continue;
+    outVisible[i] = typedVisible ? 0 : typeof visible[i] === "boolean" ? false : 0;
+    outX[i] = Number.NaN;
+    outY[i] = Number.NaN;
+    if (labeled) labeled[i] = 0;
+  }
+  const out = { ...table, x: outX, y: outY, visible: outVisible };
+  if (labeled) out.labeled = labeled;
+  return out;
+}
+
 // src/codecs/slp/source-video.ts
 function buildSourceVideoFromDict(dict, labelsPath) {
   const backend = dict.backend ?? {};
@@ -16678,6 +16804,9 @@ function markNegativeFrames(labeledFrames, rawKeys, framesData, videos) {
 }
 
 // src/codecs/slp/category-catalog.ts
+function categoryCatalogSignature(categories) {
+  return categories.length ? JSON.stringify(categories.map((c) => [c.name, c.metadata])) : null;
+}
 function categoriesFromCatalog(names, metadata) {
   const out = names.map((name) => new Category({ name }));
   if (!metadata) return out;
@@ -16934,6 +17063,7 @@ function attachAnnotationTuples(tuples, opts) {
 }
 async function readSlpStreaming(source, options) {
   checkFormat3Option(options?.format3);
+  checkLegacyPointsOptions(options);
   if (!isStreamingSupported()) {
     throw new Error(
       "Streaming HDF5 requires Web Worker support (browser environment)"
@@ -16961,7 +17091,11 @@ async function readSlpStreaming(source, options) {
       options?.userInstancesOnly ?? false,
       options?.repairPointSpans ?? false,
       options?.format3,
-      options?.failIfIncomplete ?? false
+      options?.failIfIncomplete ?? false,
+      {
+        cleanLegacyPoints: options?.cleanLegacyPoints,
+        legacyHidden: options?.legacyHidden
+      }
     );
   } catch (e) {
     await file.close().catch(() => {
@@ -16973,8 +17107,9 @@ async function readSlpStreaming(source, options) {
   }
   return labels;
 }
-async function readFromStreamingFile(file, url, filenameHint, openVideos = false, onProgress, rawSessions = false, lazy = false, lazyVideoMetadata = false, userInstancesOnly = false, repairPointSpans = false, format3Choice, failIfIncomplete = false) {
+async function readFromStreamingFile(file, url, filenameHint, openVideos = false, onProgress, rawSessions = false, lazy = false, lazyVideoMetadata = false, userInstancesOnly = false, repairPointSpans = false, format3Choice, failIfIncomplete = false, legacyPoints) {
   checkFormat3Option(format3Choice);
+  const legacy = checkLegacyPointsOptions(legacyPoints);
   if (lazy && userInstancesOnly) {
     throw new Error(
       "readSlpStreaming: userInstancesOnly can't be combined with lazy"
@@ -17053,8 +17188,8 @@ async function readFromStreamingFile(file, url, filenameHint, openVideos = false
   report(5);
   const instancesData = await readTable("instances");
   report(6);
-  const pointsData = await readTable("points");
-  const predPointsData = userInstancesOnly ? {} : await readTable("pred_points");
+  const pointsData = cleanLegacyPointTable(await readTable("points"), legacy);
+  const predPointsData = userInstancesOnly ? {} : cleanLegacyPointTable(await readTable("pred_points"), legacy);
   const predPointFlags = userInstancesOnly && formatId >= 3 ? await readPointFlagsStreaming(file, "pred_points") : null;
   const negativeFrames = framesData.is_negative ? negativeFrameKeysFromFrames(framesData) : negativeFrameKeys(
     await readStructDatasetStreaming(file, "negative_frames")
@@ -17219,6 +17354,7 @@ async function readFromStreamingFile(file, url, filenameHint, openVideos = false
     previewFrames
   });
   labels.sourceFormat = format3?.sourceFormat ?? null;
+  labels._loadedCategories = categoryCatalogSignature(labels.categories);
   if (format3) {
     const carried = [
       ...POSE_TABLES,
@@ -17693,7 +17829,8 @@ async function readCategoriesStreaming(file) {
   const children = await file.getKeys("categories");
   if (!children.includes("name")) return [];
   const text = async (path) => normalizeDatasetArray((await file.getDatasetValue(path)).value).map(
-    (v) => decodeEntryText(v) ?? ""
+    // A numeric dataset reads as its values' text, as Python's str().
+    (v) => decodeEntryText(v) ?? String(v ?? "")
   );
   const names = await text("categories/name");
   if (!children.includes("meta_owner")) return categoriesFromCatalog(names);
@@ -21021,6 +21158,7 @@ async function writeSlpBytes(labels, options, { includeEmbeddedData }) {
     includeEmbeddedData,
     imageFormat
   });
+  labels._loadedCategories = categoryCatalogSignature(labels.categories);
   labels._slpLayout = layout;
   return bytes;
 }
@@ -22687,7 +22825,8 @@ function buildExpectedSidecars(labels) {
     suggestionsJson: buildSuggestionsJson(labels.suggestions, labels.videos),
     metadataJson: buildMetadataJson(labels),
     videos: buildVideoSignatures(labels.videos),
-    categories: labels.categories.length ? JSON.stringify(labels.categories.map((c) => [c.name, c.metadata])) : null
+    categories: categoryCatalogSignature(labels.categories),
+    ...labels._loadedCategories !== void 0 ? { loadedCategories: labels._loadedCategories } : {}
   };
 }
 function sameStringArray(a, b) {
@@ -22838,7 +22977,9 @@ function checkSidecarsUnchanged(update, sidecars) {
       reason: "the suggestions changed; an in-place save cannot update suggestions_json \u2014 re-save the whole file instead"
     };
   }
-  if (sidecars.onDisk.categories !== void 0 && sidecars.expected.categories !== void 0 && sidecars.onDisk.categories !== sidecars.expected.categories) {
+  const current = sidecars.expected.categories;
+  const onDiskCategories = sidecars.onDisk.categories !== void 0 ? sidecars.onDisk.categories : sidecars.expected.loadedCategories;
+  if (current !== void 0 && (onDiskCategories === void 0 ? current !== null : onDiskCategories !== current)) {
     return {
       ok: false,
       reason: "the category catalog changed; an in-place save cannot update /categories \u2014 re-save the whole file instead"
@@ -29704,6 +29845,7 @@ var EAGER_STAGES = [
 ];
 async function readSlp(source, options) {
   checkFormat3Option(options?.format3);
+  const legacy = checkLegacyPointsOptions(options);
   const total = EAGER_STAGES.length;
   const onProgress = options?.onProgress;
   const report = (i) => onProgress?.(i, total, EAGER_STAGES[i]);
@@ -29754,12 +29896,13 @@ async function readSlp(source, options) {
       emscripten,
       labelsPath
     );
-    const pointsData = readPoseTable(file, "points", emscripten, labelsPath);
-    const predPointsData = readPoseTable(
-      file,
-      "pred_points",
-      emscripten,
-      labelsPath
+    const pointsData = cleanLegacyPointTable(
+      readPoseTable(file, "points", emscripten, labelsPath),
+      legacy
+    );
+    const predPointsData = cleanLegacyPointTable(
+      readPoseTable(file, "pred_points", emscripten, labelsPath),
+      legacy
     );
     const format3 = readFormat3(file, labelsPath, formatId, videos.length, {
       framesData,
@@ -29948,6 +30091,7 @@ async function readSlp(source, options) {
       previewFrames
     });
     labels.sourceFormat = format3?.sourceFormat ?? null;
+    labels._loadedCategories = categoryCatalogSignature(labels.categories);
     if (format3) {
       const nFrameRows = (framesData.frame_idx ?? []).length;
       const nInstanceRows = (instancesData.instance_type ?? []).length;
@@ -30006,6 +30150,7 @@ var LAZY_STAGES = [
 ];
 async function readSlpLazy(source, options) {
   checkFormat3Option(options?.format3);
+  const legacy = checkLegacyPointsOptions(options);
   const total = LAZY_STAGES.length;
   const onProgress = options?.onProgress;
   const report = (i) => onProgress?.(i, total, LAZY_STAGES[i]);
@@ -30056,12 +30201,13 @@ async function readSlpLazy(source, options) {
       emscripten,
       labelsPath
     );
-    const pointsData = readPoseTable(file, "points", emscripten, labelsPath);
-    const predPointsData = readPoseTable(
-      file,
-      "pred_points",
-      emscripten,
-      labelsPath
+    const pointsData = cleanLegacyPointTable(
+      readPoseTable(file, "points", emscripten, labelsPath),
+      legacy
+    );
+    const predPointsData = cleanLegacyPointTable(
+      readPoseTable(file, "pred_points", emscripten, labelsPath),
+      legacy
     );
     const format3 = readFormat3(file, labelsPath, formatId, videos.length, {
       framesData,
@@ -30277,6 +30423,7 @@ async function readSlpLazy(source, options) {
     labels._lazyFrameList = lazyFrames;
     labels._lazyDataStore = store;
     labels.sourceFormat = format3?.sourceFormat ?? null;
+    labels._loadedCategories = categoryCatalogSignature(labels.categories);
     injectSessionFrameResolver(labels);
     onProgress?.(total, total, "Finalizing");
     return labels;
@@ -30684,7 +30831,7 @@ var readCategoryLinks = (file, labelsPath, emscripten) => readLinksTable(
 function readCategoryCatalog(file) {
   const ds = file.get("categories/name");
   if (!ds) return [];
-  return (ds.value ?? []).map(decodeStr);
+  return Array.from(ds.value ?? [], decodeStr);
 }
 function readCategoryGroup(file) {
   const names = readCategoryCatalog(file);
@@ -30692,8 +30839,8 @@ function readCategoryGroup(file) {
   if (!owners) return categoriesFromCatalog(names);
   return categoriesFromCatalog(names, {
     owners: Array.from(owners.value ?? [], Number),
-    keys: (file.get("categories/meta_key")?.value ?? []).map(decodeStr),
-    values: (file.get("categories/meta_val")?.value ?? []).map(decodeStr)
+    keys: Array.from(file.get("categories/meta_key")?.value ?? [], decodeStr),
+    values: Array.from(file.get("categories/meta_val")?.value ?? [], decodeStr)
   });
 }
 function readEmbeddingTriple(file, vecName, otName, oidName) {
@@ -32169,6 +32316,11 @@ function isBrowserWithWorkerSupport() {
 }
 async function loadSlp(source, options) {
   checkFormat3Option(options?.format3);
+  checkLegacyPointsOptions(options);
+  const legacyPoints = {
+    cleanLegacyPoints: options?.cleanLegacyPoints,
+    legacyHidden: options?.legacyHidden
+  };
   const streamMode = options?.h5?.stream ?? "auto";
   const openVideos = options?.openVideos ?? true;
   const lazy = options?.lazy ?? false;
@@ -32196,7 +32348,8 @@ async function loadSlp(source, options) {
           onProgress: options?.onProgress,
           lazy,
           repairPointSpans: options?.repairPointSpans,
-          format3: options?.format3
+          format3: options?.format3,
+          ...legacyPoints
         },
         streamMode,
         readSlpStreaming
@@ -32210,7 +32363,8 @@ async function loadSlp(source, options) {
       h5: options?.h5,
       onProgress: options?.onProgress,
       repairPointSpans: options?.repairPointSpans,
-      format3: options?.format3
+      format3: options?.format3,
+      ...legacyPoints
     });
   }
   return readSlp(source, {
@@ -32218,7 +32372,8 @@ async function loadSlp(source, options) {
     h5: options?.h5,
     onProgress: options?.onProgress,
     repairPointSpans: options?.repairPointSpans,
-    format3: options?.format3
+    format3: options?.format3,
+    ...legacyPoints
   });
 }
 async function saveSlp(labels, filename, options) {
@@ -32247,6 +32402,8 @@ async function loadNwb(filename) {
   return readNwb(filename);
 }
 async function loadSlpSet(sources, options) {
+  checkFormat3Option(options?.format3);
+  checkLegacyPointsOptions(options);
   const set = new LabelsSet();
   if (Array.isArray(sources)) {
     const results = await Promise.all(
@@ -34503,6 +34660,7 @@ export {
   EXISTS_TTL_MS,
   resolveCropRect,
   Video,
+  Identity,
   Embedding,
   configureLibavDecoder,
   isLibavDecoderConfigured,
@@ -34521,7 +34679,6 @@ export {
   LazyFrameList,
   LabelsSet,
   Labels,
-  Identity,
   Category,
   findKeyframeBefore,
   planDecodeRange,
@@ -34582,6 +34739,7 @@ export {
   UnsupportedVideoFormatError,
   createVideoBackend,
   SlpPointSpanError,
+  LEGACY_HIDDEN_MODES,
   StreamingIncompleteError,
   readSlpStreaming,
   V3_DEFAULTS_ENV,
