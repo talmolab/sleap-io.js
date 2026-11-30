@@ -1648,11 +1648,23 @@ describe("labels built in memory with 3.0-only content", () => {
       ],
       videos: [video],
     });
-    const back = await readSlp(await saveSlpToBytes(labels), {
+    const bytes = await saveSlpToBytes(labels);
+    // The 2.x layout stores the coordinates...
+    const raw = await readSlp(bytes, {
+      openVideos: false,
+      h5: { filenameHint: "hidden.slp" },
+      cleanLegacyPoints: false,
+    });
+    expect(raw.labeledFrames[0].instances[0].points[1].xy).toEqual([3, 4]);
+    // ...which a default read clears, as Python sleap-io does: in a file older
+    // than 3.0 they are taken for SLEAP's stale positions.
+    const back = await readSlp(bytes, {
       openVideos: false,
       h5: { filenameHint: "hidden.slp" },
     });
-    expect(back.labeledFrames[0].instances[0].points[1].xy).toEqual([3, 4]);
+    expect(
+      back.labeledFrames[0].instances[0].points[1].xy.every(Number.isNaN),
+    ).toBe(true);
     expect(warn).not.toHaveBeenCalled();
   });
 });

@@ -52,6 +52,11 @@ import {
 import { checkSlpFormat, SlpFormatError } from "./format-check.js";
 import { streamingUnreadMembers } from "./streaming-coverage.js";
 import {
+  checkLegacyPointsOptions,
+  cleanLegacyPointTable,
+  type LegacyPointsOptions,
+} from "./legacy-points.js";
+import {
   buildFormat3Summary,
   checkFormat3Option,
   checkMetadataColumns,
@@ -145,7 +150,7 @@ import type { Fill } from "../../transform/frame.js";
 /**
  * Options for streaming SLP file loading.
  */
-export interface StreamingSlpOptions {
+export interface StreamingSlpOptions extends LegacyPointsOptions {
   /** URL hint for h5wasm CDN */
   h5wasmUrl?: string;
   /** Filename hint for the HDF5 file */
@@ -568,6 +573,7 @@ export async function readSlpStreaming(
 ): Promise<Labels> {
   // A wrong option is the caller's error: refuse it before reading anything.
   checkFormat3Option(options?.format3);
+  checkLegacyPointsOptions(options);
   if (!isStreamingSupported()) {
     throw new Error(
       "Streaming HDF5 requires Web Worker support (browser environment)",
@@ -606,6 +612,10 @@ export async function readSlpStreaming(
       options?.repairPointSpans ?? false,
       options?.format3,
       options?.failIfIncomplete ?? false,
+      {
+        cleanLegacyPoints: options?.cleanLegacyPoints,
+        legacyHidden: options?.legacyHidden,
+      },
     );
   } catch (e) {
     // A failed read returns no Labels, so no video backend can need the file.
@@ -644,8 +654,10 @@ export async function readFromStreamingFile(
   repairPointSpans: boolean = false,
   format3Choice?: Format3Option,
   failIfIncomplete: boolean = false,
+  legacyPoints?: LegacyPointsOptions,
 ): Promise<Labels> {
   checkFormat3Option(format3Choice);
+  const legacy = checkLegacyPointsOptions(legacyPoints);
   if (lazy && userInstancesOnly) {
     throw new Error(
       "readSlpStreaming: userInstancesOnly can't be combined with lazy",
@@ -759,10 +771,12 @@ export async function readFromStreamingFile(
   report(5);
   const instancesData = await readTable("instances");
   report(6);
-  const pointsData = await readTable("points");
+  // Points of a file older than 3.0 are cleaned up as Python sleap-io does
+  // (see legacy-points.ts) before anything is built from them.
+  const pointsData = cleanLegacyPointTable(await readTable("points"), legacy);
   const predPointsData = userInstancesOnly
     ? {}
-    : await readTable("pred_points");
+    : cleanLegacyPointTable(await readTable("pred_points"), legacy);
   // With userInstancesOnly the predicted points are not read, but a 3.0
   // file's summary must still count their unlabelled points: fetch only the
   // two flag columns for that.

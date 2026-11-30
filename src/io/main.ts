@@ -28,6 +28,10 @@ import {
 } from "../codecs/slp/h5.js";
 import { readStreamingOrNull } from "./load-route.js";
 import {
+  checkLegacyPointsOptions,
+  type LegacyPointsOptions,
+} from "../codecs/slp/legacy-points.js";
+import {
   readLabels as readAnalysisH5,
   writeLabels as writeAnalysisH5,
   writeLabelsToBytes as writeAnalysisH5ToBytes,
@@ -91,6 +95,18 @@ function isBrowserWithWorkerSupport(): boolean {
  *   edit would drop. That error comes after the pose tables have been read; to
  *   avoid reading a large or remote file twice, ask with the lite
  *   `loadSlpMetadata` first.
+ * @param options.cleanLegacyPoints - Whether to clean up the points of a file
+ *   older than SLP format 3.0, as Python sleap-io does (default `true`): hidden
+ *   points lose their stale coordinates and stay labelled (absent), and
+ *   visible points without coordinates become hidden. `false` keeps the
+ *   stored points as they are. Files in format 3.0 are never changed.
+ * @param options.legacyHidden - How hidden points in a file older than 3.0
+ *   are read: `"absent"` (default: labelled, NaN coordinates) or
+ *   `"unlabeled"` (not labelled, NaN coordinates). Can't be combined with
+ *   `cleanLegacyPoints: false`.
+ * @throws {TypeError} For an invalid `format3`, `cleanLegacyPoints` or
+ *   `legacyHidden`, or `cleanLegacyPoints: false` with
+ *   `legacyHidden: "unlabeled"`, before anything is read.
  * @returns Loaded Labels object
  */
 export async function loadSlp(
@@ -108,10 +124,15 @@ export async function loadSlp(
     repairPointSpans?: boolean;
     onProgress?: (current: number, total: number, message?: string) => void;
     format3?: Format3Option;
-  },
+  } & LegacyPointsOptions,
 ): Promise<Labels> {
   // A wrong option is the caller's error: refuse it before reading anything.
   checkFormat3Option(options?.format3);
+  checkLegacyPointsOptions(options);
+  const legacyPoints: LegacyPointsOptions = {
+    cleanLegacyPoints: options?.cleanLegacyPoints,
+    legacyHidden: options?.legacyHidden,
+  };
   const streamMode = options?.h5?.stream ?? "auto";
   const openVideos = options?.openVideos ?? true;
   const lazy = options?.lazy ?? false;
@@ -149,6 +170,7 @@ export async function loadSlp(
           lazy,
           repairPointSpans: options?.repairPointSpans,
           format3: options?.format3,
+          ...legacyPoints,
         },
         streamMode,
         readSlpStreaming,
@@ -165,6 +187,7 @@ export async function loadSlp(
       onProgress: options?.onProgress,
       repairPointSpans: options?.repairPointSpans,
       format3: options?.format3,
+      ...legacyPoints,
     });
   }
   return readSlp(source, {
@@ -173,6 +196,7 @@ export async function loadSlp(
     onProgress: options?.onProgress,
     repairPointSpans: options?.repairPointSpans,
     format3: options?.format3,
+    ...legacyPoints,
   });
 }
 
@@ -437,8 +461,11 @@ export async function loadSlpSet(
     openVideos?: boolean;
     h5?: OpenH5Options;
     format3?: Format3Option;
-  },
+  } & LegacyPointsOptions,
 ): Promise<LabelsSet> {
+  // Refuse a wrong option before any file is read.
+  checkFormat3Option(options?.format3);
+  checkLegacyPointsOptions(options);
   const set = new LabelsSet();
 
   if (Array.isArray(sources)) {
