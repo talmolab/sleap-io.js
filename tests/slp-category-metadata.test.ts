@@ -9,7 +9,7 @@
  * slp-python-parity.test.ts.
  */
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, expect } from "./bun-test";
@@ -22,6 +22,7 @@ import {
   onDiskTablesFromFile,
   openSlpWriter,
   saveSlpMergedFromStores,
+  saveSlpStructureToBytes,
   saveSlpToBytes,
 } from "../src/codecs/slp/write.js";
 import { ready, File as H5File } from "h5wasm/node";
@@ -36,8 +37,11 @@ import {
   LabeledFrame,
   Labels,
   loadAnalysisH5,
+  LabelsSet,
   loadSlp,
   saveAnalysisH5ToBytes,
+  saveSlp,
+  saveSlpSet,
   Skeleton,
   UserBoundingBox,
   Video,
@@ -496,6 +500,217 @@ describe("in-place saves without the catalog on the on-disk side", () => {
     await saveSlpToBytes(labels);
     expect(labels._loadedCategories).toBe(
       buildExpectedSidecars(labels).categories,
+    );
+  });
+});
+
+describe("in-place saves after a full save, and instance links", () => {
+  /** On-disk sidecars as a caller builds them without `categories`. */
+  function sleapAppOnDisk(labels: Labels) {
+    const {
+      categories: _c,
+      loadedCategories: _l,
+      linksChanged: _k,
+      ...rest
+    } = buildExpectedSidecars(labels);
+    return rest;
+  }
+
+  /** The in-place check of `labels` against the file `bytes`. */
+  async function check(bytes: Uint8Array, labels: Labels) {
+    await ready;
+    const dir = mkdtempSync(join(tmpdir(), "category-inplace2-"));
+    const file = join(dir, "cats.slp");
+    writeFileSync(file, bytes);
+    try {
+      const h5 = new H5File(file, "r");
+      try {
+        return checkInPlaceWritable(
+          buildLabelTableUpdate(labels),
+          onDiskTablesFromFile(h5),
+          {
+            onDisk: sleapAppOnDisk(labels),
+            expected: buildExpectedSidecars(labels),
+          },
+        );
+      } finally {
+        h5.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  /** Every full save of a `Labels`, each returning the bytes it wrote. */
+  const FULL_SAVES: Record<string, (l: Labels) => Promise<Uint8Array>> = {
+    saveSlpToBytes: (l) => saveSlpToBytes(l, { slpVersion: "v2" }),
+    saveSlpStructureToBytes: (l) =>
+      saveSlpStructureToBytes(l, { slpVersion: "v2" }),
+    saveSlp: async (l) => {
+      const dir = mkdtempSync(join(tmpdir(), "category-save-"));
+      try {
+        const path = join(dir, "cats.slp");
+        await saveSlp(l, path, { slpVersion: "v2" });
+        return new Uint8Array(readFileSync(path));
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    saveSlpSet: async (l) => {
+      const dir = mkdtempSync(join(tmpdir(), "category-set-"));
+      try {
+        const path = join(dir, "cats.slp");
+        const set = new LabelsSet();
+        set.set(path, l);
+        await saveSlpSet(set, { slpVersion: "v2" });
+        return new Uint8Array(readFileSync(path));
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    "openSlpWriter(labels).close": async (l) => {
+      const writer = await openSlpWriter(l, { slpVersion: "v3" });
+      writer.appendFrames(l.labeledFrames);
+      return writer.close();
+    },
+    "openSlpWriter(labels).writeToSink": async (l) => {
+      const writer = await openSlpWriter(l, { slpVersion: "v3" });
+      writer.appendFrames(l.labeledFrames);
+      const chunks: Uint8Array[] = [];
+      await writer.writeToSink({ write: (c) => chunks.push(c.slice()) });
+      const out = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
+      let at = 0;
+      for (const c of chunks) {
+        out.set(c, at);
+        at += c.length;
+      }
+      return out;
+    },
+  };
+
+  for (const [name, save] of Object.entries(FULL_SAVES)) {
+    it(`${name} records the catalog it wrote`, async () => {
+      const labels = await loadSlp(
+        await saveSlpToBytes(labelsWithCatalog(), { slpVersion: "v2" }),
+        { openVideos: false },
+      );
+      labels.categories[0].metadata.color = "#00ff00";
+      const bytes = await save(labels);
+      // Nothing changed since that save: the fast path.
+      expect(await check(bytes, labels)).toEqual({ ok: true });
+      // The colour back as it was before: the file holds the new one, so the
+      // in-place save must refuse rather than leave it.
+      labels.categories[0].metadata.color = "#ff0000";
+      expect((await check(bytes, labels)).ok).toBe(false);
+    });
+  }
+
+  for (const lazy of [false, true]) {
+    const kind = lazy ? "lazy" : "eager";
+    async function loaded(): Promise<{ bytes: Uint8Array; labels: Labels }> {
+      const bytes = await saveSlpToBytes(labelsWithCatalog(), {
+        slpVersion: "v2",
+      });
+      const labels = await loadSlp(bytes, { openVideos: false, lazy });
+      // Read the frame (lazy labels: only frames read can be changed).
+      labels.frameAt(0);
+      return { bytes, labels };
+    }
+    const first = (labels: Labels) =>
+      (labels.frameAt(0) as LabeledFrame).instances;
+
+    it(`unchanged links keep the fast path (${kind})`, async () => {
+      const { bytes, labels } = await loaded();
+      expect(await check(bytes, labels)).toEqual({ ok: true });
+    });
+
+    for (const [what, edit] of [
+      [
+        "a new category string",
+        (l: Labels) => {
+          first(l)[0].category = "brandnew";
+        },
+      ],
+      [
+        "a category changed to another in the catalog",
+        (l: Labels) => {
+          first(l)[0].category = "plain";
+        },
+      ],
+      [
+        "a category set on an instance that had none",
+        (l: Labels) => {
+          first(l)[1].category = "adult";
+        },
+      ],
+      [
+        "a category removed",
+        (l: Labels) => {
+          first(l)[0].category = null;
+        },
+      ],
+      [
+        "a category score changed",
+        (l: Labels) => {
+          first(l)[0].categoryScore = 0.25;
+        },
+      ],
+      [
+        "an identity set",
+        (l: Labels) => {
+          first(l)[1].identity = new Identity({ name: "x" });
+        },
+      ],
+    ] as Array<[string, (l: Labels) => void]>) {
+      it(`refuse ${what} (${kind})`, async () => {
+        const { bytes, labels } = await loaded();
+        edit(labels);
+        const result = await check(bytes, labels);
+        expect(result.ok).toBe(false);
+        expect((result as { reason: string }).reason).toContain(
+          "category or identity changed",
+        );
+      });
+    }
+
+    it(`a full save records the links it wrote (${kind})`, async () => {
+      const { labels } = await loaded();
+      first(labels)[0].category = "brandnew";
+      const bytes = await saveSlpToBytes(labels, { slpVersion: "v2" });
+      expect(await check(bytes, labels)).toEqual({ ok: true });
+    });
+  }
+
+  it("the link check costs little on 200k instances", () => {
+    const video = new Video({ filename: "big.mp4" });
+    const frames = Array.from(
+      { length: 50_000 },
+      (_, f) =>
+        new LabeledFrame({
+          video,
+          frameIdx: f,
+          instances: Array.from({ length: 4 }, () =>
+            Instance.fromArray(
+              [
+                [1, 2],
+                [3, 4],
+              ],
+              SKELETON,
+            ),
+          ),
+        }),
+    );
+    const labels = new Labels({
+      labeledFrames: frames,
+      videos: [video],
+      skeletons: [SKELETON],
+    });
+    const start = performance.now();
+    const sidecars = buildExpectedSidecars(labels);
+    const ms = performance.now() - start;
+    expect(sidecars.linksChanged).toBe(false);
+    console.log(
+      `[slp-category-metadata] buildExpectedSidecars on 200k instances: ${ms.toFixed(1)} ms`,
     );
   });
 });

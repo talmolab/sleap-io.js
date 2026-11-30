@@ -140,6 +140,7 @@ import {
   RecordingSession,
 } from "../../model/camera.js";
 import { Identity } from "../../model/identity.js";
+import { recordLinks } from "../../model/loaded-links.js";
 import type { Category } from "../../model/category.js";
 import {
   categoriesFromCatalog,
@@ -902,6 +903,11 @@ export async function readFromStreamingFile(
             inst.category = categoryCatalog[idx];
             inst.categoryScore = score;
           }
+        }
+        // The links as read, for the in-place save's check.
+        for (const ownerId of [...links.keys(), ...catLinks.keys()]) {
+          const inst = allInstances(ownerId);
+          if (inst) recordLinks(inst);
         }
         for (const [ownerId, emb] of catEmbs) {
           const inst = allInstances(ownerId);

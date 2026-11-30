@@ -995,7 +995,14 @@ but no per-detection category links.
   `categories` (from `buildExpectedSidecars` of the labels as loaded), and
   when it doesn't, the check uses the catalog the labels were read with (or
   last saved). Labels not read from a file that have a catalog refuse, since
-  the file's catalog is unknown.
+  the file's catalog is unknown. It also refuses when an instance's
+  category or identity (or their scores) changed since it was read or last
+  saved, since an in-place save does not rewrite `/categories/links` or
+  `/identity/links`. Every full save of the labels (`saveSlp`,
+  `saveSlpToBytes`, `saveSlpSet`, a streaming writer opened with the labels)
+  records the catalog and links it wrote, so the fast path comes back after
+  it. Categories of boxes, centroids, masks and ROIs are not checked (no
+  annotation edit is).
 
 ```ts
 import { Category } from "@talmolab/sleap-io.js";

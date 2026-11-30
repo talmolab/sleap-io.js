@@ -49,6 +49,7 @@ import {
   categoryCatalogForWrite,
   categoryCatalogSignature,
 } from "./category-catalog.js";
+import { linksChanged, recordLinks } from "../../model/loaded-links.js";
 import { PredictedInstance3D } from "../../model/instance3d.js";
 import type { LazyDataStore } from "../../model/lazy.js";
 import { buildVideoIdMap } from "../../model/video-id-map.js";
@@ -1079,14 +1080,43 @@ export function resolveSlpVersion(
   );
 }
 
+/** The instances of labels that a caller can have changed (lazy: those read). */
+function editableInstances(
+  labels: Labels,
+): Iterable<Instance | PredictedInstance> {
+  const frames = labels._lazyFrameList
+    ? [
+        ...labels._lazyFrameList._cachedFrames(),
+        ...labels._lazyFrameList._supplementary,
+      ]
+    : labels.labeledFrames;
+  return frames.flatMap((f) => f.instances);
+}
+
 /**
- * Remember the layout labels were just saved in: the next `"auto"` save keeps
- * it, and `Labels.sourceFormatId` reports it. A save in format 3.0 also ends
- * the mark of labels loaded raw from a file older than 3.0
- * (`Labels._rawLegacyPoints`): their hidden coordinates are occluded
- * estimates from then on, as in Python sleap-io.
+ * Record what a full save of `labels` just wrote, as every full save of a
+ * `Labels` does through this one function (`saveSlpToBytes` and
+ * `saveSlpStructureToBytes`, so `writeSlp`, `saveSlp` and `saveSlpSet`; and a
+ * streaming writer opened with the labels as its header, on `close` and
+ * `writeToSink`):
+ *
+ * - the layout: the next `"auto"` save keeps it, and `Labels.sourceFormatId`
+ *   reports it. A save in format 3.0 also ends the mark of labels loaded raw
+ *   from a file older than 3.0 (`Labels._rawLegacyPoints`): their hidden
+ *   coordinates are occluded estimates from then on, as in Python sleap-io;
+ * - the category catalog and, when the save wrote them (`wroteLinks`), the
+ *   instances' identity and category links: what a later in-place save
+ *   compares with (see {@link buildExpectedSidecars}).
  */
-function rememberSavedLayout(labels: Labels, layout: SlpLayout): void {
+function rememberSavedLayout(
+  labels: Labels,
+  layout: SlpLayout,
+  wroteLinks = true,
+): void {
+  labels._loadedCategories = categoryCatalogSignature(labels.categories);
+  if (wroteLinks) {
+    for (const inst of editableInstances(labels)) recordLinks(inst);
+  }
   labels._slpLayout = layout;
   if (layout === "v3") {
     labels._sourceFormatId = SLP_FORMAT3_ID;
@@ -3011,7 +3041,10 @@ export class SlpStreamWriter {
     const fs = getH5FileSystem(this.module);
     const bytes = fs.readFile!(this.memPath);
     fs.unlink!(this.memPath);
-    if (this.headerLabels) rememberSavedLayout(this.headerLabels, this.layout);
+    // The 2.x streaming writer writes no per-detection links.
+    if (this.headerLabels) {
+      rememberSavedLayout(this.headerLabels, this.layout, this.layout === "v3");
+    }
     return bytes;
   }
 
@@ -3065,8 +3098,13 @@ export class SlpStreamWriter {
         }
       }
       if (sink.close) await sink.close();
-      if (this.headerLabels)
-        rememberSavedLayout(this.headerLabels, this.layout);
+      if (this.headerLabels) {
+        rememberSavedLayout(
+          this.headerLabels,
+          this.layout,
+          this.layout === "v3",
+        );
+      }
     } finally {
       fs.unlink!(this.memPath);
     }
@@ -3484,9 +3522,8 @@ async function writeSlpBytes(
     includeEmbeddedData,
     imageFormat,
   });
-  // The catalog now on disk, for a later in-place save's check.
-  labels._loadedCategories = categoryCatalogSignature(labels.categories);
-  // The next "auto" save of these labels keeps the layout just written.
+  // The next "auto" save keeps the layout; a later in-place save compares
+  // with the catalog and links just written.
   rememberSavedLayout(labels, layout);
   return bytes;
 }
@@ -5826,8 +5863,18 @@ export function buildLabelTableUpdate(
   });
   if (layout === "v3") {
     const update = buildLabelTableUpdateV3(labels, opts);
-    const reasons = labelsLayoutFacts(labels).reasons();
-    if (reasons.length > 0) update.layoutReasons = reasons;
+    // Why, when the labels' content decided it (not a remembered layout, a
+    // file loaded from 3.0 or the v3 defaults, which settle it first).
+    const facts = labelsLayoutFacts(labels);
+    if (
+      facts.remembered !== "v3" &&
+      !facts.keep &&
+      !facts.editChoice &&
+      !getV3Defaults()
+    ) {
+      const reasons = facts.reasons();
+      if (reasons.length > 0) update.layoutReasons = reasons;
+    }
     return update;
   }
   enforceLegacyLayout(
@@ -6114,13 +6161,18 @@ export function onDiskTablesFromFile(file: any): OnDiskTables {
  * `categories` (build it with `buildExpectedSidecars` from the labels as
  * loaded), and otherwise the catalog the labels were read with is used.
  *
+ * The instances' identity and category links (`/identity/links`,
+ * `/categories/links`) are covered by `linksChanged` on the expected side: an
+ * instance whose category, identity or their scores differ from what was read
+ * or last saved (see model/loaded-links.ts) refuses.
+ *
  * NOT covered here (the in-place path is only safe for edits that leave these
  * unchanged; the caller must guarantee it, and the app's post-write verify is the
- * final backstop): `identities_json`, `sessions_json`, the per-detection
- * identity and category links (`/identity/links`, `/categories/links`), and the
- * annotation datasets (rois/masks/bboxes/centroids/label_images) — their
- * serializers are complex and reproducing them risks spurious refusals.
- * Extending the gate to those is a follow-up.
+ * final backstop): `identities_json`, `sessions_json`, the links of detections
+ * other than instances, and the annotation datasets
+ * (rois/masks/bboxes/centroids/label_images) — their serializers are complex
+ * and reproducing them risks spurious refusals. Extending the gate to those is
+ * a follow-up.
  */
 export interface OnDiskSidecars {
   tracksJson: string[] | null;
@@ -6140,6 +6192,13 @@ export interface OnDiskSidecars {
    * on-disk side gives no `categories`.
    */
   loadedCategories?: string | null;
+  /**
+   * Set by {@link buildExpectedSidecars} on the expected side: whether an
+   * instance's identity or category link changed since it was read or last
+   * saved. An in-place save does not rewrite `/identity/links` or
+   * `/categories/links`, so the check refuses then.
+   */
+  linksChanged?: boolean;
 }
 
 /**
@@ -6159,7 +6218,20 @@ export function buildExpectedSidecars(labels: Labels): OnDiskSidecars {
     ...(labels._loadedCategories !== undefined
       ? { loadedCategories: labels._loadedCategories }
       : {}),
+    linksChanged: instanceLinksChanged(labels),
   };
+}
+
+/**
+ * Whether any instance's identity or category link (with its score) differs
+ * from what was read or last saved (see model/loaded-links.ts). One pass over
+ * the instances a caller can have changed (lazy labels: those read).
+ */
+function instanceLinksChanged(labels: Labels): boolean {
+  for (const inst of editableInstances(labels)) {
+    if (linksChanged(inst)) return true;
+  }
+  return false;
 }
 
 /** Element-wise string-array equality (null treated as empty). */
@@ -6411,6 +6483,13 @@ function checkSidecarsUnchanged(
       ok: false,
       reason:
         "the suggestions changed; an in-place save cannot update suggestions_json — re-save the whole file instead",
+    };
+  }
+  if (sidecars.expected.linksChanged) {
+    return {
+      ok: false,
+      reason:
+        "an instance's category or identity changed; an in-place save cannot update /categories/links or /identity/links — re-save the whole file instead",
     };
   }
   // The catalog: compared with the on-disk side's when it gives one, else

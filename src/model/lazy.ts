@@ -1,3 +1,4 @@
+import { recordLinks } from "./loaded-links.js";
 import { LabeledFrame } from "./labeled-frame.js";
 import { Instance, PredictedInstance, type Track } from "./instance.js";
 import type { Skeleton } from "./skeleton.js";
@@ -366,6 +367,8 @@ export class LazyDataStore {
       }
       const catEmb = this._instanceCategoryEmbeddings?.get(instIdx);
       if (catEmb) instance.categoryEmbedding = catEmb;
+      // The links as read, for the in-place save's check.
+      if (link || catLink) recordLinks(instance);
 
       instanceById.set(instIdx, instance);
       this._instanceRow.set(instance, instIdx);

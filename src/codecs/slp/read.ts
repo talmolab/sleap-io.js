@@ -129,6 +129,7 @@ import {
   RecordingSession,
 } from "../../model/camera.js";
 import { Identity } from "../../model/identity.js";
+import { recordLinks } from "../../model/loaded-links.js";
 import type { Category } from "../../model/category.js";
 import {
   categoriesFromCatalog,
@@ -1877,6 +1878,15 @@ function attachOwnerType(
     maps.catLinks.get(ownerType),
     maps.catEmbs.get(ownerType),
   );
+  // Instances: the links as read, for the in-place save's check.
+  if (ownerType === 0) {
+    for (const links of [maps.idLinks.get(0), maps.catLinks.get(0)]) {
+      for (const ownerId of links?.keys() ?? []) {
+        const owner = owners[ownerId];
+        if (owner) recordLinks(owner);
+      }
+    }
+  }
 }
 
 /**
