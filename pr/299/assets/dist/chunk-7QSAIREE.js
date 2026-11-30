@@ -5535,6 +5535,19 @@ function backendTypeName(video) {
   return video.backend?.constructor?.name ?? "";
 }
 
+// src/model/embedding.ts
+var Embedding = class {
+  /** The 1-D feature vector. */
+  vector;
+  constructor(vector) {
+    this.vector = Array.from(vector, Number);
+  }
+  /** Dimensionality `D` of the vector. */
+  get dim() {
+    return this.vector.length;
+  }
+};
+
 // src/video/libav-h264-decoder.ts
 import {
   CustomVideoDecoder,
@@ -6968,6 +6981,14 @@ function filenameRepr(filename) {
   }
   return reprStr(filename);
 }
+function copyDetectionLinks(from, to, identityMap) {
+  to.identity = from.identity ? identityMap?.get(from.identity) ?? from.identity : from.identity ?? null;
+  to.identityScore = from.identityScore ?? null;
+  to.identityEmbedding = from.identityEmbedding ? new Embedding(from.identityEmbedding.vector) : null;
+  to.category = from.category ?? null;
+  to.categoryScore = from.categoryScore ?? null;
+  to.categoryEmbedding = from.categoryEmbedding ? new Embedding(from.categoryEmbedding.vector) : null;
+}
 var Labels = class _Labels {
   labeledFrames;
   videos;
@@ -7954,22 +7975,25 @@ To use, first materialize:
       trackMap.set(t, nt);
       return nt;
     });
+    const newIdentities = structuredClone(this.identities);
+    const identityMap = new Map(
+      this.identities.map((id, i) => [id, newIdentities[i]])
+    );
     const cloneInstance = (inst) => {
       const newPoints = inst.points.map((p) => clonePoint(p));
       const newSkeleton = skeletonMap.get(inst.skeleton) ?? inst.skeleton;
       const newTrack = inst.track ? trackMap.get(inst.track) ?? inst.track : null;
       if (inst instanceof PredictedInstance) {
-        return withSourceMark(
-          inst,
-          new PredictedInstance({
-            points: newPoints,
-            skeleton: newSkeleton,
-            track: newTrack,
-            score: inst.score,
-            trackingScore: inst.trackingScore,
-            metadata: inst.metadata
-          })
-        );
+        const np = new PredictedInstance({
+          points: newPoints,
+          skeleton: newSkeleton,
+          track: newTrack,
+          score: inst.score,
+          trackingScore: inst.trackingScore,
+          metadata: inst.metadata
+        });
+        copyDetectionLinks(inst, np, identityMap);
+        return withSourceMark(inst, np);
       }
       const ni = new Instance({
         points: newPoints,
@@ -7978,6 +8002,7 @@ To use, first materialize:
         trackingScore: inst.trackingScore,
         metadata: inst.metadata
       });
+      copyDetectionLinks(inst, ni, identityMap);
       return withSourceMark(inst, ni);
     };
     const cloneAncillary = (items) => items.map((item) => {
@@ -8140,7 +8165,7 @@ To use, first materialize:
         ),
         provenance: { ...this.provenance },
         rois: cloneAncillary(this._staticRois),
-        identities: structuredClone(this.identities),
+        identities: newIdentities,
         categories: this.categories.map((c) => c.copy()),
         previewFrames: this.previewFrames.map(
           (pf) => new PreviewFrame({
@@ -8453,6 +8478,7 @@ To use, first materialize:
         metadata: instance.metadata
       });
     }
+    copyDetectionLinks(instance, newInstance);
     copySourceMark(instance, newInstance);
     if (memo !== void 0) memo.set(instance, newInstance);
     return newInstance;
@@ -8758,6 +8784,12 @@ To use, first materialize:
             })
           );
         }
+      }
+      const categoryNames = new Set(this.categories.map((c) => c.name));
+      for (const category of other.categories) {
+        if (categoryNames.has(category.name)) continue;
+        categoryNames.add(category.name);
+        this.categories.push(category.copy());
       }
       mergeRecord.result = {
         frames_merged: result.framesMerged,
@@ -9430,28 +9462,26 @@ To use, first materialize:
       const newTrack = mapTrack(inst.track);
       if (inst.constructor === PredictedInstance) {
         const predicted = inst;
-        return withSourceMark(
-          inst,
-          new PredictedInstance({
-            points: newPoints,
-            skeleton: newSkeleton,
-            track: newTrack,
-            score: predicted.score,
-            trackingScore: predicted.trackingScore,
-            metadata: predicted.metadata
-          })
-        );
-      }
-      return withSourceMark(
-        inst,
-        new Instance({
+        const np = new PredictedInstance({
           points: newPoints,
           skeleton: newSkeleton,
           track: newTrack,
-          trackingScore: inst.trackingScore,
-          metadata: inst.metadata
-        })
-      );
+          score: predicted.score,
+          trackingScore: predicted.trackingScore,
+          metadata: predicted.metadata
+        });
+        copyDetectionLinks(inst, np);
+        return withSourceMark(inst, np);
+      }
+      const ni = new Instance({
+        points: newPoints,
+        skeleton: newSkeleton,
+        track: newTrack,
+        trackingScore: inst.trackingScore,
+        metadata: inst.metadata
+      });
+      copyDetectionLinks(inst, ni);
+      return withSourceMark(inst, ni);
     };
     const cloneAncillary = (items) => items.map((item) => {
       const clone = Object.create(
@@ -9907,58 +9937,6 @@ var Category = class _Category {
   /** A copy, with its own metadata object. */
   copy() {
     return new _Category({ name: this.name, metadata: this.metadata });
-  }
-};
-function categoriesFromCatalog(names, metadata) {
-  const out = names.map((name) => new Category({ name }));
-  if (!metadata) return out;
-  const n = Math.min(
-    metadata.owners.length,
-    metadata.keys.length,
-    metadata.values.length
-  );
-  for (let i = 0; i < n; i += 1) {
-    const owner = out[Number(metadata.owners[i])];
-    if (owner) owner.metadata[metadata.keys[i]] = metadata.values[i];
-  }
-  return out;
-}
-function categoryCatalogForWrite(categories, used) {
-  const names = [];
-  const index = /* @__PURE__ */ new Map();
-  const metadata = {
-    owners: [],
-    keys: [],
-    values: []
-  };
-  for (const category of categories ?? []) {
-    const i = names.length;
-    names.push(category.name);
-    if (!index.has(category.name)) index.set(category.name, i);
-    for (const [key, value] of Object.entries(category.metadata ?? {})) {
-      metadata.owners.push(i);
-      metadata.keys.push(String(key));
-      metadata.values.push(String(value));
-    }
-  }
-  for (const name of used) {
-    if (!name || index.has(name)) continue;
-    index.set(name, names.length);
-    names.push(name);
-  }
-  return { names, index, metadata };
-}
-
-// src/model/embedding.ts
-var Embedding = class {
-  /** The 1-D feature vector. */
-  vector;
-  constructor(vector) {
-    this.vector = Array.from(vector, Number);
-  }
-  /** Dimensionality `D` of the vector. */
-  get dim() {
-    return this.vector.length;
   }
 };
 
@@ -16699,6 +16677,47 @@ function markNegativeFrames(labeledFrames, rawKeys, framesData, videos) {
   }
 }
 
+// src/codecs/slp/category-catalog.ts
+function categoriesFromCatalog(names, metadata) {
+  const out = names.map((name) => new Category({ name }));
+  if (!metadata) return out;
+  const n = Math.min(
+    metadata.owners.length,
+    metadata.keys.length,
+    metadata.values.length
+  );
+  for (let i = 0; i < n; i += 1) {
+    const owner = out[Number(metadata.owners[i])];
+    if (owner) owner.metadata[metadata.keys[i]] = metadata.values[i];
+  }
+  return out;
+}
+function categoryCatalogForWrite(categories, used) {
+  const names = [];
+  const index = /* @__PURE__ */ new Map();
+  const metadata = {
+    owners: [],
+    keys: [],
+    values: []
+  };
+  for (const category of categories ?? []) {
+    const i = names.length;
+    names.push(category.name);
+    if (!index.has(category.name)) index.set(category.name, i);
+    for (const [key, value] of Object.entries(category.metadata ?? {})) {
+      metadata.owners.push(i);
+      metadata.keys.push(String(key));
+      metadata.values.push(String(value));
+    }
+  }
+  for (const name of used) {
+    if (!name || index.has(name)) continue;
+    index.set(name, names.length);
+    names.push(name);
+  }
+  return { names, index, metadata };
+}
+
 // src/codecs/slp/frame-count.ts
 function resolveSourceFrameCount(opts) {
   const { framesAttr, jsonFrameCount, frameNumbers } = opts;
@@ -17670,25 +17689,21 @@ async function readIdentitiesStreaming(file) {
   }
 }
 async function readCategoriesStreaming(file) {
-  try {
-    if (!file.keys().includes("categories")) return [];
-    const children = await file.getKeys("categories");
-    if (!children.includes("name")) return [];
-    const text = async (path) => normalizeDatasetArray((await file.getDatasetValue(path)).value).map(
-      (v) => decodeEntryText(v) ?? ""
-    );
-    const names = await text("categories/name");
-    if (!children.includes("meta_owner")) return categoriesFromCatalog(names);
-    return categoriesFromCatalog(names, {
-      owners: normalizeDatasetArray(
-        (await file.getDatasetValue("categories/meta_owner")).value
-      ).map(Number),
-      keys: await text("categories/meta_key"),
-      values: await text("categories/meta_val")
-    });
-  } catch {
-    return [];
-  }
+  if (!file.keys().includes("categories")) return [];
+  const children = await file.getKeys("categories");
+  if (!children.includes("name")) return [];
+  const text = async (path) => normalizeDatasetArray((await file.getDatasetValue(path)).value).map(
+    (v) => decodeEntryText(v) ?? ""
+  );
+  const names = await text("categories/name");
+  if (!children.includes("meta_owner")) return categoriesFromCatalog(names);
+  return categoriesFromCatalog(names, {
+    owners: normalizeDatasetArray(
+      (await file.getDatasetValue("categories/meta_owner")).value
+    ).map(Number),
+    keys: await text("categories/meta_key"),
+    values: await text("categories/meta_val")
+  });
 }
 async function readStreamingInstanceIdentity(file, labelsPath) {
   const rootKeys = file.keys();
@@ -20842,6 +20857,14 @@ async function openSlpWriter(header, options) {
       frameless.identities,
       layout === "v3" ? { carry: new CarrySession(null) } : null
     );
+    if (layout !== "v3") {
+      writeCategoryLinks(
+        file,
+        { instance: [], centroid: [], mask: [], bbox: [], roi: [] },
+        null,
+        frameless.categories
+      );
+    }
     if (layout === "v3") {
       for (const table of ["frames", "instances", "points", "pred_points"]) {
         createAppendableColumnTable(file, table);
@@ -22663,7 +22686,8 @@ function buildExpectedSidecars(labels) {
     tracksJson: buildTracksJson(labels.tracks),
     suggestionsJson: buildSuggestionsJson(labels.suggestions, labels.videos),
     metadataJson: buildMetadataJson(labels),
-    videos: buildVideoSignatures(labels.videos)
+    videos: buildVideoSignatures(labels.videos),
+    categories: labels.categories.length ? JSON.stringify(labels.categories.map((c) => [c.name, c.metadata])) : null
   };
 }
 function sameStringArray(a, b) {
@@ -22812,6 +22836,12 @@ function checkSidecarsUnchanged(update, sidecars) {
     return {
       ok: false,
       reason: "the suggestions changed; an in-place save cannot update suggestions_json \u2014 re-save the whole file instead"
+    };
+  }
+  if (sidecars.onDisk.categories !== void 0 && sidecars.expected.categories !== void 0 && sidecars.onDisk.categories !== sidecars.expected.categories) {
+    return {
+      ok: false,
+      reason: "the category catalog changed; an in-place save cannot update /categories \u2014 re-save the whole file instead"
     };
   }
   if (!sameStringArray(sidecars.onDisk.videos, sidecars.expected.videos)) {
@@ -34473,6 +34503,7 @@ export {
   EXISTS_TTL_MS,
   resolveCropRect,
   Video,
+  Embedding,
   configureLibavDecoder,
   isLibavDecoderConfigured,
   overrideNativeH264Decodable,
@@ -34492,9 +34523,6 @@ export {
   Labels,
   Identity,
   Category,
-  categoriesFromCatalog,
-  categoryCatalogForWrite,
-  Embedding,
   findKeyframeBefore,
   planDecodeRange,
   CACHE_WINDOW_BEHIND,

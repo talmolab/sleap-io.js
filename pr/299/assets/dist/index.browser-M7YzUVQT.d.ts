@@ -1,4 +1,4 @@
-import { bz as VideoBackend, bO as RangeSource$1, by as GetFrameOptions, bx as VideoFrame, k as SlpSourceFormat, bP as MetadataColumn, l as Labels, V as Video, S as Skeleton, T as Track, aB as SuggestionFrame, aT as Identity, aU as Category, aP as RecordingSession, a_ as LazyDataStore, m as LabeledFrame, bQ as MetadataKind, a9 as FsResolver, bF as CropRect, bN as Fill, bG as FlatPoints, bH as PointPairs, bu as UserLabelImage, j as Format3Option, n as LabelsSet, b2 as Geometry, R as ROI, I as Instance, q as SegmentationMask, o as PredictedInstance, p as LabelImage, B as BoundingBox } from './dictionary-CH2zraaH.js';
+import { bx as VideoBackend, bM as RangeSource$1, bw as GetFrameOptions, bv as VideoFrame, k as SlpSourceFormat, bN as MetadataColumn, l as Labels, V as Video, S as Skeleton, T as Track, aB as SuggestionFrame, aT as Identity, aU as Category, aP as RecordingSession, aY as LazyDataStore, m as LabeledFrame, bO as MetadataKind, a9 as FsResolver, bD as CropRect, bL as Fill, bE as FlatPoints, bF as PointPairs, bs as UserLabelImage, j as Format3Option, n as LabelsSet, b0 as Geometry, R as ROI, I as Instance, q as SegmentationMask, o as PredictedInstance, p as LabelImage, B as BoundingBox } from './dictionary-1o_9aa3Y.js';
 import { CustomVideoDecoder, EncodedPacket } from 'mediabunny';
 
 /**
@@ -1429,12 +1429,18 @@ declare function onDiskTablesFromFile(file: any): OnDiskTables;
  * The video SET is covered SEMANTICALLY via `videos` (per-video signatures, see
  * {@link buildVideoSignatures}) rather than a byte-exact `videos_json` compare.
  *
+ * The category catalog (`/categories/name` and `meta_*`) is covered by
+ * `categories` when the caller gives it on both sides (build `onDisk` with
+ * {@link buildExpectedSidecars} from the labels as loaded): an edit of
+ * `Labels.categories` then refuses, so the caller re-saves the whole file.
+ *
  * NOT covered here (the in-place path is only safe for edits that leave these
  * unchanged; the caller must guarantee it, and the app's post-write verify is the
- * final backstop): `identities_json`, `sessions_json`, and the annotation
- * datasets (rois/masks/bboxes/centroids/label_images) — their serializers are
- * complex and reproducing them risks spurious refusals. Extending the gate to
- * those is a follow-up.
+ * final backstop): `identities_json`, `sessions_json`, the per-detection
+ * identity and category links (`/identity/links`, `/categories/links`), and the
+ * annotation datasets (rois/masks/bboxes/centroids/label_images) — their
+ * serializers are complex and reproducing them risks spurious refusals.
+ * Extending the gate to those is a follow-up.
  */
 interface OnDiskSidecars {
     tracksJson: string[] | null;
@@ -1442,6 +1448,11 @@ interface OnDiskSidecars {
     metadataJson: string | null;
     /** Per-video signatures (see {@link buildVideoSignatures}). */
     videos: string[] | null;
+    /**
+     * The category catalog (`Labels.categories`, names and metadata) as JSON,
+     * `null` when empty. Optional: compared only when both sides give it.
+     */
+    categories?: string | null;
 }
 /**
  * Serialize the sidecars a `labels` would write, for exact comparison against

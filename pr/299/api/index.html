@@ -1670,14 +1670,33 @@ byte-identical to earlier versions (no <code>/video_crops</code> dataset, no ver
 <code>bbox.category</code>, ...). <code>labels.categories</code> is the catalog, as Python
 sleap-io's <code>Labels.categories</code>: each <code>Category</code> has a <code>name</code> and string
 <code>metadata</code> (for example a color), and the catalog may list categories no
-detection uses. A detection's string matches the first entry of that name.</p>
+detection uses.</p>
 <p>The SLP readers (2.x and format 3.0, every read path) and the analysis HDF5
 reader fill it from the file (<code>/categories/name</code> with
 <code>meta_owner</code>/<code>meta_key</code>/<code>meta_val</code>, or <code>category_names</code> with
 <code>category_metadata</code>). The writers write it first, then any other category a
-detection names, so metadata and unused categories survive a round trip.
-<code>copy()</code> copies it; <code>extract()</code> keeps the categories the extracted detections
-use, as Python does.</p>
+detection names, so metadata and unused categories survive a round trip. The
+2.x streaming writer (<code>openSlpWriter</code> with the 2.x layout, and
+<code>saveSlpMergedFromStores</code> when it writes 2.x) writes the header's <code>categories</code>
+but no per-detection category links.</p>
+<ul>
+<li><code>copy()</code> copies the catalog and each instance's category; <code>extract()</code> keeps
+  the catalog entries the extracted detections use, as Python does;
+  <code>merge()</code> adds the other labels' entries whose names these labels lack (an
+  entry of the same name here wins).</li>
+<li><strong>Names identify categories.</strong> A detection's string names the <em>first</em>
+  catalog entry with that name. If the catalog holds two entries of the same
+  name (Python allows it), every detection linked to the second one is linked
+  to the first when this library writes the file.</li>
+<li>Metadata values are strings, as Python declares them
+  (<code>dict[str, str]</code>). An analysis HDF5 file whose <code>category_metadata</code> holds
+  other JSON values (numbers, booleans, objects, <code>null</code>) reads them back as
+  their JSON text (<code>true</code> becomes <code>"true"</code>, where Python's <code>str()</code> would give
+  <code>"True"</code>).</li>
+<li>An in-place save refuses when <code>labels.categories</code> changed, if the caller
+  gives the catalog on both sides of the check (<code>buildExpectedSidecars</code>), so
+  the whole file is saved instead.</li>
+</ul>
 <div class="highlight"><pre><span></span><code><span class="k">import</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">Category</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="kr">from</span><span class="w"> </span><span class="s2">"@talmolab/sleap-io.js"</span><span class="p">;</span>
 
 <span class="nx">labels</span><span class="p">.</span><span class="nx">categories</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span>

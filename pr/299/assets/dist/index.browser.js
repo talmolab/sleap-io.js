@@ -103,8 +103,6 @@ import {
   buildSuggestionsJson,
   buildTracksJson,
   buildVideoSignatures,
-  categoriesFromCatalog,
-  categoryCatalogForWrite,
   checkEmbedImageFormat,
   checkInPlaceWritable,
   clampAlpha,
@@ -255,7 +253,7 @@ import {
   writeGeoJSON,
   writeLabelTablesInPlace,
   writeSkeletonJson
-} from "./chunk-HWRXLBMK.js";
+} from "./chunk-7QSAIREE.js";
 import {
   Camera,
   CameraGroup,
@@ -473,8 +471,6 @@ export {
   buildSuggestionsJson,
   buildTracksJson,
   buildVideoSignatures,
-  categoriesFromCatalog,
-  categoryCatalogForWrite,
   checkDownloadHost,
   checkEmbedImageFormat,
   checkInPlaceWritable,
