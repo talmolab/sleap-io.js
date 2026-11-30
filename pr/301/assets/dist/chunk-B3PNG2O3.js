@@ -5535,6 +5535,132 @@ function backendTypeName(video) {
   return video.backend?.constructor?.name ?? "";
 }
 
+// src/codecs/slp/legacy-points.ts
+var LEGACY_HIDDEN_MODES = [
+  "absent",
+  "unlabeled"
+];
+function checkLegacyPointsOptions(options) {
+  const clean = options?.cleanLegacyPoints;
+  const hidden = options?.legacyHidden;
+  if (clean !== void 0 && clean !== null && typeof clean !== "boolean") {
+    throw new TypeError(
+      `cleanLegacyPoints must be a boolean, got ${JSON.stringify(clean)}.`
+    );
+  }
+  if (hidden !== void 0 && !LEGACY_HIDDEN_MODES.includes(hidden)) {
+    throw new TypeError(
+      `legacyHidden must be "absent" or "unlabeled", got ${JSON.stringify(hidden)}.`
+    );
+  }
+  if (clean === false && hidden === "unlabeled") {
+    throw new TypeError(
+      `cleanLegacyPoints: false can't be combined with legacyHidden: "unlabeled".`
+    );
+  }
+  return {
+    clean: clean !== false,
+    hidden: hidden ?? "absent"
+  };
+}
+function isLegacyPointTable(table) {
+  return !!table && !isColumnarTable(table) && Object.keys(table).includes("x");
+}
+function loadedRawLegacyPoints(formatId, choice) {
+  return formatId < 3 && !choice.clean;
+}
+function needsCleanup(x, y, visible, unlabeled, located) {
+  const n = x.length;
+  if (ArrayBuffer.isView(x) && ArrayBuffer.isView(y) && ArrayBuffer.isView(visible) && !(x instanceof BigInt64Array || x instanceof BigUint64Array) && !(y instanceof BigInt64Array || y instanceof BigUint64Array) && !(visible instanceof BigInt64Array || visible instanceof BigUint64Array)) {
+    const xs = x;
+    const ys = y;
+    const vs = visible;
+    for (let i = 0; i < n; i += 1) {
+      const xi = xs[i];
+      const yi = ys[i];
+      const here = !Number.isNaN(xi) && !Number.isNaN(yi);
+      if (vs[i] !== 0 ? !here : unlabeled || here) return true;
+    }
+    return false;
+  }
+  for (let i = 0; i < n; i += 1) {
+    const shown = !!Number(visible[i]);
+    if (shown ? !located(i) : unlabeled || located(i)) return true;
+  }
+  return false;
+}
+function countLegacyCleanup(table, unlabeled) {
+  if (!isLegacyPointTable(table)) return 0;
+  const x = table.x;
+  const y = table.y ?? [];
+  const visible = table.visible ?? [];
+  const labeled = table.labeled;
+  let changed = 0;
+  for (let i = 0; i < x.length; i += 1) {
+    const located = !Number.isNaN(Number(x[i])) && !Number.isNaN(Number(y[i]));
+    const stored = !!Number(visible[i]);
+    const shown = stored && located;
+    const stale = !shown && located;
+    const unlabel = unlabeled && !shown && (labeled ? !!Number(labeled[i]) : true);
+    if (shown !== stored || stale || unlabel) changed += 1;
+  }
+  return changed;
+}
+function copyColumn(column) {
+  const sliceable = column;
+  return typeof sliceable.slice === "function" ? sliceable.slice() : Array.from(column);
+}
+function cleanLegacyPointTable(table, choice) {
+  if (!choice.clean || !isLegacyPointTable(table)) return table;
+  const x = table.x;
+  const y = table.y ?? [];
+  const visible = table.visible ?? [];
+  const n = x.length;
+  const unlabeled = choice.hidden === "unlabeled";
+  const located = (i) => !Number.isNaN(Number(x[i])) && !Number.isNaN(Number(y[i]));
+  if (!needsCleanup(x, y, visible, unlabeled, located)) return table;
+  const outX = copyColumn(x);
+  const outY = copyColumn(y);
+  const outVisible = copyColumn(visible);
+  const labeled = unlabeled ? new Uint8Array(n).fill(1) : null;
+  const typedVisible = ArrayBuffer.isView(outVisible);
+  for (let i = 0; i < n; i += 1) {
+    const shown = !!Number(visible[i]) && located(i);
+    if (shown) continue;
+    outVisible[i] = typedVisible ? 0 : typeof visible[i] === "boolean" ? false : 0;
+    outX[i] = Number.NaN;
+    outY[i] = Number.NaN;
+    if (labeled) labeled[i] = 0;
+  }
+  const out = { ...table, x: outX, y: outY, visible: outVisible };
+  if (labeled) out.labeled = labeled;
+  return out;
+}
+function cleanInstanceLegacyPoints(inst, unlabeled) {
+  const xy = inst._xy;
+  const visible = inst._visible;
+  let labeled = inst._labeled;
+  let changed = 0;
+  for (let i = 0; i < inst._n; i += 1) {
+    const located = !Number.isNaN(xy[2 * i]) && !Number.isNaN(xy[2 * i + 1]);
+    const shown = !!visible[i] && located;
+    const stale = !shown && located;
+    const unlabel = unlabeled && !shown && (labeled ? !!labeled[i] : true);
+    if (shown !== !!visible[i] || stale || unlabel) changed += 1;
+    visible[i] = shown ? 1 : 0;
+    if (stale) {
+      xy[2 * i] = Number.NaN;
+      xy[2 * i + 1] = Number.NaN;
+    }
+    if (unlabel) {
+      labeled ??= new Uint8Array(inst._n).fill(1);
+      labeled[i] = 0;
+    }
+  }
+  inst._labeled = labeled;
+  return changed;
+}
+
 // src/video/libav-h264-decoder.ts
 import {
   CustomVideoDecoder,
@@ -7025,6 +7151,75 @@ var Labels = class _Labels {
    * @internal
    */
   _rawLegacyPoints = false;
+  /** @internal See {@link sourceFormatId}. */
+  _sourceFormatId = null;
+  /**
+   * The SLP `format_id` of the file the labels were loaded from or last saved
+   * to, as Python sleap-io's `Labels.source_format_id`. `null` for labels
+   * built in memory or loaded from another format. Below 3.0, the labels came
+   * from a file older than format 3.0 (a file without a `format_id` counts as
+   * 1.0), whose hidden coordinates the readers clear by default (see
+   * {@link cleanLegacyPoints}); the value stays below 3.0 after a clean-up.
+   *
+   * It follows the labels through {@link copy}, {@link extract} and
+   * {@link materialize}; {@link merge} keeps the value of the labels merged
+   * into. New `Labels` built from the frames of loaded labels start with
+   * `null`. A save in format 3.0 sets it to 3.0; a save in the 2.x layout keeps
+   * a value below 3.0 and otherwise leaves `null`, so labels built in memory
+   * are never taken for an old file.
+   */
+  get sourceFormatId() {
+    return this._sourceFormatId;
+  }
+  /**
+   * Clean up, in memory, the points of labels loaded from an SLP file older
+   * than format 3.0, as the readers do on load by default and as Python
+   * sleap-io's `Labels.clean_legacy_points`: hidden points lose their stale
+   * coordinates (SLEAP keeps the last position of a node it hides) and visible
+   * points without coordinates become hidden. With `legacyHidden: "absent"`
+   * (the default) hidden points stay labelled (`PointState.ABSENT`); with
+   * `"unlabeled"` they become not labelled (`PointState.UNLABELED`).
+   *
+   * Labels read with the default cleanup have nothing left to clean (with
+   * `"absent"`, this returns 0); labels read with `cleanLegacyPoints: false`
+   * are cleaned now, and a later `slpVersion: "auto"` save no longer treats
+   * their hidden coordinates as an old file's stale positions.
+   *
+   * Does nothing, and returns 0, unless {@link sourceFormatId} is below 3.0:
+   * labels loaded from (or last saved in) format 3.0, and labels built in
+   * memory, are left as they are, since their hidden points with coordinates
+   * are occluded estimates.
+   *
+   * @param legacyHidden `"absent"` (default) or `"unlabeled"`.
+   * @returns The number of points changed. For lazy labels the store's point
+   *   tables are cleaned: frames read afterwards are cleaned, frames read
+   *   before keep their points.
+   * @throws {TypeError} If `legacyHidden` is not `"absent"` or `"unlabeled"`.
+   */
+  cleanLegacyPoints(legacyHidden = "absent") {
+    const { hidden } = checkLegacyPointsOptions({ legacyHidden });
+    const source = this._sourceFormatId;
+    if (source === null || source >= 3) return 0;
+    this._rawLegacyPoints = false;
+    const unlabeled = hidden === "unlabeled";
+    const store = this.isLazy ? this._lazyDataStore : null;
+    if (store) {
+      store.rawLegacyPoints = false;
+      let changed2 = 0;
+      for (const key of ["pointsData", "predPointsData"]) {
+        changed2 += countLegacyCleanup(store[key], unlabeled);
+        store[key] = cleanLegacyPointTable(store[key], { clean: true, hidden });
+      }
+      return changed2;
+    }
+    let changed = 0;
+    for (const frame of this.labeledFrames) {
+      for (const inst of frame.instances) {
+        changed += cleanInstanceLegacyPoints(inst, unlabeled);
+      }
+    }
+    return changed;
+  }
   /**
    * Unknown table columns kept from a format 3.0 file, which a format 3.0
    * save writes back while their rows line up with the records (see
@@ -8164,6 +8359,7 @@ To use, first materialize:
     labelsCopy.sourceFormat = this.sourceFormat;
     labelsCopy._slpLayout = this._slpLayout;
     labelsCopy._rawLegacyPoints = this._rawLegacyPoints;
+    labelsCopy._sourceFormatId = this._sourceFormatId;
     labelsCopy._carriedColumns = this._carriedColumns;
     if (options?.openVideos !== void 0) {
       for (const video of labelsCopy.videos) {
@@ -9296,6 +9492,7 @@ To use, first materialize:
     labels.sourceFormat = this.sourceFormat;
     labels._slpLayout = this._slpLayout;
     labels._rawLegacyPoints = this._rawLegacyPoints;
+    labels._sourceFormatId = this._sourceFormatId;
     labels._carriedColumns = this._carriedColumns;
     return labels;
   }
@@ -16436,76 +16633,6 @@ function buildMessage(options) {
   return message;
 }
 
-// src/codecs/slp/legacy-points.ts
-var LEGACY_HIDDEN_MODES = [
-  "absent",
-  "unlabeled"
-];
-function checkLegacyPointsOptions(options) {
-  const clean = options?.cleanLegacyPoints;
-  const hidden = options?.legacyHidden;
-  if (clean !== void 0 && clean !== null && typeof clean !== "boolean") {
-    throw new TypeError(
-      `cleanLegacyPoints must be a boolean, got ${JSON.stringify(clean)}.`
-    );
-  }
-  if (hidden !== void 0 && !LEGACY_HIDDEN_MODES.includes(hidden)) {
-    throw new TypeError(
-      `legacyHidden must be "absent" or "unlabeled", got ${JSON.stringify(hidden)}.`
-    );
-  }
-  if (clean === false && hidden === "unlabeled") {
-    throw new TypeError(
-      `cleanLegacyPoints: false can't be combined with legacyHidden: "unlabeled".`
-    );
-  }
-  return {
-    clean: clean !== false,
-    hidden: hidden ?? "absent"
-  };
-}
-function isLegacyPointTable(table) {
-  return !!table && !isColumnarTable(table) && Object.keys(table).includes("x");
-}
-function loadedRawLegacyPoints(formatId, choice) {
-  return formatId < 3 && !choice.clean;
-}
-function copyColumn(column) {
-  const sliceable = column;
-  return typeof sliceable.slice === "function" ? sliceable.slice() : Array.from(column);
-}
-function cleanLegacyPointTable(table, choice) {
-  if (!choice.clean || !isLegacyPointTable(table)) return table;
-  const x = table.x;
-  const y = table.y ?? [];
-  const visible = table.visible ?? [];
-  const n = x.length;
-  const unlabeled = choice.hidden === "unlabeled";
-  const located = (i) => !Number.isNaN(Number(x[i])) && !Number.isNaN(Number(y[i]));
-  let changes = false;
-  for (let i = 0; i < n && !changes; i += 1) {
-    const shown = !!Number(visible[i]);
-    if (shown ? !located(i) : unlabeled || located(i)) changes = true;
-  }
-  if (!changes) return table;
-  const outX = copyColumn(x);
-  const outY = copyColumn(y);
-  const outVisible = copyColumn(visible);
-  const labeled = unlabeled ? new Uint8Array(n).fill(1) : null;
-  const typedVisible = ArrayBuffer.isView(outVisible);
-  for (let i = 0; i < n; i += 1) {
-    const shown = !!Number(visible[i]) && located(i);
-    if (shown) continue;
-    outVisible[i] = typedVisible ? 0 : typeof visible[i] === "boolean" ? false : 0;
-    outX[i] = Number.NaN;
-    outY[i] = Number.NaN;
-    if (labeled) labeled[i] = 0;
-  }
-  const out = { ...table, x: outX, y: outY, visible: outVisible };
-  if (labeled) out.labeled = labeled;
-  return out;
-}
-
 // src/codecs/slp/source-video.ts
 function buildSourceVideoFromDict(dict, labelsPath) {
   const backend = dict.backend ?? {};
@@ -17214,6 +17341,7 @@ async function readFromStreamingFile(file, url, filenameHint, openVideos = false
   });
   labels.sourceFormat = format3?.sourceFormat ?? null;
   labels._rawLegacyPoints = loadedRawLegacyPoints(formatId, legacy);
+  labels._sourceFormatId = formatId;
   if (format3) {
     const carried = [
       ...POSE_TABLES,
@@ -19472,9 +19600,13 @@ function resolveSlpVersion(labels, slpVersion = "auto", options) {
 function rememberSavedLayout(labels, layout) {
   labels._slpLayout = layout;
   if (layout === "v3") {
+    labels._sourceFormatId = SLP_FORMAT3_ID;
     labels._rawLegacyPoints = false;
     if (labels._lazyDataStore) labels._lazyDataStore.rawLegacyPoints = false;
+    return;
   }
+  const source = labels._sourceFormatId;
+  labels._sourceFormatId = source !== null && source < 3 ? source : null;
 }
 function enforceV3Layout(losses, unlabeledAs) {
   if (losses.viewOnly) throw new SlpViewOnlyError(losses.viewOnly);
@@ -29955,6 +30087,7 @@ async function readSlp(source, options) {
     });
     labels.sourceFormat = format3?.sourceFormat ?? null;
     labels._rawLegacyPoints = loadedRawLegacyPoints(formatId, legacy);
+    labels._sourceFormatId = formatId;
     if (format3) {
       const nFrameRows = (framesData.frame_idx ?? []).length;
       const nInstanceRows = (instancesData.instance_type ?? []).length;
@@ -30287,6 +30420,7 @@ async function readSlpLazy(source, options) {
     labels._lazyDataStore = store;
     labels.sourceFormat = format3?.sourceFormat ?? null;
     labels._rawLegacyPoints = loadedRawLegacyPoints(formatId, legacy);
+    labels._sourceFormatId = formatId;
     injectSessionFrameResolver(labels);
     onProgress?.(total, total, "Finalizing");
     return labels;
@@ -34512,6 +34646,7 @@ export {
   EXISTS_TTL_MS,
   resolveCropRect,
   Video,
+  LEGACY_HIDDEN_MODES,
   configureLibavDecoder,
   isLibavDecoderConfigured,
   overrideNativeH264Decodable,
@@ -34590,7 +34725,6 @@ export {
   UnsupportedVideoFormatError,
   createVideoBackend,
   SlpPointSpanError,
-  LEGACY_HIDDEN_MODES,
   StreamingIncompleteError,
   readSlpStreaming,
   V3_DEFAULTS_ENV,

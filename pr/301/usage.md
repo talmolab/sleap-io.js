@@ -404,6 +404,13 @@ const raw = await loadSlp("old.slp", { cleanLegacyPoints: false });
 const asUnlabeled = await loadSlp("old.slp", { legacyHidden: "unlabeled" });
 ```
 
+Labels read raw can be cleaned later, in memory, with
+`labels.cleanLegacyPoints()` (or `cleanLegacyPoints("unlabeled")`), which
+returns the number of points changed, as Python's `Labels.clean_legacy_points`.
+It does nothing unless `labels.sourceFormatId`, the `format_id` of the file
+the labels came from (or were last saved to), is below 3.0. For lazy labels it
+cleans the store's tables, so frames read before keep their points.
+
 ### Format 3.0 files, and formats this version cannot read
 
 sleap-io.js reads SLP formats 1.x, 2.x and 3.0, which Python sleap-io 0.10
@@ -498,7 +505,11 @@ sleap-io, a hidden point with coordinates counts as content only format 3.0
 keeps, with one exception: labels loaded from a file older than 3.0 with
 `cleanLegacyPoints: false` hold that file's stale positions, and a save keeps
 the 2.x layout for them (also after `copy()`, `extract()` and
-`materialize()`, until they are saved once in format 3.0). An explicit
+`materialize()`, until they are saved once in format 3.0; a 2.x save keeps
+it). The exception belongs to the labels, not to points: every hidden
+coordinate in them counts as stale, also one set after loading, and labels
+merged into them stay exempt, while new labels built from their frames, or
+labels they are merged into, are not. An explicit
 `slpVersion: "v2"` writes the coordinates and warns that a default load
 clears them; it does not refuse.
 

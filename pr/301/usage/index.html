@@ -1094,6 +1094,12 @@ an old file, which stay in the 2.x layout.</p>
 <div class="highlight"><pre><span></span><code><span class="kd">const</span><span class="w"> </span><span class="nx">raw</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">await</span><span class="w"> </span><span class="nx">loadSlp</span><span class="p">(</span><span class="s2">"old.slp"</span><span class="p">,</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">cleanLegacyPoints</span><span class="o">:</span><span class="w"> </span><span class="kt">false</span><span class="w"> </span><span class="p">});</span>
 <span class="kd">const</span><span class="w"> </span><span class="nx">asUnlabeled</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">await</span><span class="w"> </span><span class="nx">loadSlp</span><span class="p">(</span><span class="s2">"old.slp"</span><span class="p">,</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">legacyHidden</span><span class="o">:</span><span class="w"> </span><span class="s2">"unlabeled"</span><span class="w"> </span><span class="p">});</span>
 </code></pre></div>
+<p>Labels read raw can be cleaned later, in memory, with
+<code>labels.cleanLegacyPoints()</code> (or <code>cleanLegacyPoints("unlabeled")</code>), which
+returns the number of points changed, as Python's <code>Labels.clean_legacy_points</code>.
+It does nothing unless <code>labels.sourceFormatId</code>, the <code>format_id</code> of the file
+the labels came from (or were last saved to), is below 3.0. For lazy labels it
+cleans the store's tables, so frames read before keep their points.</p>
 <h3 id="format-30-files-and-formats-this-version-cannot-read">Format 3.0 files, and formats this version cannot read<a class="headerlink" href="#format-30-files-and-formats-this-version-cannot-read" title="Permanent link">&para;</a></h3>
 <p>sleap-io.js reads SLP formats 1.x, 2.x and 3.0, which Python sleap-io 0.10
 introduces, and writes both the 2.x layout and format 3.0. Format 3.0 stores
@@ -1197,7 +1203,11 @@ sleap-io, a hidden point with coordinates counts as content only format 3.0
 keeps, with one exception: labels loaded from a file older than 3.0 with
 <code>cleanLegacyPoints: false</code> hold that file's stale positions, and a save keeps
 the 2.x layout for them (also after <code>copy()</code>, <code>extract()</code> and
-<code>materialize()</code>, until they are saved once in format 3.0). An explicit
+<code>materialize()</code>, until they are saved once in format 3.0; a 2.x save keeps
+it). The exception belongs to the labels, not to points: every hidden
+coordinate in them counts as stale, also one set after loading, and labels
+merged into them stay exempt, while new labels built from their frames, or
+labels they are merged into, are not. An explicit
 <code>slpVersion: "v2"</code> writes the coordinates and warns that a default load
 clears them; it does not refuse.</p>
 <p>A save remembers the layout it wrote, whatever its target: after
