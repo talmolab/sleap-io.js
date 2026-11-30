@@ -907,7 +907,7 @@ export async function readFromStreamingFile(
         // The links as read, for the in-place save's check.
         for (const ownerId of [...links.keys(), ...catLinks.keys()]) {
           const inst = allInstances(ownerId);
-          if (inst) recordLinks(inst);
+          if (inst) recordLinks(inst, ownerId);
         }
         for (const [ownerId, emb] of catEmbs) {
           const inst = allInstances(ownerId);

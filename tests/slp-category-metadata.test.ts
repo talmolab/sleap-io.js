@@ -24,6 +24,7 @@ import {
   saveSlpMergedFromStores,
   saveSlpStructureToBytes,
   saveSlpToBytes,
+  writeLabelTablesInPlace,
 } from "../src/codecs/slp/write.js";
 import { ready, File as H5File } from "h5wasm/node";
 import { Category } from "../src/model/category.js";
@@ -680,6 +681,104 @@ describe("in-place saves after a full save, and instance links", () => {
       expect(await check(bytes, labels)).toEqual({ ok: true });
     });
   }
+
+  for (const lazy of [false, true]) {
+    const kind = lazy ? "lazy" : "eager";
+    it(`refuse removing an instance before a linked one (${kind})`, async () => {
+      const bytes = await saveSlpToBytes(labelsWithCatalog(), {
+        slpVersion: "v2",
+      });
+      const labels = await loadSlp(bytes, { openVideos: false, lazy });
+      const frame = labels.frameAt(0) as LabeledFrame;
+      // Keep only the second instance (the first is linked to "adult").
+      frame.instances.splice(0, 1);
+      const result = await check(bytes, labels);
+      expect(result.ok).toBe(false);
+    });
+  }
+
+  it("refuse reordering linked instances (eager)", async () => {
+    const bytes = await saveSlpToBytes(labelsWithCatalog(), {
+      slpVersion: "v2",
+    });
+    const labels = await loadSlp(bytes, { openVideos: false });
+    labels.labeledFrames[0].instances.reverse();
+    expect((await check(bytes, labels)).ok).toBe(false);
+  });
+
+  it("keep the fast path for structural edits when nothing is linked", async () => {
+    const video = new Video({ filename: "plain.mp4" });
+    const plain = new Labels({
+      labeledFrames: [
+        new LabeledFrame({
+          video,
+          frameIdx: 0,
+          instances: [
+            Instance.fromArray(
+              [
+                [1, 2],
+                [3, 4],
+              ],
+              SKELETON,
+            ),
+            Instance.fromArray(
+              [
+                [5, 6],
+                [7, 8],
+              ],
+              SKELETON,
+            ),
+          ],
+        }),
+      ],
+      videos: [video],
+      skeletons: [SKELETON],
+    });
+    const bytes = await saveSlpToBytes(plain, { slpVersion: "v2" });
+    const labels = await loadSlp(bytes, { openVideos: false });
+    labels.labeledFrames[0].instances.reverse();
+    expect((await check(bytes, labels)).ok).toBe(true);
+  });
+
+  it("a 2.x in-place save of lazy labels writes every row", async () => {
+    await ready;
+    const bytes = await saveSlpToBytes(labelsWithCatalog(), {
+      slpVersion: "v2",
+    });
+    const dir = mkdtempSync(join(tmpdir(), "lazy-inplace-"));
+    const file = join(dir, "cats.slp");
+    writeFileSync(file, bytes);
+    try {
+      const labels = await loadSlp(bytes, { openVideos: false, lazy: true });
+      const update = buildLabelTableUpdate(labels);
+      expect(update.instances.rows).toHaveLength(2);
+      const sidecars = buildExpectedSidecars(labels);
+      const h5 = new H5File(file, "a");
+      try {
+        expect(
+          checkInPlaceWritable(update, onDiskTablesFromFile(h5), {
+            onDisk: sidecars,
+            expected: sidecars,
+          }),
+        ).toEqual({ ok: true });
+        writeLabelTablesInPlace(h5, update);
+      } finally {
+        h5.close();
+      }
+      const back = await loadSlp(new Uint8Array(readFileSync(file)), {
+        openVideos: false,
+      });
+      expect(back.labeledFrames).toHaveLength(1);
+      expect(instanceCategories(back)).toEqual([
+        [
+          ["adult", 0.5],
+          ["juvenile", null],
+        ],
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
   it("the link check costs little on 200k instances", () => {
     const video = new Video({ filename: "big.mp4" });

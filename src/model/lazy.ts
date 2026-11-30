@@ -368,7 +368,7 @@ export class LazyDataStore {
       const catEmb = this._instanceCategoryEmbeddings?.get(instIdx);
       if (catEmb) instance.categoryEmbedding = catEmb;
       // The links as read, for the in-place save's check.
-      if (link || catLink) recordLinks(instance);
+      if (link || catLink) recordLinks(instance, instIdx);
 
       instanceById.set(instIdx, instance);
       this._instanceRow.set(instance, instIdx);

@@ -1883,7 +1883,7 @@ function attachOwnerType(
     for (const links of [maps.idLinks.get(0), maps.catLinks.get(0)]) {
       for (const ownerId of links?.keys() ?? []) {
         const owner = owners[ownerId];
-        if (owner) recordLinks(owner);
+        if (owner) recordLinks(owner, ownerId);
       }
     }
   }

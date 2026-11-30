@@ -24,6 +24,8 @@ interface LinkState {
   categoryScore: number | null;
   identity: Identity | null;
   identityScore: number | null;
+  /** The instance's row in `/instances` as read or saved, when known. */
+  row?: number;
 }
 
 const recorded = new WeakMap<object, LinkState>();
@@ -43,10 +45,21 @@ const hasLink = (s: LinkState) => s.category !== null || s.identity !== null;
  * Record a detection's links as they are on disk now (after a read or a
  * full save). A detection without a link is not recorded.
  */
-export function recordLinks(det: Linked & object): void {
+export function recordLinks(det: Linked & object, row?: number): void {
   const state = stateOf(det);
+  if (row !== undefined) state.row = row;
   if (hasLink(state)) recorded.set(det, state);
   else recorded.delete(det);
+}
+
+/**
+ * Whether a linked detection now sits at another `/instances` row than the
+ * one recorded with its links (the links tables index rows). `false` when no
+ * row was recorded.
+ */
+export function linkedRowMoved(det: object, row: number): boolean {
+  const was = recorded.get(det)?.row;
+  return was !== undefined && was !== row;
 }
 
 /**

@@ -49,7 +49,11 @@ import {
   categoryCatalogForWrite,
   categoryCatalogSignature,
 } from "./category-catalog.js";
-import { linksChanged, recordLinks } from "../../model/loaded-links.js";
+import {
+  linkedRowMoved,
+  linksChanged,
+  recordLinks,
+} from "../../model/loaded-links.js";
 import { PredictedInstance3D } from "../../model/instance3d.js";
 import type { LazyDataStore } from "../../model/lazy.js";
 import { buildVideoIdMap } from "../../model/video-id-map.js";
@@ -1115,7 +1119,16 @@ function rememberSavedLayout(
 ): void {
   labels._loadedCategories = categoryCatalogSignature(labels.categories);
   if (wroteLinks) {
-    for (const inst of editableInstances(labels)) recordLinks(inst);
+    if (labels._lazyFrameList) {
+      for (const inst of editableInstances(labels)) recordLinks(inst);
+    } else {
+      // Eager labels are written frame by frame, instance by instance: the
+      // running index is each instance's /instances row.
+      let row = 0;
+      for (const frame of labels.labeledFrames) {
+        for (const inst of frame.instances) recordLinks(inst, row++);
+      }
+    }
   }
   labels._slpLayout = layout;
   if (layout === "v3") {
@@ -5841,10 +5854,11 @@ function buildLabelTableUpdateV3(
  * The layout follows `opts.slpVersion` (default `"auto"`, decided without a
  * warning, see {@link resolveSlpVersion}): labels loaded from a format 3.0 file
  * (without `format3: "edit"`) build a 3.0 update, patched into their file
- * column by column. A 3.0 update of lazy labels materializes them.
+ * column by column. An update of lazy labels materializes them (in either
+ * layout: the update holds every row).
  *
- * @returns The update. For a 3.0 update of lazy labels, the labels are
- *   materialized first (`labels.materialize()`), so they are eager afterwards.
+ * @returns The update. Lazy labels are materialized first
+ *   (`labels.materialize()`), so they are eager afterwards.
  * @throws {SlpViewOnlyError} For labels loaded with `format3: "view"`.
  * @throws {Error} For unlabelled points with `unlabeledAs: "error"` (see
  *   {@link UnlabeledAs}), in the 2.x layout.
@@ -5857,6 +5871,10 @@ export function buildLabelTableUpdate(
     slpVersion?: SlpVersion;
   },
 ): LabelTableUpdate {
+  // Every row goes into the update: lazy labels hold theirs in the store,
+  // so a 2.x update of unmaterialized labels would have none and empty the
+  // file's tables (a 3.0 update materializes too, below).
+  if (labels.isLazy) labels.materialize();
   refuseViewOnly(labels);
   const layout = resolveSlpVersion(labels, checkSlpVersion(opts?.slpVersion), {
     warn: false,
@@ -6199,6 +6217,12 @@ export interface OnDiskSidecars {
    * `/categories/links`, so the check refuses then.
    */
   linksChanged?: boolean;
+  /**
+   * Set by {@link buildExpectedSidecars} on the expected side: whether any
+   * instance has an identity or category link. Then a change of the number
+   * of `/instances` rows refuses too, since the links index rows.
+   */
+  hasInstanceLinks?: boolean;
 }
 
 /**
@@ -6218,7 +6242,10 @@ export function buildExpectedSidecars(labels: Labels): OnDiskSidecars {
     ...(labels._loadedCategories !== undefined
       ? { loadedCategories: labels._loadedCategories }
       : {}),
-    linksChanged: instanceLinksChanged(labels),
+    ...(() => {
+      const links = instanceLinksChanged(labels);
+      return { linksChanged: links.changed, hasInstanceLinks: links.linked };
+    })(),
   };
 }
 
@@ -6227,11 +6254,35 @@ export function buildExpectedSidecars(labels: Labels): OnDiskSidecars {
  * from what was read or last saved (see model/loaded-links.ts). One pass over
  * the instances a caller can have changed (lazy labels: those read).
  */
-function instanceLinksChanged(labels: Labels): boolean {
-  for (const inst of editableInstances(labels)) {
-    if (linksChanged(inst)) return true;
+function instanceLinksChanged(labels: Labels): {
+  changed: boolean;
+  linked: boolean;
+} {
+  const store = labels._lazyDataStore;
+  let linked = !!(
+    labels._lazyFrameList &&
+    (store?._instanceIdentityLinks?.size || store?._instanceCategoryLinks?.size)
+  );
+  if (labels._lazyFrameList) {
+    for (const inst of editableInstances(labels)) {
+      if (inst.category || inst.identity) linked = true;
+      if (linksChanged(inst)) return { changed: true, linked: true };
+    }
+    return { changed: false, linked };
   }
-  return false;
+  // Eager labels: also whether a linked instance moved to another row (the
+  // links tables index rows), counting rows in the order the writers do.
+  let row = 0;
+  for (const frame of labels.labeledFrames) {
+    for (const inst of frame.instances) {
+      if (inst.category || inst.identity) linked = true;
+      if (linksChanged(inst) || linkedRowMoved(inst, row)) {
+        return { changed: true, linked: true };
+      }
+      row += 1;
+    }
+  }
+  return { changed: false, linked };
 }
 
 /** Element-wise string-array equality (null treated as empty). */
@@ -6289,6 +6340,17 @@ export function checkInPlaceWritable(
   refuseViewOnly(update);
   const tables = checkTablesWritable(update, onDisk);
   if (!tables.ok) return tables;
+  if (
+    sidecars.expected.hasInstanceLinks &&
+    onDisk.instances &&
+    update.instances.rows.length !== onDisk.instances.rows
+  ) {
+    return {
+      ok: false,
+      reason:
+        "instances were added or removed while some carry a category or identity; /categories/links and /identity/links index instance rows, which an in-place save cannot update — re-save the whole file instead",
+    };
+  }
   return checkSidecarsUnchanged(update, sidecars);
 }
 
