@@ -168,6 +168,7 @@ import {
   checkLegacyPointsOptions,
   cleanLegacyPointTable,
   type LegacyPointsOptions,
+  loadedRawLegacyPoints,
 } from "./legacy-points.js";
 
 const textDecoder = new TextDecoder();
@@ -569,6 +570,7 @@ export async function readSlp(
       previewFrames,
     });
     labels.sourceFormat = format3?.sourceFormat ?? null;
+    labels._rawLegacyPoints = loadedRawLegacyPoints(formatId, legacy);
     if (format3) {
       // Unknown columns, kept to write back on a format 3.0 save.
       const nFrameRows = (framesData.frame_idx ?? []).length;
@@ -1026,10 +1028,12 @@ export async function readSlpLazy(
 
     markSessionSource(sessions, format3?.sourceFormat);
     store.sourceSessionCount = sessions.length;
+    store.rawLegacyPoints = loadedRawLegacyPoints(formatId, legacy);
     // Replace the eager labeledFrames with lazy proxy
     labels._lazyFrameList = lazyFrames;
     labels._lazyDataStore = store;
     labels.sourceFormat = format3?.sourceFormat ?? null;
+    labels._rawLegacyPoints = loadedRawLegacyPoints(formatId, legacy);
 
     // Wire the lazy frame resolver AFTER _lazyFrameList is attached so ref-backed
     // grouping resolves a single frame on demand (never the full table).

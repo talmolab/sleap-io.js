@@ -395,7 +395,9 @@ compound table is legacy, a group of columns is not), as in Python.
 
 A point that is hidden but has an estimated position (occluded) is only kept
 by format 3.0: saved in the 2.x layout, it reads back as absent by default, in
-this library and in Python.
+this library and in Python. So a default save writes format 3.0 for labels
+holding one (see "Which layout a save writes"), except labels loaded raw from
+an old file, which stay in the 2.x layout.
 
 ```ts
 const raw = await loadSlp("old.slp", { cleanLegacyPoints: false });
@@ -482,13 +484,23 @@ Any other value throws a `TypeError` before anything is written. With
    this. Labels since saved in the 2.x layout no longer count as loaded from
    3.0;
 5. the labels hold something only format 3.0 can store: points marked as not
-   labelled, metadata on instances, frames or bounding boxes, or unknown
-   columns kept from a newer file. The save then warns once
-   (`console.warn`), naming the content and the option.
+   labelled, occluded estimates (hidden points with coordinates, see below),
+   metadata on instances, frames or bounding boxes, or unknown columns kept
+   from a newer file. The save then warns once (`console.warn`), naming the
+   content and the option.
 
-Otherwise it writes the 2.x layout, exactly as earlier versions did. Hidden
-points that keep their coordinates need no format 3.0: the 2.x layout has
-always stored them.
+Otherwise it writes the 2.x layout, exactly as earlier versions did.
+
+Occluded estimates: the 2.x layout stores the coordinates of a hidden point,
+but every reader (here and in Python sleap-io 0.10) clears them on a default
+load of a 2.x file, taking them for SLEAP's stale positions. So, as in Python
+sleap-io, a hidden point with coordinates counts as content only format 3.0
+keeps, with one exception: labels loaded from a file older than 3.0 with
+`cleanLegacyPoints: false` hold that file's stale positions, and a save keeps
+the 2.x layout for them (also after `copy()`, `extract()` and
+`materialize()`, until they are saved once in format 3.0). An explicit
+`slpVersion: "v2"` writes the coordinates and warns that a default load
+clears them; it does not refuse.
 
 A save remembers the layout it wrote, whatever its target: after
 `saveSlp(labels, "share.slp", { slpVersion: "v2" })`, the next default save of

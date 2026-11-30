@@ -218,6 +218,17 @@ export class Labels {
   _slpLayout: "v2" | "v3" | null = null;
 
   /**
+   * Set when the labels were loaded from an SLP file older than format 3.0
+   * with `cleanLegacyPoints: false`: their hidden points with coordinates are
+   * the file's stale positions, not occluded estimates, so a save with
+   * `slpVersion: "auto"` keeps the 2.x layout for them (as Python sleap-io's
+   * `Labels._raw_legacy_points`). Carried by {@link copy}, {@link extract} and
+   * {@link materialize}; cleared by a save in format 3.0.
+   * @internal
+   */
+  _rawLegacyPoints = false;
+
+  /**
    * Unknown table columns kept from a format 3.0 file, which a format 3.0
    * save writes back while their rows line up with the records (see
    * `codecs/slp/column-carry.ts`). Carried by {@link copy} and
@@ -1630,6 +1641,7 @@ export class Labels {
 
     labelsCopy.sourceFormat = this.sourceFormat;
     labelsCopy._slpLayout = this._slpLayout;
+    labelsCopy._rawLegacyPoints = this._rawLegacyPoints;
     labelsCopy._carriedColumns = this._carriedColumns;
 
     if (options?.openVideos !== undefined) {
@@ -3121,6 +3133,7 @@ export class Labels {
       (this.provenance.filename as string | undefined) ?? null;
     labels.sourceFormat = this.sourceFormat;
     labels._slpLayout = this._slpLayout;
+    labels._rawLegacyPoints = this._rawLegacyPoints;
     labels._carriedColumns = this._carriedColumns;
 
     return labels;

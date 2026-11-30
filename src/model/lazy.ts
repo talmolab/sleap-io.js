@@ -141,6 +141,13 @@ export class LazyDataStore {
    */
   sourceSessionCount = 0;
 
+  /**
+   * The store was read from an SLP file older than format 3.0 with
+   * `cleanLegacyPoints: false`, so its hidden coordinates are the file's
+   * stale positions (see `Labels._rawLegacyPoints`). @internal
+   */
+  rawLegacyPoints = false;
+
   /** Identity catalog for resolving per-instance identity links (SLP 2.5). @internal */
   identities?: Identity[];
   /** owner_id (global instance_id) → [identity_idx, score|null], OWNER_INSTANCE. @internal */
@@ -206,6 +213,7 @@ export class LazyDataStore {
     });
 
     newStore.sourceSessionCount = this.sourceSessionCount;
+    newStore.rawLegacyPoints = this.rawLegacyPoints;
     newStore.unknownColumns = this.unknownColumns;
     newStore.annotationCarry = this.annotationCarry;
 

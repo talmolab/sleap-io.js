@@ -109,6 +109,24 @@ export function isLegacyPointTable(
 
 type PointTable = Record<string, any>;
 
+/**
+ * Whether labels just read kept the points of a file older than format 3.0
+ * as stored (`cleanLegacyPoints: false`): then their hidden points with
+ * coordinates are the file's stale positions, not occluded estimates, and a
+ * save with `slpVersion: "auto"` keeps the 2.x layout for them (see
+ * `Labels._rawLegacyPoints`), as Python sleap-io's `_loaded_raw_legacy_points`.
+ * Like Python, it is the file's `format_id` that decides here.
+ *
+ * @param formatId The file's `format_id`.
+ * @param choice The checked options of the read.
+ */
+export function loadedRawLegacyPoints(
+  formatId: number,
+  choice: LegacyPointsChoice,
+): boolean {
+  return formatId < 3.0 && !choice.clean;
+}
+
 /** A copy of a column, of the same kind (array or typed array). */
 function copyColumn(column: ArrayLike<unknown>): ArrayLike<unknown> {
   const sliceable = column as { slice?: () => ArrayLike<unknown> };

@@ -460,6 +460,81 @@ interface LegacyLosses {
   metadataKeys: Array<[table: string, keys: string[]]>;
   /** Whether some record was loaded from a 3.0 file to be kept in 3.0. */
   keep: boolean;
+  /**
+   * Occluded estimates (hidden points with coordinates) that only format 3.0
+   * keeps; 0 for labels loaded raw from a file older than 3.0 (see
+   * {@link countsOccludedPoints}).
+   */
+  occluded: number;
+}
+
+// ---- Occluded estimates (sleap-io #628) ------------------------------------
+// A labelled point that is not visible but has finite coordinates is an
+// occluded estimate (Python's `PointState.OCCLUDED`). The 2.x layout stores
+// its bytes, but readers clear the hidden coordinates of 2.x files by default
+// (`cleanLegacyPoints`), so only format 3.0 keeps it: `slpVersion: "auto"`
+// writes format 3.0 for labels holding one, and a 2.x save warns
+// ({@link warnOccludedInLegacyLayout}). The two rules are kept in the two
+// functions below so they can follow Python's if it changes.
+
+/**
+ * Whether the occluded estimates of a set of labels count as content only
+ * format 3.0 keeps: not for labels loaded from a file older than 3.0 with
+ * `cleanLegacyPoints: false`, whose hidden coordinates are the file's stale
+ * positions (`Labels._rawLegacyPoints`), so a save keeps the 2.x layout, as
+ * in Python sleap-io's `_count_occluded_points`.
+ */
+function countsOccludedPoints(rawLegacyPoints: boolean): boolean {
+  return !rawLegacyPoints;
+}
+
+/**
+ * A save in the 2.x layout of labels holding occluded estimates: it writes
+ * the coordinates and warns that a default load clears them (Python's
+ * `_warn_occluded_points`); it doesn't refuse.
+ */
+function warnOccludedInLegacyLayout(occluded: number): void {
+  if (occluded <= 0) return;
+  console.warn(
+    `Saving ${occluded} occluded point(s) (hidden, with estimated ` +
+      "coordinates) in the SLP 2.x layout: the coordinates are written, but " +
+      "loading the file clears them by default (cleanLegacyPoints: true), " +
+      'reading the points as absent. Save in format 3.0 (slpVersion: "v3") ' +
+      "to keep them, or load the file with cleanLegacyPoints: false.",
+  );
+}
+
+/** Occluded estimates in point columns (`labeled` defaults to true). */
+function countOccludedColumns(columns: Record<string, unknown>): number {
+  const x = (columns.x ?? []) as ArrayLike<unknown>;
+  const y = (columns.y ?? []) as ArrayLike<unknown>;
+  const visible = (columns.visible ?? []) as ArrayLike<unknown>;
+  const labeled = columns.labeled as ArrayLike<unknown> | undefined;
+  let count = 0;
+  for (let i = 0; i < x.length; i += 1) {
+    if (Number(visible[i])) continue;
+    if (labeled && labeled[i] != null && !Number(labeled[i])) continue;
+    if (Number.isFinite(Number(x[i])) && Number.isFinite(Number(y[i]))) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+/** Occluded estimates of an instance. */
+function countOccludedInstance(inst: Instance | PredictedInstance): number {
+  const xy = inst._xy;
+  const visible = inst._visible;
+  const labeled = inst._labeled;
+  let count = 0;
+  for (let i = 0; i < inst._n; i += 1) {
+    if (visible[i]) continue;
+    if (labeled && !labeled[i]) continue;
+    if (Number.isFinite(xy[2 * i]) && Number.isFinite(xy[2 * i + 1])) {
+      count += 1;
+    }
+  }
+  return count;
 }
 
 /** Keep the tables that have keys. */
@@ -483,7 +558,10 @@ function ownContent(mark: SlpSourceFormat | undefined): boolean {
 function framesLegacyLosses(
   frames: Iterable<LabeledFrame>,
   staticRois: Iterable<object> = [],
+  rawLegacyPoints = false,
 ): LegacyLosses {
+  const countOccluded = countsOccludedPoints(rawLegacyPoints);
+  let occluded = 0;
   let viewOnly: SlpSourceFormat | null = null;
   let keep = false;
   let unlabeledEdit = 0;
@@ -503,6 +581,7 @@ function framesLegacyLosses(
     if (ownContent(markOf(frame))) ownFrames.push(frame);
     for (const inst of frame.instances) {
       const mark = markOf(inst);
+      if (countOccluded) occluded += countOccludedInstance(inst);
       if (mark?.access === "edit") unlabeledEdit += inst.nUnlabeled;
       else if (ownContent(mark)) {
         unlabeledOwn += inst.nUnlabeled;
@@ -531,6 +610,7 @@ function framesLegacyLosses(
       ["bboxes", metadataKeysOf(ownBoxes)],
     ]),
     keep,
+    occluded,
   };
 }
 
@@ -606,6 +686,10 @@ function storeLegacyLosses(store: LazyDataStore): LegacyLosses {
       ["bboxes", metadataKeysOf(ownBoxes)],
     ]),
     keep,
+    occluded: countsOccludedPoints(store.rawLegacyPoints)
+      ? countOccludedColumns(store.pointsData) +
+        countOccludedColumns(store.predPointsData)
+      : 0,
   };
 }
 
@@ -664,6 +748,7 @@ function enforceLegacyLayout(
         `2.x layout and was not saved (${named}).`,
     );
   }
+  warnOccludedInLegacyLayout(losses.occluded);
 }
 
 /**
@@ -676,7 +761,11 @@ export function refuseViewOnlyLabels(labels: Labels): void {
   const losses =
     labels.isLazy && store
       ? storeLegacyLosses(store)
-      : framesLegacyLosses(labels.labeledFrames, labels._staticRois);
+      : framesLegacyLosses(
+          labels.labeledFrames,
+          labels._staticRois,
+          labels._rawLegacyPoints,
+        );
   if (losses.viewOnly) throw new SlpViewOnlyError(losses.viewOnly);
 }
 
@@ -709,7 +798,11 @@ export function checkSlpSavable(
   const losses =
     labels.isLazy && store
       ? storeLegacyLosses(store)
-      : framesLegacyLosses(labels.labeledFrames, labels._staticRois);
+      : framesLegacyLosses(
+          labels.labeledFrames,
+          labels._staticRois,
+          labels._rawLegacyPoints,
+        );
   if (layout === "v3") {
     enforceV3Layout(losses, options?.unlabeledAs);
     if (!labels.isLazy) checkV3Metadata(labels.labeledFrames);
@@ -748,6 +841,11 @@ function contentReasons(
   if (losses.unlabeledOwn > 0) {
     reasons.push(`${losses.unlabeledOwn} point(s) marked as not labelled`);
   }
+  if (losses.occluded > 0) {
+    reasons.push(
+      `${losses.occluded} occluded point(s) (hidden, with estimated coordinates)`,
+    );
+  }
   if (losses.metadataKeys.length > 0) {
     const named = losses.metadataKeys
       .map(([table, keys]) => `${table}: ${keys.join(", ")}`)
@@ -775,7 +873,11 @@ function labelsLayoutFacts(labels: Labels): LayoutFacts {
   const store = labels.isLazy ? labels._lazyDataStore : null;
   const losses = store
     ? storeLegacyLosses(store)
-    : framesLegacyLosses(labels.labeledFrames, labels._staticRois);
+    : framesLegacyLosses(
+        labels.labeledFrames,
+        labels._staticRois,
+        labels._rawLegacyPoints,
+      );
   const carried = [
     ...carriedNotEdited(labels._carriedColumns),
     ...(store && store.sourceFormat?.access !== "edit"
@@ -943,6 +1045,20 @@ export function resolveSlpVersion(
     slpVersion,
     options?.warn ?? true,
   );
+}
+
+/**
+ * Remember the layout labels were just saved in: the next `"auto"` save keeps
+ * it. A save in format 3.0 also ends the mark of labels loaded raw from a file
+ * older than 3.0 (`Labels._rawLegacyPoints`): their hidden coordinates are
+ * occluded estimates from then on, as in Python sleap-io.
+ */
+function rememberSavedLayout(labels: Labels, layout: SlpLayout): void {
+  labels._slpLayout = layout;
+  if (layout === "v3") {
+    labels._rawLegacyPoints = false;
+    if (labels._lazyDataStore) labels._lazyDataStore.rawLegacyPoints = false;
+  }
 }
 
 /**
@@ -2844,7 +2960,7 @@ export class SlpStreamWriter {
     const fs = getH5FileSystem(this.module);
     const bytes = fs.readFile!(this.memPath);
     fs.unlink!(this.memPath);
-    if (this.headerLabels) this.headerLabels._slpLayout = this.layout;
+    if (this.headerLabels) rememberSavedLayout(this.headerLabels, this.layout);
     return bytes;
   }
 
@@ -2898,7 +3014,8 @@ export class SlpStreamWriter {
         }
       }
       if (sink.close) await sink.close();
-      if (this.headerLabels) this.headerLabels._slpLayout = this.layout;
+      if (this.headerLabels)
+        rememberSavedLayout(this.headerLabels, this.layout);
     } finally {
       fs.unlink!(this.memPath);
     }
@@ -3291,7 +3408,7 @@ async function writeSlpBytes(
     imageFormat,
   });
   // The next "auto" save of these labels keeps the layout just written.
-  labels._slpLayout = layout;
+  rememberSavedLayout(labels, layout);
   return bytes;
 }
 
@@ -3394,13 +3511,21 @@ async function writeSlpBytesIn(
 
   if (layout === "v3") {
     enforceV3Layout(
-      framesLegacyLosses(labels.labeledFrames, labels._staticRois),
+      framesLegacyLosses(
+        labels.labeledFrames,
+        labels._staticRois,
+        labels._rawLegacyPoints,
+      ),
       options?.unlabeledAs,
     );
     checkV3Metadata(labels.labeledFrames);
   } else {
     enforceLegacyLayout(
-      framesLegacyLosses(labels.labeledFrames, labels._staticRois),
+      framesLegacyLosses(
+        labels.labeledFrames,
+        labels._staticRois,
+        labels._rawLegacyPoints,
+      ),
       options?.unlabeledAs,
     );
     for (const table of carriedNotEdited(labels._carriedColumns)) {
@@ -5515,7 +5640,11 @@ function buildLabelTableUpdateV3(
 ): LabelTableUpdate {
   if (labels.isLazy) labels.materialize();
   enforceV3Layout(
-    framesLegacyLosses(labels.labeledFrames, labels._staticRois),
+    framesLegacyLosses(
+      labels.labeledFrames,
+      labels._staticRois,
+      labels._rawLegacyPoints,
+    ),
     opts?.unlabeledAs,
   );
   const pose = buildPoseColumnsV3(labels);
@@ -5602,7 +5731,11 @@ export function buildLabelTableUpdate(
   });
   if (layout === "v3") return buildLabelTableUpdateV3(labels, opts);
   enforceLegacyLayout(
-    framesLegacyLosses(labels.labeledFrames, labels._staticRois),
+    framesLegacyLosses(
+      labels.labeledFrames,
+      labels._staticRois,
+      labels._rawLegacyPoints,
+    ),
     opts?.unlabeledAs,
   );
   const r = buildLabelTableRows(labels);

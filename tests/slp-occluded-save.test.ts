@@ -1,0 +1,479 @@
+/**
+ * Occluded estimates (hidden points with coordinates) need SLP format 3.0, as
+ * in Python sleap-io #628: readers clear the hidden coordinates of 2.x files
+ * by default (`cleanLegacyPoints`), so only format 3.0 keeps them.
+ *
+ * - `slpVersion: "auto"` writes format 3.0 for labels holding one, with the
+ *   "2.x layout can't store it" warning;
+ * - except labels loaded from a file older than 3.0 with
+ *   `cleanLegacyPoints: false` (kept by copy, extract and materialize; ended
+ *   by a save in format 3.0): their hidden coordinates are the file's stale
+ *   positions, and a save keeps the 2.x layout;
+ * - an explicit `"v2"` writes the coordinates and warns; it doesn't refuse.
+ *
+ * Reading is unchanged (see slp-legacy-points.test.ts).
+ */
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ready, File as H5File } from "h5wasm/node";
+import { describe, it, expect, beforeEach, afterEach, vi } from "./bun-test";
+import { readSlp, readSlpLazy } from "../src/codecs/slp/read.js";
+import { readFromStreamingFile } from "../src/codecs/slp/read-streaming.js";
+import {
+  openSlpWriter,
+  resolveSlpVersion,
+  saveSlpToBytes,
+} from "../src/codecs/slp/write.js";
+import type { SlpVersion } from "../src/codecs/slp/slp-version.js";
+import {
+  Instance,
+  LabeledFrame,
+  Labels,
+  loadSlp,
+  PredictedInstance,
+  Skeleton,
+  Video,
+} from "../src/index.js";
+import type { Point } from "../src/model/instance.js";
+import { slpBytes, slpPath, streamingFile } from "./slp-format3-files";
+import {
+  logSleapIoVersion,
+  UV_SLEAP_IO_PYTHON,
+} from "./sleap-io-requirement.js";
+
+const LEGACY = "py_legacy_hidden.slp";
+const OCCLUDED_WARNING =
+  "occluded point(s) (hidden, with estimated coordinates)";
+const V2_WARNING =
+  "occluded point(s) (hidden, with estimated coordinates) in the SLP 2.x layout";
+
+const UNLABELED = 0;
+const OCCLUDED = 1;
+const VISIBLE = 2;
+const ABSENT = 3;
+
+function state(p: Point): number {
+  const labeled = p.labeled !== false || p.visible;
+  const located = Number.isFinite(p.xy[0]) && Number.isFinite(p.xy[1]);
+  if (!labeled) return UNLABELED;
+  if (located && p.visible) return VISIBLE;
+  if (located) return OCCLUDED;
+  return ABSENT;
+}
+
+const states = (labels: Labels) =>
+  labels.labeledFrames.flatMap((lf) =>
+    lf.instances.map((inst) => inst.points.map(state)),
+  );
+
+let warn: ReturnType<typeof vi.spyOn>;
+beforeEach(() => {
+  warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+});
+afterEach(() => {
+  warn.mockRestore();
+});
+const warnings = (): string[] => warn.mock.calls.map((c) => String(c[0]));
+
+const SKELETON = new Skeleton({ nodes: ["a", "b", "c"], edges: [] });
+
+/** A user and a predicted instance with a visible, an occluded and an absent point. */
+function occludedLabels(): Labels {
+  const points = (): Point[] => [
+    { xy: [1, 2], visible: true, complete: false },
+    { xy: [3, 4], visible: false, complete: false },
+    { xy: [Number.NaN, Number.NaN], visible: false, complete: false },
+  ];
+  const video = new Video({ filename: "occluded.mp4" });
+  return new Labels({
+    labeledFrames: [
+      new LabeledFrame({
+        video,
+        frameIdx: 0,
+        instances: [
+          new Instance({ points: points(), skeleton: SKELETON }),
+          new PredictedInstance({
+            points: points().map((p) => ({ ...p, score: 0.5 })),
+            skeleton: SKELETON,
+            score: 0.9,
+          }),
+        ],
+      }),
+    ],
+    videos: [video],
+    skeletons: [SKELETON],
+  });
+}
+
+const OCCLUDED_STATES = [
+  [VISIBLE, OCCLUDED, ABSENT],
+  [VISIBLE, OCCLUDED, ABSENT],
+];
+
+/** The `format_id` attribute, read directly. */
+async function storedFormatId(bytes: Uint8Array): Promise<number> {
+  const { FS } = (await ready) as unknown as {
+    FS: {
+      writeFile: (p: string, d: Uint8Array) => void;
+      unlink: (p: string) => void;
+    };
+  };
+  const name = `occluded-${Math.random().toString(16).slice(2)}.slp`;
+  FS.writeFile(name, bytes);
+  const f = new H5File(name, "r");
+  try {
+    return Number((f.get("metadata") as any).attrs.format_id.value);
+  } finally {
+    f.close();
+    FS.unlink(name);
+  }
+}
+
+/** The stored rows of the point tables of a 2.x file. */
+async function storedPoints(bytes: Uint8Array): Promise<unknown> {
+  const { FS } = (await ready) as unknown as {
+    FS: {
+      writeFile: (p: string, d: Uint8Array) => void;
+      unlink: (p: string) => void;
+    };
+  };
+  const name = `occluded-${Math.random().toString(16).slice(2)}.slp`;
+  FS.writeFile(name, bytes);
+  const f = new H5File(name, "r");
+  try {
+    const rows = (table: string) =>
+      ((f.get(table) as any).value as number[][]).map((r) =>
+        r.slice(0, 3).map((v) => (Number.isNaN(Number(v)) ? null : Number(v))),
+      );
+    return { points: rows("points"), pred_points: rows("pred_points") };
+  } finally {
+    f.close();
+    FS.unlink(name);
+  }
+}
+
+describe("labels holding occluded estimates", () => {
+  it('"auto" writes format 3.0 with the layout warning, and they read back', async () => {
+    const bytes = await saveSlpToBytes(occludedLabels());
+    expect(await storedFormatId(bytes)).toBe(3);
+    expect(warnings()).toHaveLength(1);
+    expect(warnings()[0]).toContain(`2 ${OCCLUDED_WARNING}`);
+    for (const lazy of [false, true]) {
+      const back = await loadSlp(bytes, { openVideos: false, lazy });
+      if (lazy) back.materialize();
+      expect(states(back)).toEqual(OCCLUDED_STATES);
+    }
+  });
+
+  it("resolveSlpVersion names them", () => {
+    expect(resolveSlpVersion(occludedLabels(), "auto", { warn: false })).toBe(
+      "v3",
+    );
+    expect(warnings()).toEqual([]);
+  });
+
+  for (const lazy of [false, true]) {
+    it(`an explicit "v2" writes the coordinates and warns (${lazy ? "lazy" : "eager"} save)`, async () => {
+      let labels = occludedLabels();
+      if (lazy) {
+        // Lazy labels holding occluded estimates: from a 3.0 file.
+        const v3 = await saveSlpToBytes(labels, { slpVersion: "v3" });
+        labels = await loadSlp(v3, { openVideos: false, lazy: true });
+        expect(labels.isLazy).toBe(true);
+        warn.mockClear();
+      }
+      const bytes = await saveSlpToBytes(labels, { slpVersion: "v2" });
+      expect(await storedFormatId(bytes)).toBeLessThan(3);
+      expect(warnings().filter((w) => w.includes(V2_WARNING))).toHaveLength(1);
+      // A raw read keeps them, a default read clears them.
+      const raw = await loadSlp(bytes, {
+        openVideos: false,
+        cleanLegacyPoints: false,
+      });
+      expect(states(raw)).toEqual(OCCLUDED_STATES);
+      const cleaned = await loadSlp(bytes, { openVideos: false });
+      expect(states(cleaned)).toEqual([
+        [VISIBLE, ABSENT, ABSENT],
+        [VISIBLE, ABSENT, ABSENT],
+      ]);
+    });
+  }
+
+  it("a set is written in format 3.0 when any of them holds one", () => {
+    const plain = occludedLabels();
+    for (const inst of plain.labeledFrames[0].instances) {
+      inst.points[1].xy = [Number.NaN, Number.NaN];
+    }
+    expect(resolveSlpVersion(plain, "auto", { warn: false })).toBe("v2");
+    expect(
+      resolveSlpVersion([plain, occludedLabels()], "auto", { warn: false }),
+    ).toBe("v3");
+  });
+});
+
+describe("labels loaded raw from a file older than 3.0", () => {
+  const RAW = { openVideos: false, cleanLegacyPoints: false } as const;
+
+  /** Read the legacy fixture raw through the streaming reader. */
+  async function readStreamingRaw(lazy: boolean): Promise<Labels> {
+    const store = (await readSlpLazy(slpPath(LEGACY), RAW))._lazyDataStore;
+    if (!store) throw new Error("no lazy store");
+    const { file, close } = await streamingFile(LEGACY, {
+      frames: store.framesData,
+      instances: store.instancesData,
+      points: store.pointsData,
+      pred_points: store.predPointsData,
+    });
+    try {
+      return await readFromStreamingFile(
+        file,
+        `https://example.com/${LEGACY}`,
+        undefined,
+        false,
+        undefined,
+        false,
+        lazy,
+        false,
+        false,
+        false,
+        undefined,
+        false,
+        { cleanLegacyPoints: false },
+      );
+    } finally {
+      close();
+    }
+  }
+
+  const loads: Record<string, () => Promise<Labels>> = {
+    eager: () => readSlp(slpPath(LEGACY), RAW),
+    lazy: () => readSlpLazy(slpPath(LEGACY), RAW),
+    "lazy, materialized": async () => {
+      const labels = await readSlpLazy(slpPath(LEGACY), RAW);
+      labels.materialize();
+      return labels;
+    },
+    "streaming (eager)": () => readStreamingRaw(false),
+    "streaming (lazy)": () => readStreamingRaw(true),
+    "eager, copied": async () => (await readSlp(slpPath(LEGACY), RAW)).copy(),
+    "lazy, copied": async () =>
+      (await readSlpLazy(slpPath(LEGACY), RAW)).copy(),
+    "eager, extracted": async () =>
+      (await readSlp(slpPath(LEGACY), RAW)).extract([0, 1]),
+  };
+
+  for (const [label, load] of Object.entries(loads)) {
+    it(`keep the 2.x layout and their points (${label})`, async () => {
+      const source = slpBytes(LEGACY);
+      const labels = await load();
+      // They hold hidden points with coordinates (the file's stale ones).
+      expect(resolveSlpVersion(labels, "auto", { warn: false })).toBe("v2");
+      // Saved twice, without a warning, the points stay as stored.
+      const once = await saveSlpToBytes(labels);
+      const twice = await saveSlpToBytes(labels);
+      expect(warnings()).toEqual([]);
+      for (const bytes of [once, twice]) {
+        expect(await storedFormatId(bytes)).toBeLessThan(3);
+        expect(await storedPoints(bytes)).toEqual(await storedPoints(source));
+      }
+    });
+  }
+
+  it("a new occluded estimate on default-loaded legacy labels needs 3.0", async () => {
+    const labels = await readSlp(slpPath(LEGACY), { openVideos: false });
+    // Cleaned: no hidden coordinates, so the 2.x layout.
+    expect(resolveSlpVersion(labels, "auto", { warn: false })).toBe("v2");
+    labels.labeledFrames[0].instances[0].points[1].xy = [5, 6];
+    expect(resolveSlpVersion(labels, "auto", { warn: false })).toBe("v3");
+  });
+
+  it("a save in format 3.0 ends the exception", async () => {
+    const labels = await readSlp(slpPath(LEGACY), RAW);
+    const v3 = await saveSlpToBytes(labels, { slpVersion: "v3" });
+    expect(await storedFormatId(v3)).toBe(3);
+    expect(labels._rawLegacyPoints).toBe(false);
+    // The stale positions are occluded estimates from now on (the limit
+    // Python documents): an explicit 2.x save warns about them.
+    await saveSlpToBytes(labels, { slpVersion: "v2" });
+    expect(warnings().some((w) => w.includes(V2_WARNING))).toBe(true);
+    // And they read back as occluded from the 3.0 file.
+    const back = await loadSlp(v3, { openVideos: false });
+    expect(states(back)[0][1]).toBe(OCCLUDED);
+  });
+
+  it("count per set of labels", () => {
+    return readSlp(slpPath(LEGACY), RAW).then((raw) => {
+      expect(resolveSlpVersion([raw], "auto", { warn: false })).toBe("v2");
+      expect(
+        resolveSlpVersion([raw, occludedLabels()], "auto", { warn: false }),
+      ).toBe("v3");
+    });
+  });
+
+  it("keep the 2.x layout through the streaming writer's appendStore", async () => {
+    const labels = await readSlpLazy(slpPath(LEGACY), RAW);
+    const store = labels._lazyDataStore;
+    if (!store) throw new Error("no lazy store");
+    const writer = await openSlpWriter(
+      {
+        skeletons: store.skeletons,
+        videos: store.videos,
+        tracks: store.tracks,
+      },
+      { slpVersion: "v2" },
+    );
+    let bytes: Uint8Array;
+    try {
+      writer.appendStore(store);
+    } finally {
+      bytes = writer.close();
+    }
+    expect(warnings()).toEqual([]);
+    const back = await loadSlp(bytes, RAW);
+    expect(states(back)).toEqual(states(await readSlp(slpPath(LEGACY), RAW)));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Live cross-check with Python sleap-io, both directions, when the version
+// under test has the rule (sleap-io #628); skipped otherwise.
+// ---------------------------------------------------------------------------
+
+let pyHasRule: boolean | undefined;
+function pythonHasRule(): boolean {
+  if (pyHasRule === undefined) {
+    try {
+      const out = execFileSync(
+        UV_SLEAP_IO_PYTHON.cmd,
+        [
+          ...UV_SLEAP_IO_PYTHON.args,
+          "-c",
+          "import sleap_io.io.slp as s; print(hasattr(s, '_count_occluded_points'))",
+        ],
+        { timeout: 120000, stdio: "pipe" },
+      );
+      pyHasRule = out.toString().trim() === "True";
+    } catch {
+      pyHasRule = false;
+    }
+  }
+  return pyHasRule;
+}
+
+/**
+ * Python's side: `read` prints the format_id and point states (default read)
+ * of each file given; `write` writes, into the directory given, Python's
+ * version of each scenario.
+ */
+const PY_SCRIPT = `
+import json, sys, warnings
+import h5py
+import numpy as np
+import sleap_io as sio
+
+def states(path):
+    labels = sio.load_slp(path, open_videos=False)
+    return [[int(s) for s in inst.point_states]
+            for lf in labels.labeled_frames for inst in lf.instances]
+
+def format_id(path):
+    with h5py.File(path, "r") as f:
+        return float(f["metadata"].attrs["format_id"])
+
+def occluded_labels():
+    sk = sio.Skeleton(nodes=["a", "b", "c"])
+    xy = np.array([[1, 2], [3, 4], [np.nan, np.nan]], float)
+    vis = np.array([True, False, False])
+    v = sio.Video(filename="occluded.mp4", open_backend=False)
+    u = sio.Instance.from_numpy(xy, skeleton=sk, visible=vis)
+    p = sio.PredictedInstance.from_numpy(xy, skeleton=sk, visible=vis, score=0.9)
+    return sio.Labels([sio.LabeledFrame(video=v, frame_idx=0, instances=[u, p])],
+                      videos=[v], skeletons=[sk])
+
+mode = sys.argv[1]
+if mode == "read":
+    print(json.dumps({p: {"format_id": format_id(p), "states": states(p)}
+                      for p in sys.argv[2:]}))
+else:
+    out, legacy = sys.argv[2], sys.argv[3]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        sio.save_slp(occluded_labels(), f"{out}/auto.slp")
+        sio.save_slp(occluded_labels(), f"{out}/v2.slp", slp_version="v2")
+        raw = sio.load_slp(legacy, open_videos=False, clean_legacy_points=False)
+        sio.save_slp(raw, f"{out}/raw_legacy.slp")
+    print(json.dumps("ok"))
+`;
+
+function runPython(args: string[]): unknown {
+  return JSON.parse(
+    execFileSync(
+      UV_SLEAP_IO_PYTHON.cmd,
+      [...UV_SLEAP_IO_PYTHON.args, "-c", PY_SCRIPT, ...args],
+      { timeout: 120000, stdio: ["ignore", "pipe", "pipe"] },
+    ).toString(),
+  );
+}
+
+describe("Python sleap-io and this library agree on occluded estimates", () => {
+  it("in both directions", async () => {
+    if (!pythonHasRule()) {
+      console.log(
+        "[slp-occluded-save] skipped: the sleap-io under test predates the occluded-estimate rule (sleap-io #628)",
+      );
+      return;
+    }
+    logSleapIoVersion("slp-occluded-save", UV_SLEAP_IO_PYTHON);
+    const dir = mkdtempSync(join(tmpdir(), "occluded-py-"));
+    try {
+      // This library writes, Python reads.
+      const raw = await readSlp(slpPath(LEGACY), {
+        openVideos: false,
+        cleanLegacyPoints: false,
+      });
+      const jsFiles: Record<string, [Uint8Array, SlpVersion]> = {
+        "js_auto.slp": [await saveSlpToBytes(occludedLabels()), "auto"],
+        "js_v2.slp": [
+          await saveSlpToBytes(occludedLabels(), { slpVersion: "v2" }),
+          "v2",
+        ],
+        "js_raw_legacy.slp": [await saveSlpToBytes(raw), "auto"],
+      };
+      // Python writes the same scenarios.
+      runPython(["write", dir, slpPath(LEGACY)]);
+      const paths: string[] = [];
+      for (const [name, [bytes]] of Object.entries(jsFiles)) {
+        const path = join(dir, name);
+        writeFileSync(path, bytes);
+        paths.push(path);
+      }
+      for (const name of ["auto.slp", "v2.slp", "raw_legacy.slp"]) {
+        paths.push(join(dir, name));
+      }
+      const python = runPython(["read", ...paths]) as Record<
+        string,
+        { format_id: number; states: number[][] }
+      >;
+      for (const path of paths) {
+        // Read here, as Python reads it.
+        const labels = await loadSlp(new Uint8Array(readFileSync(path)), {
+          openVideos: false,
+        });
+        expect([path, states(labels)]).toEqual([path, python[path].states]);
+      }
+      // Both libraries choose the same layout for each scenario.
+      for (const scenario of ["auto", "v2", "raw_legacy"]) {
+        const js = python[join(dir, `js_${scenario}.slp`)].format_id;
+        const py = python[join(dir, `${scenario}.slp`)].format_id;
+        expect([scenario, js >= 3]).toEqual([scenario, py >= 3]);
+      }
+      expect(python[join(dir, "auto.slp")].format_id).toBe(3);
+      expect(python[join(dir, "auto.slp")].states).toEqual(OCCLUDED_STATES);
+      expect(python[join(dir, "raw_legacy.slp")].format_id).toBeLessThan(3);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 240000);
+});
