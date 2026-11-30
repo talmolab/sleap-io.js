@@ -201,6 +201,15 @@ describe("labels holding occluded estimates", () => {
     });
   }
 
+  it('an explicit "v2" refuses unlabelled points before warning about estimates', async () => {
+    const labels = occludedLabels();
+    labels.labeledFrames[0].instances[0].points[2].labeled = false;
+    await expect(saveSlpToBytes(labels, { slpVersion: "v2" })).rejects.toThrow(
+      /unlabelled/,
+    );
+    expect(warnings().some((w) => w.includes(V2_WARNING))).toBe(false);
+  });
+
   it("a set is written in format 3.0 when any of them holds one", () => {
     const plain = occludedLabels();
     for (const inst of plain.labeledFrames[0].instances) {
@@ -310,6 +319,37 @@ describe("labels loaded raw from a file older than 3.0", () => {
         resolveSlpVersion([raw, occludedLabels()], "auto", { warn: false }),
       ).toBe("v3");
     });
+  });
+
+  it("treat every hidden coordinate as stale, also ones added after the load", async () => {
+    const labels = await readSlp(slpPath(LEGACY), RAW);
+    labels.labeledFrames[0].instances[0].points[3].xy = [9, 9];
+    expect(resolveSlpVersion(labels, "auto", { warn: false })).toBe("v2");
+  });
+
+  it("keep the flag of the labels merged into; fresh labels don't get it", async () => {
+    const raw = await readSlp(slpPath(LEGACY), RAW);
+    // Merging occluded estimates into raw legacy labels: still exempt.
+    await raw.merge(occludedLabels());
+    expect(raw._rawLegacyPoints).toBe(true);
+    expect(resolveSlpVersion(raw, "auto", { warn: false })).toBe("v2");
+    // Raw legacy labels merged into fresh labels: the target has no flag.
+    const fresh = new Labels();
+    await fresh.merge(await readSlp(slpPath(LEGACY), RAW));
+    expect(fresh._rawLegacyPoints).toBe(false);
+    expect(resolveSlpVersion(fresh, "auto", { warn: false })).toBe("v3");
+    // Labels built from the frames of raw legacy labels don't carry it.
+    const rebuilt = new Labels({
+      labeledFrames: (await readSlp(slpPath(LEGACY), RAW)).labeledFrames,
+    });
+    expect(resolveSlpVersion(rebuilt, "auto", { warn: false })).toBe("v3");
+  });
+
+  it("a 2.x save keeps the flag", async () => {
+    const labels = await readSlp(slpPath(LEGACY), RAW);
+    await saveSlpToBytes(labels, { slpVersion: "v2" });
+    expect(labels._rawLegacyPoints).toBe(true);
+    expect(warnings()).toEqual([]);
   });
 
   it("keep the 2.x layout through the streaming writer's appendStore", async () => {

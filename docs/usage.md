@@ -498,7 +498,11 @@ sleap-io, a hidden point with coordinates counts as content only format 3.0
 keeps, with one exception: labels loaded from a file older than 3.0 with
 `cleanLegacyPoints: false` hold that file's stale positions, and a save keeps
 the 2.x layout for them (also after `copy()`, `extract()` and
-`materialize()`, until they are saved once in format 3.0). An explicit
+`materialize()`, until they are saved once in format 3.0; a 2.x save keeps
+it). The exception belongs to the labels, not to points: every hidden
+coordinate in them counts as stale, also one set after loading, and labels
+merged into them stay exempt, while new labels built from their frames, or
+labels they are merged into, are not. An explicit
 `slpVersion: "v2"` writes the coordinates and warns that a default load
 clears them; it does not refuse.
 
