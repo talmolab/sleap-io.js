@@ -6,7 +6,7 @@
  * function, files this library writes, and what a save writes afterwards.
  */
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, expect } from "./bun-test";
@@ -37,8 +37,11 @@ import {
 } from "../src/index.js";
 import type { Point } from "../src/model/instance.js";
 import { slpPath, streamingFile } from "./slp-format3-files";
+import { H5_WORKER_CODE } from "../src/codecs/slp/h5-worker.js";
+import { reconstructValue } from "../src/codecs/slp/h5-streaming.js";
 import {
   logSleapIoVersion,
+  SLEAP_IO_REQUIREMENT,
   UV_SLEAP_IO_PYTHON,
 } from "./sleap-io-requirement.js";
 
@@ -275,6 +278,36 @@ describe("cleanLegacyPointTable", () => {
     expect(cleanLegacyPointTable({}, CLEAN)).toEqual({});
   });
 
+  it("decides the same for typed and plain columns, infinities included", () => {
+    // Python's isnan: an infinite coordinate is a location.
+    const rows = {
+      x: [1, Number.POSITIVE_INFINITY, Number.NaN, 4, Number.NaN],
+      y: [2, 3, 5, Number.NEGATIVE_INFINITY, Number.NaN],
+      visible: [1, 1, 0, 0, 0],
+    };
+    const typed = {
+      x: Float64Array.from(rows.x),
+      y: Float64Array.from(rows.y),
+      visible: Uint8Array.from(rows.visible),
+    };
+    for (const choice of [CLEAN, UNLABEL]) {
+      const a = cleanLegacyPointTable(rows, choice);
+      const b = cleanLegacyPointTable(typed, choice);
+      expect(Array.from(b.x)).toEqual(a.x);
+      expect(Array.from(b.y)).toEqual(a.y);
+      expect(Array.from(b.visible)).toEqual(a.visible);
+    }
+    // Hidden with an infinite coordinate: cleared, as in Python.
+    expect(cleanLegacyPointTable(rows, CLEAN).x[3]).toBeNaN();
+    // Nothing to do on typed columns: the same table back.
+    const shown = {
+      x: Float64Array.from([1, 2]),
+      y: Float64Array.from([3, Number.POSITIVE_INFINITY]),
+      visible: Uint8Array.from([1, 1]),
+    };
+    expect(cleanLegacyPointTable(shown, CLEAN)).toBe(shown);
+  });
+
   it("never changes a format 3.0 table", () => {
     const v3 = poseTableFromColumns(
       "points",
@@ -441,6 +474,83 @@ describe("files this library writes", () => {
   });
 });
 
+describe("the streaming reader with the worker's own dataset reads", () => {
+  // readSlpStreaming needs a Web Worker, which this suite has no harness for;
+  // the worker's code runs here in-process instead (as the in-place tests do),
+  // so the 2.x compound tables come in the worker's own column shape.
+  async function workerFile(name: string) {
+    await ready;
+    const h5wasm = await import("h5wasm/node");
+    const api = new Function(
+      "self",
+      `${H5_WORKER_CODE}\nreturn { open(f, m) { currentFile = f; h5wasmModule = m; }, value(p, s) { return getDatasetValue(p, s); }, meta(p) { return getDatasetMeta(p); } };`,
+    )({ postMessage() {} });
+    const { file, close } = await streamingFile(name);
+    const h5 = new H5File(slpPath(name), "r");
+    api.open(h5, h5wasm);
+    const worker = {
+      ...file,
+      keys: file.keys,
+      getKeys: file.getKeys,
+      getAttrs: file.getAttrs,
+      getDatasetMeta: async (p: string) => api.meta(p),
+      // As the real client (h5-streaming.ts) does with each response.
+      getDatasetValue: async (p: string, slice?: unknown) => {
+        const data = api.value(p, slice);
+        return { ...data, value: reconstructValue(data.value) };
+      },
+    } as typeof file;
+    return {
+      file: worker,
+      close: () => {
+        h5.close();
+        close();
+      },
+    };
+  }
+
+  const PYTHON = JSON.parse(
+    readFileSync(slpPath("python_parity.json"), "utf8"),
+  )["py_legacy_hidden.slp"];
+  for (const [mode, options] of [
+    ["default", {}],
+    ["raw", { cleanLegacyPoints: false }],
+    ["unlabeled", { legacyHidden: "unlabeled" }],
+  ] as Array<[string, LegacyPointsOptions]>) {
+    for (const lazy of [false, true]) {
+      it(`reads py_legacy_hidden.slp as Python's ${mode} read (${lazy ? "lazy" : "eager"})`, async () => {
+        const { file, close } = await workerFile("py_legacy_hidden.slp");
+        try {
+          const labels = await readFromStreamingFile(
+            file,
+            "https://example.com/py_legacy_hidden.slp",
+            undefined,
+            false,
+            undefined,
+            false,
+            lazy,
+            false,
+            false,
+            false,
+            undefined,
+            false,
+            options,
+          );
+          if (lazy) labels.materialize();
+          expect(states(labels)).toEqual(
+            PYTHON.reads[mode].flatMap(
+              (f: { instances: Array<{ states: number[] }> }) =>
+                f.instances.map((i) => i.states),
+            ),
+          );
+        } finally {
+          close();
+        }
+      });
+    }
+  }
+});
+
 describe("saving after a legacy load", () => {
   for (const lazy of [false, true]) {
     const kind = lazy ? "lazy" : "eager";
@@ -488,29 +598,34 @@ describe("saving after a legacy load", () => {
 });
 
 // Live cross-check with Python sleap-io, when the version under test has the
-// cleanup (`clean_legacy_points`, sleap-io 0.10); skipped otherwise (0.9.x).
-let pyHasCleanup: boolean | undefined;
-function pythonHasCleanup(): boolean {
-  if (pyHasCleanup === undefined) {
-    try {
-      const out = execFileSync(
-        UV_SLEAP_IO_PYTHON.cmd,
-        [
-          ...UV_SLEAP_IO_PYTHON.args,
-          "-c",
-          "import inspect, sleap_io; " +
-            "print('clean_legacy_points' in " +
-            "inspect.signature(sleap_io.load_slp).parameters)",
-        ],
-        { timeout: 120000, stdio: "pipe" },
-      );
-      pyHasCleanup = out.toString().trim() === "True";
-    } catch {
-      pyHasCleanup = false;
-    }
+// cleanup (`clean_legacy_points`, sleap-io 0.10). It is skipped for an older
+// sleap-io (the 0.9.5 CI job), and it fails rather than skips when the
+// requirement names the 0.10 line (the "sleap-io 0.10 branch" CI job) but
+// Python can't run or lacks the cleanup, so that job can't pass silently.
+const LIVE_REQUIRED = /release\/0\.10|[=~<>]=?\s*0\.10/.test(
+  SLEAP_IO_REQUIREMENT,
+);
+const PROBE = ((): { ran: boolean; has: boolean; error?: string } => {
+  if (process.env.SLEAP_IO_SKIP_PYTHON_TESTS === "1" && !LIVE_REQUIRED) {
+    return { ran: false, has: false };
   }
-  return pyHasCleanup;
-}
+  try {
+    const out = execFileSync(
+      UV_SLEAP_IO_PYTHON.cmd,
+      [
+        ...UV_SLEAP_IO_PYTHON.args,
+        "-c",
+        "import inspect, sleap_io; " +
+          "print('clean_legacy_points' in " +
+          "inspect.signature(sleap_io.load_slp).parameters)",
+      ],
+      { timeout: 300000, stdio: "pipe" },
+    );
+    return { ran: true, has: out.toString().trim() === "True" };
+  } catch (e) {
+    return { ran: false, has: false, error: String(e).slice(0, 500) };
+  }
+})();
 
 const PY_STATES = `
 import json, sys
@@ -533,36 +648,47 @@ print(json.dumps(out))
 `;
 
 describe("Python sleap-io reads a 2.x file this library writes the same way", () => {
-  it("for each option", async () => {
-    if (!pythonHasCleanup()) {
-      console.log(
-        "[slp-legacy-points] skipped: the sleap-io under test has no clean_legacy_points",
-      );
-      return;
-    }
-    logSleapIoVersion("slp-legacy-points", UV_SLEAP_IO_PYTHON);
-    const bytes = await saveV2(labelsWithHiddenPoints());
-    const dir = mkdtempSync(join(tmpdir(), "legacy-points-py-"));
-    const file = join(dir, "hidden.slp");
-    writeFileSync(file, bytes);
-    try {
-      const python = JSON.parse(
-        execFileSync(
-          UV_SLEAP_IO_PYTHON.cmd,
-          [...UV_SLEAP_IO_PYTHON.args, "-c", PY_STATES, file],
-          { timeout: 120000, stdio: ["ignore", "pipe", "pipe"] },
-        ).toString(),
-      );
-      for (const [mode, options] of [
-        ["default", {}],
-        ["raw", { cleanLegacyPoints: false }],
-        ["unlabeled", { legacyHidden: "unlabeled" }],
-      ] as Array<[string, LegacyPointsOptions]>) {
-        const labels = await loadSlp(bytes, { openVideos: false, ...options });
-        expect([mode, states(labels)]).toEqual([mode, python[mode]]);
+  it.skipIf(!LIVE_REQUIRED && !PROBE.has)(
+    "for each option",
+    async () => {
+      if (!PROBE.ran) {
+        throw new Error(
+          `could not run ${UV_SLEAP_IO_PYTHON.label}, which the ${SLEAP_IO_REQUIREMENT} job needs: ${PROBE.error}`,
+        );
       }
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  }, 240000);
+      expect([
+        SLEAP_IO_REQUIREMENT,
+        "has clean_legacy_points",
+        PROBE.has,
+      ]).toEqual([SLEAP_IO_REQUIREMENT, "has clean_legacy_points", true]);
+      logSleapIoVersion("slp-legacy-points", UV_SLEAP_IO_PYTHON);
+      const bytes = await saveV2(labelsWithHiddenPoints());
+      const dir = mkdtempSync(join(tmpdir(), "legacy-points-py-"));
+      const file = join(dir, "hidden.slp");
+      writeFileSync(file, bytes);
+      try {
+        const python = JSON.parse(
+          execFileSync(
+            UV_SLEAP_IO_PYTHON.cmd,
+            [...UV_SLEAP_IO_PYTHON.args, "-c", PY_STATES, file],
+            { timeout: 120000, stdio: ["ignore", "pipe", "pipe"] },
+          ).toString(),
+        );
+        for (const [mode, options] of [
+          ["default", {}],
+          ["raw", { cleanLegacyPoints: false }],
+          ["unlabeled", { legacyHidden: "unlabeled" }],
+        ] as Array<[string, LegacyPointsOptions]>) {
+          const labels = await loadSlp(bytes, {
+            openVideos: false,
+            ...options,
+          });
+          expect([mode, states(labels)]).toEqual([mode, python[mode]]);
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    240000,
+  );
 });

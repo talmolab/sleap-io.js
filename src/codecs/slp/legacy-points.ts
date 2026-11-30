@@ -60,7 +60,8 @@ export interface LegacyPointsChoice {
  * does when a load starts.
  *
  * @returns The choice, with the defaults (`true`, `"absent"`) for unset
- *   options. `null` counts as unset, as Python's `None`.
+ *   options. A `null` `cleanLegacyPoints` counts as unset, as Python's
+ *   `None`; `legacyHidden` must be one of the two modes or unset.
  * @throws {TypeError} If `cleanLegacyPoints` is not a boolean, if
  *   `legacyHidden` is not `"absent"` or `"unlabeled"`, or if
  *   `cleanLegacyPoints: false` is combined with `legacyHidden: "unlabeled"`.
@@ -109,6 +110,47 @@ export function isLegacyPointTable(
 
 type PointTable = Record<string, any>;
 
+/**
+ * Whether a point table has anything to clean up: a visible point without
+ * coordinates, or a hidden point with coordinates (or, with `unlabeled`, any
+ * hidden point). Most tables have none, so this scan runs on every read of a
+ * 2.x file: typed columns (what the readers usually hand over) are scanned
+ * without per-row conversions.
+ */
+function needsCleanup(
+  x: ArrayLike<unknown>,
+  y: ArrayLike<unknown>,
+  visible: ArrayLike<unknown>,
+  unlabeled: boolean,
+  located: (i: number) => boolean,
+): boolean {
+  const n = x.length;
+  if (
+    ArrayBuffer.isView(x) &&
+    ArrayBuffer.isView(y) &&
+    ArrayBuffer.isView(visible) &&
+    !(x instanceof BigInt64Array || x instanceof BigUint64Array) &&
+    !(y instanceof BigInt64Array || y instanceof BigUint64Array) &&
+    !(visible instanceof BigInt64Array || visible instanceof BigUint64Array)
+  ) {
+    const xs = x as unknown as ArrayLike<number>;
+    const ys = y as unknown as ArrayLike<number>;
+    const vs = visible as unknown as ArrayLike<number>;
+    for (let i = 0; i < n; i += 1) {
+      const xi = xs[i];
+      const yi = ys[i];
+      const here = !Number.isNaN(xi) && !Number.isNaN(yi);
+      if (vs[i] !== 0 ? !here : unlabeled || here) return true;
+    }
+    return false;
+  }
+  for (let i = 0; i < n; i += 1) {
+    const shown = !!Number(visible[i]);
+    if (shown ? !located(i) : unlabeled || located(i)) return true;
+  }
+  return false;
+}
+
 /** A copy of a column, of the same kind (array or typed array). */
 function copyColumn(column: ArrayLike<unknown>): ArrayLike<unknown> {
   const sliceable = column as { slice?: () => ArrayLike<unknown> };
@@ -144,12 +186,7 @@ export function cleanLegacyPointTable<T extends PointTable>(
     !Number.isNaN(Number(x[i])) && !Number.isNaN(Number(y[i]));
 
   // As Python: visible &= ~(isnan(x) | isnan(y)); hidden = ~visible.
-  let changes = false;
-  for (let i = 0; i < n && !changes; i += 1) {
-    const shown = !!Number(visible[i]);
-    if (shown ? !located(i) : unlabeled || located(i)) changes = true;
-  }
-  if (!changes) return table;
+  if (!needsCleanup(x, y, visible, unlabeled, located)) return table;
 
   const outX = copyColumn(x) as { [i: number]: unknown; length: number };
   const outY = copyColumn(y) as { [i: number]: unknown; length: number };

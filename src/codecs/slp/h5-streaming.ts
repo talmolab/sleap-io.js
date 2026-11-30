@@ -196,9 +196,10 @@ export type StreamingH5Source =
   | RangeSource;
 
 /**
- * Reconstructs a TypedArray from transferred worker data.
+ * Reconstructs a TypedArray from transferred worker data. Exported for tests
+ * that run the worker's code in-process. @internal
  */
-function reconstructValue(data: unknown): unknown {
+export function reconstructValue(data: unknown): unknown {
   if (data && typeof data === "object" && "type" in data) {
     const typed = data as {
       type: string;
