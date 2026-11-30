@@ -133,8 +133,9 @@ export function loadedRawLegacyPoints(
  * Whether a point table has anything to clean up: a visible point without
  * coordinates, or a hidden point with coordinates (or, with `unlabeled`, any
  * hidden point). Most tables have none, so this scan runs on every read of a
- * 2.x file: typed columns (what the readers usually hand over) are scanned
- * without per-row conversions.
+ * 2.x file. Typed columns (what the streaming worker hands over) are scanned
+ * without per-row conversions; the in-memory and lazy readers hand over
+ * plain arrays (see h5-compound.ts), which take the general loop.
  */
 function needsCleanup(
   x: ArrayLike<unknown>,
