@@ -61,6 +61,7 @@ import {
 import { inPlacePayload } from "../src/codecs/slp/h5-streaming.js";
 import { H5_WORKER_CODE } from "../src/codecs/slp/h5-worker.js";
 import { setV3Defaults } from "../src/codecs/slp/slp-version.js";
+import type { LegacyPointsOptions } from "../src/codecs/slp/legacy-points.js";
 import { loadSlp, saveSlp, saveSlpSet } from "../src/index.js";
 import { loadSlpMetadata } from "../src/lite.js";
 import { Instance, PredictedInstance } from "../src/model/instance.js";
@@ -85,6 +86,11 @@ const POSE = "format3_pose.slp";
  * members the readers ignore, so it asks without the option.
  */
 const KEEP = { openVideos: false, format3: "keep" } as const;
+/**
+ * `KEEP` with the points of 2.x files read as stored, for tests of what a
+ * save writes (by default hidden points of 2.x files lose their coordinates).
+ */
+const KEEP_RAW = { ...KEEP, cleanLegacyPoints: false } as const;
 const META = "format3_metadata.slp";
 const V2 = "format3_pose.v2.slp";
 
@@ -142,6 +148,7 @@ async function readStreaming(
   name: string,
   format3?: Format3Option,
   lazy = false,
+  legacy?: LegacyPointsOptions,
 ): Promise<Labels> {
   const { file, close } = await streamingFile(name);
   try {
@@ -157,6 +164,8 @@ async function readStreaming(
       false,
       false,
       format3,
+      false,
+      legacy,
     );
     if (lazy) labels.materialize();
     return labels;
@@ -283,6 +292,27 @@ const FILE_READERS: Array<[string, (file: string) => Promise<Labels>]> = [
   ],
   ["readFromStreamingFile", (f) => readStreaming(f, "keep")],
   ["readFromStreamingFile (lazy)", (f) => readStreaming(f, "keep", true)],
+];
+
+/** {@link FILE_READERS}, reading the points of 2.x files as stored. */
+const RAW_FILE_READERS: Array<[string, (file: string) => Promise<Labels>]> = [
+  ["readSlp", (f) => readSlp(f, KEEP_RAW)],
+  [
+    "readSlpLazy",
+    async (f) => {
+      const labels = await readSlpLazy(f, KEEP_RAW);
+      labels.materialize();
+      return labels;
+    },
+  ],
+  [
+    "readFromStreamingFile",
+    (f) => readStreaming(f, "keep", false, { cleanLegacyPoints: false }),
+  ],
+  [
+    "readFromStreamingFile (lazy)",
+    (f) => readStreaming(f, "keep", true, { cleanLegacyPoints: false }),
+  ],
 ];
 
 let warn: ReturnType<typeof vi.spyOn>;
@@ -1089,7 +1119,9 @@ describe("in-place saves", () => {
     for (const name of [POSE, META, V2]) {
       it(`patch ${name} value by value (${where})`, async () => {
         const file = tempCopy(name);
-        const labels = await readSlp(file, KEEP);
+        // The edit hides a point that keeps its coordinates: read the 2.x
+        // file as stored to see what the patch wrote.
+        const labels = await readSlp(file, KEEP_RAW);
         editValues(labels);
         const layout = await layoutOf(file);
         expect(buildLabelTableUpdate(labels).layout ?? "v2").toBe(layout);
@@ -1097,7 +1129,7 @@ describe("in-place saves", () => {
         expect(gate).toEqual({ ok: true });
         // The file keeps its layout, and every reader reads the edit.
         expect(await layoutOf(file)).toBe(layout);
-        for (const [label, read] of FILE_READERS) {
+        for (const [label, read] of RAW_FILE_READERS) {
           const back = await read(file);
           expect([label, describePose(back)]).toEqual([
             label,
@@ -1125,12 +1157,12 @@ describe("in-place saves", () => {
     it(`patch a structural edit of a chunked 2.x file with HDF5 booleans (${where})`, async () => {
       // SLEAP wrote this file's tables chunked, so they can be resized.
       const file = tempCopy("centered_pair_predictions.slp");
-      const labels = await readSlp(file, KEEP);
+      const labels = await readSlp(file, KEEP_RAW);
       labels.labeledFrames[0].instances.pop();
       labels.labeledFrames[3].instances[0].points[0].visible = false;
       expect(await patchInPlace(file, labels, where)).toEqual({ ok: true });
       expect(await layoutOf(file)).toBe("v2");
-      const back = await readSlp(file, KEEP);
+      const back = await readSlp(file, KEEP_RAW);
       expect(describePose(back)).toEqual(describePose(labels));
     });
 

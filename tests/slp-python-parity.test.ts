@@ -14,7 +14,8 @@
  * - `py_category_metadata.slp` / `.v3.slp` / `.analysis.h5`: categories with
  *   metadata on instances, and one no detection uses.
  *
- * Every SLP reader is checked: in memory (`readSlp`), lazy (`readSlpLazy`,
+ * Every SLP reader is checked, with each of the legacy point options
+ * (`cleanLegacyPoints`, `legacyHidden`) where Python recorded a read with it: in memory (`readSlp`), lazy (`readSlpLazy`,
  * materialized), streaming (eager and lazy, through `readFromStreamingFile`),
  * and `loadSlp`.
  */
@@ -24,6 +25,7 @@ import { describe, it, expect } from "./bun-test";
 import { readSlp, readSlpLazy } from "../src/codecs/slp/read.js";
 import { readFromStreamingFile } from "../src/codecs/slp/read-streaming.js";
 import type { Format3Option } from "../src/codecs/slp/format3.js";
+import type { LegacyPointsOptions } from "../src/codecs/slp/legacy-points.js";
 import { loadSlp } from "../src/index.js";
 import { loadSlpMetadata, loadSlpPreview } from "../src/lite.js";
 import { PredictedInstance } from "../src/model/instance.js";
@@ -112,13 +114,19 @@ async function readStreaming(
   name: string,
   lazy: boolean,
   format3?: Format3Option,
+  legacy?: LegacyPointsOptions,
 ): Promise<Labels> {
   // The stand-in worker file has no fast path for the compound pose tables of
-  // a 2.x file: serve the columns the lazy reader holds for the same file.
+  // a 2.x file: serve the columns the lazy reader holds for the same file,
+  // as stored (the streaming reader cleans them up itself).
   let compound: Record<string, unknown> = {};
   if (PYTHON[name].format_id < 3) {
-    const store = (await readSlpLazy(slpPath(name), { openVideos: false }))
-      ._lazyDataStore;
+    const store = (
+      await readSlpLazy(slpPath(name), {
+        openVideos: false,
+        cleanLegacyPoints: false,
+      })
+    )._lazyDataStore;
     if (!store) throw new Error("no lazy store");
     compound = {
       frames: store.framesData,
@@ -141,6 +149,8 @@ async function readStreaming(
       false,
       false,
       format3,
+      false,
+      legacy,
     );
     if (lazy) labels.materialize();
     return labels;
@@ -150,8 +160,11 @@ async function readStreaming(
 }
 
 /** Every SLP reader, by name. */
-function readers(format3?: Format3Option): Record<string, Reader> {
-  const opts = { openVideos: false, format3 };
+function readers(
+  format3?: Format3Option,
+  legacy: LegacyPointsOptions = {},
+): Record<string, Reader> {
+  const opts = { openVideos: false, format3, ...legacy };
   return {
     readSlp: (name) => readSlp(slpPath(name), opts),
     readSlpLazy: async (name) => {
@@ -159,8 +172,8 @@ function readers(format3?: Format3Option): Record<string, Reader> {
       labels.materialize();
       return labels;
     },
-    "streaming (eager)": (name) => readStreaming(name, false, format3),
-    "streaming (lazy)": (name) => readStreaming(name, true, format3),
+    "streaming (eager)": (name) => readStreaming(name, false, format3, legacy),
+    "streaming (lazy)": (name) => readStreaming(name, true, format3, legacy),
     loadSlp: (name) => loadSlp(slpBytes(name), { ...opts, h5: {} }),
   };
 }
@@ -190,12 +203,25 @@ describe("py_legacy_hidden.slp (2.x layout, stale hidden coordinates)", () => {
     expect(fixture.stored_pred_points[2]).toEqual([null, null, 1, 0]);
   });
 
-  // This version reads the stored points verbatim, as Python does with
-  // `clean_legacy_points=False`.
-  for (const [label, read] of Object.entries(readers())) {
-    it(`${label} reads the stored points as Python's raw read`, async () => {
-      expect(describeFrames(await read(NAME))).toEqual(fixture.reads.raw);
-    });
+  it("reads differently with each of Python's options", () => {
+    // Python's lazy read cleans up as its eager read does.
+    expect(fixture.reads.lazy).toEqual(fixture.reads.default);
+    expect(fixture.reads.raw).not.toEqual(fixture.reads.default);
+    expect(fixture.reads.unlabeled).not.toEqual(fixture.reads.default);
+  });
+
+  // Each option against Python's read with the same option.
+  for (const [mode, legacy] of [
+    ["default", {}],
+    ["default", { cleanLegacyPoints: true, legacyHidden: "absent" }],
+    ["raw", { cleanLegacyPoints: false }],
+    ["unlabeled", { legacyHidden: "unlabeled" }],
+  ] as Array<[string, LegacyPointsOptions]>) {
+    for (const [label, read] of Object.entries(readers(undefined, legacy))) {
+      it(`${label} with ${JSON.stringify(legacy)} reads as Python's ${mode} read`, async () => {
+        expect(describeFrames(await read(NAME))).toEqual(fixture.reads[mode]);
+      });
+    }
   }
 });
 
@@ -217,10 +243,17 @@ describe("py_point_states.slp (format 3.0, every point state)", () => {
     expect(fixture.reads.lazy).toEqual(fixture.reads.default);
   });
 
-  for (const [label, read] of Object.entries(readers())) {
-    it(`${label} reads each state as Python does`, async () => {
-      expect(describeFrames(await read(NAME))).toEqual(fixture.reads.default);
-    });
+  // The legacy point options leave a 3.0 file as it is, as in Python.
+  for (const legacy of [
+    {},
+    { cleanLegacyPoints: false },
+    { legacyHidden: "unlabeled" },
+  ] as LegacyPointsOptions[]) {
+    for (const [label, read] of Object.entries(readers(undefined, legacy))) {
+      it(`${label} with ${JSON.stringify(legacy)} reads each state as Python does`, async () => {
+        expect(describeFrames(await read(NAME))).toEqual(fixture.reads.default);
+      });
+    }
   }
 });
 
