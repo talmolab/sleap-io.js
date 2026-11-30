@@ -404,6 +404,13 @@ const raw = await loadSlp("old.slp", { cleanLegacyPoints: false });
 const asUnlabeled = await loadSlp("old.slp", { legacyHidden: "unlabeled" });
 ```
 
+Labels read raw can be cleaned later, in memory, with
+`labels.cleanLegacyPoints()` (or `cleanLegacyPoints("unlabeled")`), which
+returns the number of points changed, as Python's `Labels.clean_legacy_points`.
+It does nothing unless `labels.sourceFormatId`, the `format_id` of the file
+the labels came from (or were last saved to), is below 3.0. For lazy labels it
+cleans the store's tables, so frames read before keep their points.
+
 ### Format 3.0 files, and formats this version cannot read
 
 sleap-io.js reads SLP formats 1.x, 2.x and 3.0, which Python sleap-io 0.10

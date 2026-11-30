@@ -989,6 +989,7 @@ export async function readFromStreamingFile(
   });
   labels.sourceFormat = format3?.sourceFormat ?? null;
   labels._rawLegacyPoints = loadedRawLegacyPoints(formatId, legacy);
+  labels._sourceFormatId = formatId;
   if (format3) {
     // Unknown columns of the tables this reader reads, kept to write back on
     // a format 3.0 save (the pose tables', and the links').

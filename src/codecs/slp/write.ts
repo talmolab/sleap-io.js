@@ -1049,16 +1049,24 @@ export function resolveSlpVersion(
 
 /**
  * Remember the layout labels were just saved in: the next `"auto"` save keeps
- * it. A save in format 3.0 also ends the mark of labels loaded raw from a file
- * older than 3.0 (`Labels._rawLegacyPoints`): their hidden coordinates are
- * occluded estimates from then on, as in Python sleap-io.
+ * it, and `Labels.sourceFormatId` reports it. A save in format 3.0 also ends
+ * the mark of labels loaded raw from a file older than 3.0
+ * (`Labels._rawLegacyPoints`): their hidden coordinates are occluded
+ * estimates from then on, as in Python sleap-io.
  */
 function rememberSavedLayout(labels: Labels, layout: SlpLayout): void {
   labels._slpLayout = layout;
   if (layout === "v3") {
+    labels._sourceFormatId = SLP_FORMAT3_ID;
     labels._rawLegacyPoints = false;
     if (labels._lazyDataStore) labels._lazyDataStore.rawLegacyPoints = false;
+    return;
   }
+  // A 2.x save keeps a value below 3.0 and otherwise leaves none: hidden
+  // coordinates this save wrote are what the labels held, not an old file's
+  // stale positions (Python's `_remember_saved_layout`).
+  const source = labels._sourceFormatId;
+  labels._sourceFormatId = source !== null && source < 3.0 ? source : null;
 }
 
 /**

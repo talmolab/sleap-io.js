@@ -571,6 +571,7 @@ export async function readSlp(
     });
     labels.sourceFormat = format3?.sourceFormat ?? null;
     labels._rawLegacyPoints = loadedRawLegacyPoints(formatId, legacy);
+    labels._sourceFormatId = formatId;
     if (format3) {
       // Unknown columns, kept to write back on a format 3.0 save.
       const nFrameRows = (framesData.frame_idx ?? []).length;
@@ -1034,6 +1035,7 @@ export async function readSlpLazy(
     labels._lazyDataStore = store;
     labels.sourceFormat = format3?.sourceFormat ?? null;
     labels._rawLegacyPoints = loadedRawLegacyPoints(formatId, legacy);
+    labels._sourceFormatId = formatId;
 
     // Wire the lazy frame resolver AFTER _lazyFrameList is attached so ref-backed
     // grouping resolves a single frame on demand (never the full table).

@@ -20,6 +20,7 @@
  */
 
 import { isColumnarTable } from "./columnar.js";
+import type { Instance, PredictedInstance } from "../../model/instance.js";
 
 /** How hidden points in SLP files older than 3.0 are read. */
 export type LegacyHidden = "absent" | "unlabeled";
@@ -169,6 +170,34 @@ function needsCleanup(
   return false;
 }
 
+/**
+ * How many points of a 2.x point table a clean-up changes, as Python
+ * sleap-io's `Labels.clean_legacy_points` counts them: points whose `visible`
+ * flag changes, hidden points that lose coordinates, and (with `unlabeled`)
+ * hidden points that stop being labelled. 0 for a format 3.0 table.
+ */
+export function countLegacyCleanup(
+  table: Record<string, unknown>,
+  unlabeled: boolean,
+): number {
+  if (!isLegacyPointTable(table)) return 0;
+  const x = table.x as ArrayLike<unknown>;
+  const y = (table.y ?? []) as ArrayLike<unknown>;
+  const visible = (table.visible ?? []) as ArrayLike<unknown>;
+  const labeled = table.labeled as ArrayLike<unknown> | undefined;
+  let changed = 0;
+  for (let i = 0; i < x.length; i += 1) {
+    const located = !Number.isNaN(Number(x[i])) && !Number.isNaN(Number(y[i]));
+    const stored = !!Number(visible[i]);
+    const shown = stored && located;
+    const stale = !shown && located;
+    const unlabel =
+      unlabeled && !shown && (labeled ? !!Number(labeled[i]) : true);
+    if (shown !== stored || stale || unlabel) changed += 1;
+  }
+  return changed;
+}
+
 /** A copy of a column, of the same kind (array or typed array). */
 function copyColumn(column: ArrayLike<unknown>): ArrayLike<unknown> {
   const sliceable = column as { slice?: () => ArrayLike<unknown> };
@@ -229,4 +258,36 @@ export function cleanLegacyPointTable<T extends PointTable>(
   const out: PointTable = { ...table, x: outX, y: outY, visible: outVisible };
   if (labeled) out.labeled = labeled;
   return out as T;
+}
+
+/**
+ * Clean up one instance's points as `Labels.cleanLegacyPoints` does,
+ * in place, and return how many changed.
+ */
+export function cleanInstanceLegacyPoints(
+  inst: Instance | PredictedInstance,
+  unlabeled: boolean,
+): number {
+  const xy = inst._xy;
+  const visible = inst._visible;
+  let labeled = inst._labeled;
+  let changed = 0;
+  for (let i = 0; i < inst._n; i += 1) {
+    const located = !Number.isNaN(xy[2 * i]) && !Number.isNaN(xy[2 * i + 1]);
+    const shown = !!visible[i] && located;
+    const stale = !shown && located;
+    const unlabel = unlabeled && !shown && (labeled ? !!labeled[i] : true);
+    if (shown !== !!visible[i] || stale || unlabel) changed += 1;
+    visible[i] = shown ? 1 : 0;
+    if (stale) {
+      xy[2 * i] = Number.NaN;
+      xy[2 * i + 1] = Number.NaN;
+    }
+    if (unlabel) {
+      labeled ??= new Uint8Array(inst._n).fill(1);
+      labeled[i] = 0;
+    }
+  }
+  inst._labeled = labeled;
+  return changed;
 }

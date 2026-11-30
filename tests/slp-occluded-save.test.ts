@@ -40,6 +40,7 @@ import type { Point } from "../src/model/instance.js";
 import { slpBytes, slpPath, streamingFile } from "./slp-format3-files";
 import {
   logSleapIoVersion,
+  SLEAP_IO_REQUIREMENT,
   UV_SLEAP_IO_PYTHON,
 } from "./sleap-io-requirement.js";
 
@@ -376,31 +377,161 @@ describe("labels loaded raw from a file older than 3.0", () => {
   });
 });
 
+describe("hiding a point and saving with the defaults", () => {
+  it("keeps its position: the save writes format 3.0", async () => {
+    // Labels saved and read back with the defaults (the 2.x layout).
+    const plain = occludedLabels();
+    for (const inst of plain.labeledFrames[0].instances) {
+      inst.points[1].visible = true;
+    }
+    const v2 = await saveSlpToBytes(plain);
+    expect(await storedFormatId(v2)).toBeLessThan(3);
+    const labels = await loadSlp(v2, { openVideos: false });
+    // Hide a point: it keeps its coordinates, an occluded estimate.
+    labels.labeledFrames[0].instances[0].points[1].visible = false;
+    const saved = await saveSlpToBytes(labels);
+    expect(await storedFormatId(saved)).toBe(3);
+    expect(warnings().some((w) => w.includes(OCCLUDED_WARNING))).toBe(true);
+    const back = await loadSlp(saved, { openVideos: false });
+    const point = back.labeledFrames[0].instances[0].points[1];
+    expect(point.xy).toEqual([3, 4]);
+    expect(state(point)).toBe(OCCLUDED);
+    // Showing it again gives its position back.
+    point.visible = true;
+    expect(point.xy).toEqual([3, 4]);
+  });
+});
+
+describe("Labels.sourceFormatId", () => {
+  const RAW = { openVideos: false, cleanLegacyPoints: false } as const;
+
+  it("is the format_id of the file read, and follows copies", async () => {
+    const legacy = await readSlp(slpPath(LEGACY), RAW);
+    expect(legacy.sourceFormatId).toBeCloseTo(1.4);
+    expect(legacy.copy().sourceFormatId).toBe(legacy.sourceFormatId);
+    expect(legacy.extract([0]).sourceFormatId).toBe(legacy.sourceFormatId);
+    const lazy = await readSlpLazy(slpPath(LEGACY), RAW);
+    lazy.materialize();
+    expect(lazy.sourceFormatId).toBe(legacy.sourceFormatId);
+    const v3 = await readSlp(slpPath("py_point_states.slp"), {
+      openVideos: false,
+    });
+    expect(v3.sourceFormatId).toBe(3);
+    expect(occludedLabels().sourceFormatId).toBeNull();
+    expect(
+      new Labels({ labeledFrames: legacy.labeledFrames }).sourceFormatId,
+    ).toBeNull();
+  });
+
+  it("follows saves as Python's does, and merge keeps the target's", async () => {
+    const legacy = await readSlp(slpPath(LEGACY), RAW);
+    await saveSlpToBytes(legacy, { slpVersion: "v2" });
+    expect(legacy.sourceFormatId).toBeCloseTo(1.4);
+    await saveSlpToBytes(legacy, { slpVersion: "v3" });
+    expect(legacy.sourceFormatId).toBe(3);
+    const built = occludedLabels();
+    await saveSlpToBytes(built, { slpVersion: "v2" });
+    expect(built.sourceFormatId).toBeNull();
+    const target = await readSlp(slpPath(LEGACY), RAW);
+    await target.merge(occludedLabels());
+    expect(target.sourceFormatId).toBeCloseTo(1.4);
+  });
+});
+
+describe("Labels.cleanLegacyPoints", () => {
+  const RAW = { openVideos: false, cleanLegacyPoints: false } as const;
+  const PYTHON = JSON.parse(
+    readFileSync(slpPath("python_parity.json"), "utf8"),
+  )[LEGACY];
+  const pythonStates = (mode: string) =>
+    PYTHON.reads[mode].flatMap(
+      (f: { instances: Array<{ states: number[] }> }) =>
+        f.instances.map((i) => i.states),
+    );
+
+  for (const lazy of [false, true]) {
+    for (const [mode, expected] of [
+      ["absent", 5],
+      ["unlabeled", 6],
+    ] as const) {
+      it(`cleans raw legacy labels as Python's ${mode} read (${lazy ? "lazy" : "eager"})`, async () => {
+        const labels = lazy
+          ? await readSlpLazy(slpPath(LEGACY), RAW)
+          : await readSlp(slpPath(LEGACY), RAW);
+        expect(labels._rawLegacyPoints).toBe(true);
+        expect(labels.cleanLegacyPoints(mode)).toBe(expected);
+        if (lazy) labels.materialize();
+        expect(states(labels)).toEqual(
+          pythonStates(mode === "absent" ? "default" : "unlabeled"),
+        );
+        // Nothing left to clean.
+        expect(labels.cleanLegacyPoints(mode)).toBe(0);
+        // The exception ends: a new estimate now needs format 3.0.
+        expect(labels._rawLegacyPoints).toBe(false);
+        if (mode === "absent") {
+          expect(resolveSlpVersion(labels, "auto", { warn: false })).toBe("v2");
+          labels.labeledFrames[0].instances[0].points[1].xy = [5, 6];
+          expect(resolveSlpVersion(labels, "auto", { warn: false })).toBe("v3");
+        }
+      });
+    }
+  }
+
+  it("leaves default-loaded, 3.0 and in-memory labels as they are", async () => {
+    expect(
+      (
+        await readSlp(slpPath(LEGACY), { openVideos: false })
+      ).cleanLegacyPoints(),
+    ).toBe(0);
+    const v3 = await readSlp(slpPath("py_point_states.slp"), {
+      openVideos: false,
+    });
+    const before = states(v3);
+    expect(v3.cleanLegacyPoints("unlabeled")).toBe(0);
+    expect(states(v3)).toEqual(before);
+    const built = occludedLabels();
+    expect(built.cleanLegacyPoints()).toBe(0);
+    expect(states(built)).toEqual(OCCLUDED_STATES);
+  });
+
+  it("refuses an unknown mode", async () => {
+    const labels = await readSlp(slpPath(LEGACY), RAW);
+    expect(() =>
+      labels.cleanLegacyPoints("hidden" as unknown as "absent"),
+    ).toThrow(TypeError);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Live cross-check with Python sleap-io, both directions, when the version
 // under test has the rule (sleap-io #628); skipped otherwise.
 // ---------------------------------------------------------------------------
 
-let pyHasRule: boolean | undefined;
-function pythonHasRule(): boolean {
-  if (pyHasRule === undefined) {
-    try {
-      const out = execFileSync(
-        UV_SLEAP_IO_PYTHON.cmd,
-        [
-          ...UV_SLEAP_IO_PYTHON.args,
-          "-c",
-          "import sleap_io.io.slp as s; print(hasattr(s, '_count_occluded_points'))",
-        ],
-        { timeout: 120000, stdio: "pipe" },
-      );
-      pyHasRule = out.toString().trim() === "True";
-    } catch {
-      pyHasRule = false;
-    }
+// Skipped while the sleap-io under test lacks the rule (the CI pins do until
+// sleap-io #628 is merged); in the 0.10 CI job a Python that can't run at all
+// fails the check instead of skipping it.
+const LIVE_REQUIRED = /release\/0\.10|[=~<>]=?\s*0\.10/.test(
+  SLEAP_IO_REQUIREMENT,
+);
+const PROBE = ((): { ran: boolean; has: boolean; error?: string } => {
+  if (process.env.SLEAP_IO_SKIP_PYTHON_TESTS === "1" && !LIVE_REQUIRED) {
+    return { ran: false, has: false };
   }
-  return pyHasRule;
-}
+  try {
+    const out = execFileSync(
+      UV_SLEAP_IO_PYTHON.cmd,
+      [
+        ...UV_SLEAP_IO_PYTHON.args,
+        "-c",
+        "import sleap_io.io.slp as s; print(hasattr(s, '_count_occluded_points'))",
+      ],
+      { timeout: 300000, stdio: "pipe" },
+    );
+    return { ran: true, has: out.toString().trim() === "True" };
+  } catch (e) {
+    return { ran: false, has: false, error: String(e).slice(0, 500) };
+  }
+})();
 
 /**
  * Python's side: `read` prints the format_id and point states (default read)
@@ -458,62 +589,65 @@ function runPython(args: string[]): unknown {
 }
 
 describe("Python sleap-io and this library agree on occluded estimates", () => {
-  it("in both directions", async () => {
-    if (!pythonHasRule()) {
-      console.log(
-        "[slp-occluded-save] skipped: the sleap-io under test predates the occluded-estimate rule (sleap-io #628)",
-      );
-      return;
-    }
-    logSleapIoVersion("slp-occluded-save", UV_SLEAP_IO_PYTHON);
-    const dir = mkdtempSync(join(tmpdir(), "occluded-py-"));
-    try {
-      // This library writes, Python reads.
-      const raw = await readSlp(slpPath(LEGACY), {
-        openVideos: false,
-        cleanLegacyPoints: false,
-      });
-      const jsFiles: Record<string, [Uint8Array, SlpVersion]> = {
-        "js_auto.slp": [await saveSlpToBytes(occludedLabels()), "auto"],
-        "js_v2.slp": [
-          await saveSlpToBytes(occludedLabels(), { slpVersion: "v2" }),
-          "v2",
-        ],
-        "js_raw_legacy.slp": [await saveSlpToBytes(raw), "auto"],
-      };
-      // Python writes the same scenarios.
-      runPython(["write", dir, slpPath(LEGACY)]);
-      const paths: string[] = [];
-      for (const [name, [bytes]] of Object.entries(jsFiles)) {
-        const path = join(dir, name);
-        writeFileSync(path, bytes);
-        paths.push(path);
+  it.skipIf(PROBE.ran ? !PROBE.has : !LIVE_REQUIRED)(
+    "in both directions",
+    async () => {
+      if (!PROBE.ran) {
+        throw new Error(
+          `could not run ${UV_SLEAP_IO_PYTHON.label}, which the ${SLEAP_IO_REQUIREMENT} job needs: ${PROBE.error}`,
+        );
       }
-      for (const name of ["auto.slp", "v2.slp", "raw_legacy.slp"]) {
-        paths.push(join(dir, name));
-      }
-      const python = runPython(["read", ...paths]) as Record<
-        string,
-        { format_id: number; states: number[][] }
-      >;
-      for (const path of paths) {
-        // Read here, as Python reads it.
-        const labels = await loadSlp(new Uint8Array(readFileSync(path)), {
+      logSleapIoVersion("slp-occluded-save", UV_SLEAP_IO_PYTHON);
+      const dir = mkdtempSync(join(tmpdir(), "occluded-py-"));
+      try {
+        // This library writes, Python reads.
+        const raw = await readSlp(slpPath(LEGACY), {
           openVideos: false,
+          cleanLegacyPoints: false,
         });
-        expect([path, states(labels)]).toEqual([path, python[path].states]);
+        const jsFiles: Record<string, [Uint8Array, SlpVersion]> = {
+          "js_auto.slp": [await saveSlpToBytes(occludedLabels()), "auto"],
+          "js_v2.slp": [
+            await saveSlpToBytes(occludedLabels(), { slpVersion: "v2" }),
+            "v2",
+          ],
+          "js_raw_legacy.slp": [await saveSlpToBytes(raw), "auto"],
+        };
+        // Python writes the same scenarios.
+        runPython(["write", dir, slpPath(LEGACY)]);
+        const paths: string[] = [];
+        for (const [name, [bytes]] of Object.entries(jsFiles)) {
+          const path = join(dir, name);
+          writeFileSync(path, bytes);
+          paths.push(path);
+        }
+        for (const name of ["auto.slp", "v2.slp", "raw_legacy.slp"]) {
+          paths.push(join(dir, name));
+        }
+        const python = runPython(["read", ...paths]) as Record<
+          string,
+          { format_id: number; states: number[][] }
+        >;
+        for (const path of paths) {
+          // Read here, as Python reads it.
+          const labels = await loadSlp(new Uint8Array(readFileSync(path)), {
+            openVideos: false,
+          });
+          expect([path, states(labels)]).toEqual([path, python[path].states]);
+        }
+        // Both libraries choose the same layout for each scenario.
+        for (const scenario of ["auto", "v2", "raw_legacy"]) {
+          const js = python[join(dir, `js_${scenario}.slp`)].format_id;
+          const py = python[join(dir, `${scenario}.slp`)].format_id;
+          expect([scenario, js >= 3]).toEqual([scenario, py >= 3]);
+        }
+        expect(python[join(dir, "auto.slp")].format_id).toBe(3);
+        expect(python[join(dir, "auto.slp")].states).toEqual(OCCLUDED_STATES);
+        expect(python[join(dir, "raw_legacy.slp")].format_id).toBeLessThan(3);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
       }
-      // Both libraries choose the same layout for each scenario.
-      for (const scenario of ["auto", "v2", "raw_legacy"]) {
-        const js = python[join(dir, `js_${scenario}.slp`)].format_id;
-        const py = python[join(dir, `${scenario}.slp`)].format_id;
-        expect([scenario, js >= 3]).toEqual([scenario, py >= 3]);
-      }
-      expect(python[join(dir, "auto.slp")].format_id).toBe(3);
-      expect(python[join(dir, "auto.slp")].states).toEqual(OCCLUDED_STATES);
-      expect(python[join(dir, "raw_legacy.slp")].format_id).toBeLessThan(3);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  }, 240000);
+    },
+    240000,
+  );
 });

@@ -28,6 +28,13 @@ import {
   type UnknownColumns,
 } from "../codecs/slp/carry-read.js";
 import { hasSkippedInstanceRows } from "../codecs/slp/columnar.js";
+import {
+  checkLegacyPointsOptions,
+  cleanInstanceLegacyPoints,
+  cleanLegacyPointTable,
+  countLegacyCleanup,
+  type LegacyHidden,
+} from "../codecs/slp/legacy-points.js";
 import { copySourceMark } from "./source-mark.js";
 
 /** Give a copied record the source mark of its original, and return it. */
@@ -227,6 +234,78 @@ export class Labels {
    * @internal
    */
   _rawLegacyPoints = false;
+
+  /** @internal See {@link sourceFormatId}. */
+  _sourceFormatId: number | null = null;
+
+  /**
+   * The SLP `format_id` of the file the labels were loaded from or last saved
+   * to, as Python sleap-io's `Labels.source_format_id`. `null` for labels
+   * built in memory or loaded from another format. Below 3.0, the labels came
+   * from a file older than format 3.0 (a file without a `format_id` counts as
+   * 1.0), whose hidden coordinates the readers clear by default (see
+   * {@link cleanLegacyPoints}); the value stays below 3.0 after a clean-up.
+   *
+   * It follows the labels through {@link copy}, {@link extract} and
+   * {@link materialize}; {@link merge} keeps the value of the labels merged
+   * into. New `Labels` built from the frames of loaded labels start with
+   * `null`. A save in format 3.0 sets it to 3.0; a save in the 2.x layout keeps
+   * a value below 3.0 and otherwise leaves `null`, so labels built in memory
+   * are never taken for an old file.
+   */
+  get sourceFormatId(): number | null {
+    return this._sourceFormatId;
+  }
+
+  /**
+   * Clean up, in memory, the points of labels loaded from an SLP file older
+   * than format 3.0, as the readers do on load by default and as Python
+   * sleap-io's `Labels.clean_legacy_points`: hidden points lose their stale
+   * coordinates (SLEAP keeps the last position of a node it hides) and visible
+   * points without coordinates become hidden. With `legacyHidden: "absent"`
+   * (the default) hidden points stay labelled (`PointState.ABSENT`); with
+   * `"unlabeled"` they become not labelled (`PointState.UNLABELED`).
+   *
+   * Labels read with the default cleanup have nothing left to clean (with
+   * `"absent"`, this returns 0); labels read with `cleanLegacyPoints: false`
+   * are cleaned now, and a later `slpVersion: "auto"` save no longer treats
+   * their hidden coordinates as an old file's stale positions.
+   *
+   * Does nothing, and returns 0, unless {@link sourceFormatId} is below 3.0:
+   * labels loaded from (or last saved in) format 3.0, and labels built in
+   * memory, are left as they are, since their hidden points with coordinates
+   * are occluded estimates.
+   *
+   * @param legacyHidden `"absent"` (default) or `"unlabeled"`.
+   * @returns The number of points changed. For lazy labels the store's point
+   *   tables are cleaned: frames read afterwards are cleaned, frames read
+   *   before keep their points.
+   * @throws {TypeError} If `legacyHidden` is not `"absent"` or `"unlabeled"`.
+   */
+  cleanLegacyPoints(legacyHidden: LegacyHidden = "absent"): number {
+    const { hidden } = checkLegacyPointsOptions({ legacyHidden });
+    const source = this._sourceFormatId;
+    if (source === null || source >= 3.0) return 0;
+    this._rawLegacyPoints = false;
+    const unlabeled = hidden === "unlabeled";
+    const store = this.isLazy ? this._lazyDataStore : null;
+    if (store) {
+      store.rawLegacyPoints = false;
+      let changed = 0;
+      for (const key of ["pointsData", "predPointsData"] as const) {
+        changed += countLegacyCleanup(store[key], unlabeled);
+        store[key] = cleanLegacyPointTable(store[key], { clean: true, hidden });
+      }
+      return changed;
+    }
+    let changed = 0;
+    for (const frame of this.labeledFrames) {
+      for (const inst of frame.instances) {
+        changed += cleanInstanceLegacyPoints(inst, unlabeled);
+      }
+    }
+    return changed;
+  }
 
   /**
    * Unknown table columns kept from a format 3.0 file, which a format 3.0
@@ -1642,6 +1721,7 @@ export class Labels {
     labelsCopy.sourceFormat = this.sourceFormat;
     labelsCopy._slpLayout = this._slpLayout;
     labelsCopy._rawLegacyPoints = this._rawLegacyPoints;
+    labelsCopy._sourceFormatId = this._sourceFormatId;
     labelsCopy._carriedColumns = this._carriedColumns;
 
     if (options?.openVideos !== undefined) {
@@ -3134,6 +3214,7 @@ export class Labels {
     labels.sourceFormat = this.sourceFormat;
     labels._slpLayout = this._slpLayout;
     labels._rawLegacyPoints = this._rawLegacyPoints;
+    labels._sourceFormatId = this._sourceFormatId;
     labels._carriedColumns = this._carriedColumns;
 
     return labels;
