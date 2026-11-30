@@ -8214,8 +8214,8 @@ To use, first materialize:
       injectSessionFrameResolver(labelsCopy);
     }
     labelsCopy.sourceFormat = this.sourceFormat;
-    labelsCopy._slpLayout = this._slpLayout;
     labelsCopy._loadedCategories = this._loadedCategories;
+    labelsCopy._slpLayout = this._slpLayout;
     labelsCopy._carriedColumns = this._carriedColumns;
     if (options?.openVideos !== void 0) {
       for (const video of labelsCopy.videos) {
@@ -9388,8 +9388,8 @@ To use, first materialize:
     labels.provenance = { ...labels.provenance };
     labels.provenance.source_labels = this.provenance.filename ?? null;
     labels.sourceFormat = this.sourceFormat;
-    labels._slpLayout = this._slpLayout;
     labels._loadedCategories = this._loadedCategories;
+    labels._slpLayout = this._slpLayout;
     labels._carriedColumns = this._carriedColumns;
     return labels;
   }
@@ -17353,8 +17353,8 @@ async function readFromStreamingFile(file, url, filenameHint, openVideos = false
     provenance: metadataJson?.provenance ?? {},
     previewFrames
   });
-  labels.sourceFormat = format3?.sourceFormat ?? null;
   labels._loadedCategories = categoryCatalogSignature(labels.categories);
+  labels.sourceFormat = format3?.sourceFormat ?? null;
   if (format3) {
     const carried = [
       ...POSE_TABLES,
@@ -30090,8 +30090,8 @@ async function readSlp(source, options) {
       rois: staticRois,
       previewFrames
     });
-    labels.sourceFormat = format3?.sourceFormat ?? null;
     labels._loadedCategories = categoryCatalogSignature(labels.categories);
+    labels.sourceFormat = format3?.sourceFormat ?? null;
     if (format3) {
       const nFrameRows = (framesData.frame_idx ?? []).length;
       const nInstanceRows = (instancesData.instance_type ?? []).length;
@@ -30422,8 +30422,8 @@ async function readSlpLazy(source, options) {
     store.sourceSessionCount = sessions.length;
     labels._lazyFrameList = lazyFrames;
     labels._lazyDataStore = store;
-    labels.sourceFormat = format3?.sourceFormat ?? null;
     labels._loadedCategories = categoryCatalogSignature(labels.categories);
+    labels.sourceFormat = format3?.sourceFormat ?? null;
     injectSessionFrameResolver(labels);
     onProgress?.(total, total, "Finalizing");
     return labels;
