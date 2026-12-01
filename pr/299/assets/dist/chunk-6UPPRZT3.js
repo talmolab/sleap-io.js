@@ -6484,6 +6484,9 @@ function linksChanged(det) {
   const same = (a, b) => a === b || a !== null && b !== null && Number.isNaN(a) && Number.isNaN(b);
   return now.category !== was.category || now.identity !== was.identity || !same(now.categoryScore, was.categoryScore) || !same(now.identityScore, was.identityScore);
 }
+function forgetLinks(det) {
+  recorded.delete(det);
+}
 
 // src/model/video-id-map.ts
 function buildVideoIdMap(framesData, videos) {
@@ -7191,7 +7194,8 @@ var Labels = class _Labels {
   categories;
   previewFrames;
   /**
-   * The signature of `categories` as read from (or last saved to) a file,
+   * The signature of `categories` as read from a file (or as a full save
+   * marked as written to that file recorded it, see `markSavedToSource`),
    * for the in-place save's check that the catalog did not change (see
    * `buildExpectedSidecars`); `undefined` for labels not read from a file.
    * Carried by {@link copy} and {@link extract}.
@@ -19843,18 +19847,28 @@ function editableInstances(labels) {
   ] : labels.labeledFrames;
   return frames.flatMap((f) => f.instances);
 }
-function rememberSavedLayout(labels, layout, wroteLinks = true) {
+function recordSourceState(labels, wroteLinks) {
   labels._loadedCategories = categoryCatalogSignature(labels.categories);
-  if (wroteLinks) {
-    if (labels._lazyFrameList) {
-      for (const inst of editableInstances(labels)) recordLinks(inst);
-    } else {
-      let row = 0;
-      for (const frame of labels.labeledFrames) {
-        for (const inst of frame.instances) recordLinks(inst, row++);
-      }
+  if (labels._lazyFrameList) {
+    for (const inst of editableInstances(labels)) {
+      if (wroteLinks) recordLinks(inst);
+      else forgetLinks(inst);
+    }
+    return;
+  }
+  let row = 0;
+  for (const frame of labels.labeledFrames) {
+    for (const inst of frame.instances) {
+      if (wroteLinks) recordLinks(inst, row);
+      else forgetLinks(inst);
+      row += 1;
     }
   }
+}
+function markSavedToSource(labels) {
+  recordSourceState(labels, true);
+}
+function rememberSavedLayout(labels, layout) {
   labels._slpLayout = layout;
   if (layout === "v3") {
     labels._sourceFormatId = SLP_FORMAT3_ID;
@@ -20425,6 +20439,13 @@ var SlpStreamWriter = class {
   };
   /** The header labels, which remember the layout once the file is done. */
   headerLabels = null;
+  /** Set by `openSlpWriter`'s `savedToSource`. @internal */
+  _savedToSource = false;
+  /** What a finished save of the header labels records (see rememberSavedLayout). */
+  rememberSave(labels) {
+    rememberSavedLayout(labels, this.layout);
+    if (this._savedToSource) recordSourceState(labels, this.layout === "v3");
+  }
   /** The identity catalog written in the header. */
   identities = [];
   categories = [];
@@ -21177,9 +21198,7 @@ var SlpStreamWriter = class {
     const fs = getH5FileSystem(this.module);
     const bytes = fs.readFile(this.memPath);
     fs.unlink(this.memPath);
-    if (this.headerLabels) {
-      rememberSavedLayout(this.headerLabels, this.layout, this.layout === "v3");
-    }
+    if (this.headerLabels) this.rememberSave(this.headerLabels);
     return bytes;
   }
   /**
@@ -21227,13 +21246,7 @@ var SlpStreamWriter = class {
         }
       }
       if (sink.close) await sink.close();
-      if (this.headerLabels) {
-        rememberSavedLayout(
-          this.headerLabels,
-          this.layout,
-          this.layout === "v3"
-        );
-      }
+      if (this.headerLabels) this.rememberSave(this.headerLabels);
     } finally {
       fs.unlink(this.memPath);
     }
@@ -21313,7 +21326,7 @@ async function openSlpWriter(header, options) {
       for (const table of ["frames", "instances", "points", "pred_points"]) {
         createAppendableColumnTable(file, table);
       }
-      return new SlpStreamWriter(
+      const writer2 = new SlpStreamWriter(
         module,
         file,
         memPath,
@@ -21328,6 +21341,8 @@ async function openSlpWriter(header, options) {
         layout,
         headerLabels
       );
+      writer2._savedToSource = options?.savedToSource ?? false;
+      return writer2;
     }
     createAppendableMatrixDataset(file, "frames", FRAMES_FIELDS, "<i8");
     createAppendableMatrixDataset(file, "instances", INSTANCES_FIELDS, "<d");
@@ -21349,7 +21364,7 @@ async function openSlpWriter(header, options) {
     }
     throw e;
   }
-  return new SlpStreamWriter(
+  const writer = new SlpStreamWriter(
     module,
     file,
     memPath,
@@ -21363,6 +21378,8 @@ async function openSlpWriter(header, options) {
     layout,
     headerLabels
   );
+  writer._savedToSource = options?.savedToSource ?? false;
+  return writer;
 }
 function skeletonSignature(skeletons) {
   return JSON.stringify(
@@ -21466,6 +21483,7 @@ async function writeSlpBytes(labels, options, { includeEmbeddedData }) {
     imageFormat
   });
   rememberSavedLayout(labels, layout);
+  if (options?.savedToSource) recordSourceState(labels, true);
   return bytes;
 }
 async function writeSlpBytesIn(labels, options, layout, {
@@ -22991,8 +23009,8 @@ function buildLabelTableUpdateV3(labels, opts) {
   return update;
 }
 function buildLabelTableUpdate(labels, opts) {
-  if (labels.isLazy) labels.materialize();
   refuseViewOnly(labels);
+  if (labels.isLazy) labels.materialize();
   const layout = resolveSlpVersion(labels, checkSlpVersion(opts?.slpVersion), {
     warn: false
   });
@@ -23172,7 +23190,7 @@ function instanceLinksChanged(labels) {
       if (inst.category || inst.identity) linked = true;
       if (linksChanged(inst)) return { changed: true, linked: true };
     }
-    return { changed: false, linked };
+    return { changed: linked, linked };
   }
   let row = 0;
   for (const frame of labels.labeledFrames) {
@@ -32760,6 +32778,7 @@ async function loadSlp(source, options) {
 }
 async function saveSlp(labels, filename, options) {
   await writeSlp(filename, labels, {
+    savedToSource: options?.savedToSource,
     embed: options?.embed ?? false,
     restoreOriginalVideos: options?.restoreOriginalVideos ?? true,
     embedAllVideos: options?.embedAllVideos,
@@ -35132,6 +35151,7 @@ export {
   _registerFileWriter,
   ExportCancelled,
   resolveSlpVersion,
+  markSavedToSource,
   SlpStreamWriter,
   openSlpWriter,
   saveSlpMergedFromStores,

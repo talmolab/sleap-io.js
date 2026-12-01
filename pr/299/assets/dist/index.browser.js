@@ -174,6 +174,7 @@ import {
   loadSlpSet,
   loadVideo,
   looksLikeDlcConfig,
+  markSavedToSource,
   markViewed,
   nTrailPaletteColors,
   nativeH264DecodableSync,
@@ -254,7 +255,7 @@ import {
   writeGeoJSON,
   writeLabelTablesInPlace,
   writeSkeletonJson
-} from "./chunk-TQUSDFRN.js";
+} from "./chunk-6UPPRZT3.js";
 import {
   Camera,
   CameraGroup,
@@ -557,6 +558,7 @@ export {
   loadVideo,
   looksLikeDlcConfig,
   makeCameraFromDict,
+  markSavedToSource,
   markViewed,
   nTrailPaletteColors,
   nativeH264DecodableSync,

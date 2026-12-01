@@ -1696,21 +1696,35 @@ but no per-detection category links.</p>
   other JSON values (numbers, booleans, objects, <code>null</code>) reads them back as
   their JSON text (<code>true</code> becomes <code>"true"</code>, where Python's <code>str()</code> would give
   <code>"True"</code>).</li>
-<li>An in-place save refuses when <code>labels.categories</code> changed, so the whole
-  file is saved instead. Build the <code>expected</code> side of <code>checkInPlaceWritable</code>
-  with <code>buildExpectedSidecars(labels)</code>; the <code>onDisk</code> side may give
-  <code>categories</code> (from <code>buildExpectedSidecars</code> of the labels as loaded), and
-  when it doesn't, the check uses the catalog the labels were read with (or
-  last saved). Labels not read from a file that have a catalog refuse, since
-  the file's catalog is unknown. It also refuses when an instance's
-  category or identity (or their scores) changed since it was read or last
-  saved, since an in-place save does not rewrite <code>/categories/links</code> or
-  <code>/identity/links</code>. Every full save of the labels (<code>saveSlp</code>,
-  <code>saveSlpToBytes</code>, <code>saveSlpSet</code>, a streaming writer opened with the labels)
-  records the catalog and links it wrote, so the fast path comes back after
-  it. Categories of boxes, centroids, masks and ROIs are not checked (no
-  annotation edit is).</li>
+<li><strong>In-place saves.</strong> An in-place save rewrites only the label tables, so
+  it can't write <code>/categories</code>, <code>/categories/links</code> or <code>/identity/links</code>.
+  <code>checkInPlaceWritable</code> therefore refuses (the caller does a full save)
+  when, compared with the file the labels were read from:</li>
+<li>the catalog changed (compared with the on-disk side's <code>categories</code> when
+    the caller gives them, otherwise with the catalog recorded when the labels
+    were read; labels not read from a file that have a catalog refuse);</li>
+<li>an instance's category or identity, or their scores, changed;</li>
+<li>instances were added or removed while any instance is linked, or (eager
+    labels) a linked instance moved to another row. Any add or remove in a
+    linked file takes the full-save path, also a harmless append after the
+    last linked instance;</li>
+<li>the labels are lazy and have links (rows can't be checked without reading
+    every frame): call <code>buildLabelTableUpdate</code>, which materializes them,
+    before <code>buildExpectedSidecars</code>, and the check is exact.</li>
 </ul>
+<p>The record is what the labels were read with. Saving copies elsewhere
+  (drafts, exports, packages) changes nothing. After a full save <strong>to the
+  file the labels were read from</strong>, record it, or the next in-place save of
+  an edit is refused (a speed cost, never a data loss):
+  pass <code>savedToSource: true</code> to that save (<code>saveSlp</code>, <code>saveSlpToBytes</code>,
+  <code>saveSlpStructureToBytes</code>, <code>saveSlpSet</code>, <code>openSlpWriter</code>), or call
+  <code>markSavedToSource(labels)</code> right after writing its bytes to the source
+  path, before any further edit. A 2.x streaming writer writes no links:
+  pass <code>savedToSource</code> to <code>openSlpWriter</code>, which records that.
+  Build the <code>expected</code> side with <code>buildExpectedSidecars(labels)</code>. Categories
+  of boxes, centroids, masks and ROIs are not checked (no annotation edit is).
+  <code>buildLabelTableUpdate</code> materializes lazy labels in either layout, so an
+  in-place save of lazy labels costs what an eager one does.</p>
 <div class="highlight"><pre><span></span><code><span class="k">import</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">Category</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="kr">from</span><span class="w"> </span><span class="s2">"@talmolab/sleap-io.js"</span><span class="p">;</span>
 
 <span class="nx">labels</span><span class="p">.</span><span class="nx">categories</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span>

@@ -1414,9 +1414,16 @@ before their first write catch what they can, but a failure after the first
 write (an I/O error, a read-back check, a resize the caller's <code>onDisk</code> did not
 describe) leaves tables patched and others not, and only a full save repairs
 that. An update of lazy labels materializes them, in either layout
-(<code>buildLabelTableUpdate</code> calls <code>labels.materialize()</code>); before 0.6.0-alpha.2 a
-2.x update of lazy labels held no rows, and writing it emptied the file's
-tables.</p>
+(<code>buildLabelTableUpdate</code> calls <code>labels.materialize()</code>, after refusing
+view-only labels), so it costs time and memory like an eager update; before
+0.6.0-alpha.2 a 2.x update of lazy labels held no rows, and writing it
+emptied the file's tables.</p>
+<p>An in-place save can't write the category catalog or the identity and
+category links, so the check refuses edits of them (see "Category catalog"
+in the API docs). It compares with what the labels were read with; after a
+full save to the file they were read from, pass <code>savedToSource: true</code> to that
+save, or call <code>markSavedToSource(labels)</code> after writing its bytes there.
+Copies saved elsewhere need nothing.</p>
 <p>Every reader (<code>loadSlp</code>, <code>readSlp</code>, <code>readSlpLazy</code>, <code>readSlpStreaming</code>, and
 <code>loadSlpMetadata</code> and <code>validateSlpBuffer</code> in the lite build) throws
 <code>SlpFormatError</code> for a file it cannot read:</p>

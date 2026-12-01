@@ -3330,7 +3330,8 @@ declare class Labels {
     categories: Category[];
     previewFrames: PreviewFrame[];
     /**
-     * The signature of `categories` as read from (or last saved to) a file,
+     * The signature of `categories` as read from a file (or as a full save
+     * marked as written to that file recorded it, see `markSavedToSource`),
      * for the in-place save's check that the catalog did not change (see
      * `buildExpectedSidecars`); `undefined` for labels not read from a file.
      * Carried by {@link copy} and {@link extract}.
