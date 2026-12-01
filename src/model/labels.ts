@@ -244,6 +244,23 @@ export class Labels {
    */
   _loadedCategories: string | null | undefined = undefined;
 
+  /**
+   * The linked instances of the labels' source file by `/instances` row, as
+   * read (or as a marked eager save to the source wrote them): the in-place
+   * check refuses when one of them is no longer at its row (moved, replaced
+   * or removed). @internal
+   */
+  _linkedRows: Map<number, object> | undefined = undefined;
+
+  /**
+   * Set when a save of lazy labels with links was marked as written to the
+   * source: the lazy writer copies the store's links, not edits of frames
+   * already read, so what the file's links hold is unknown and the in-place
+   * check refuses until an eager save to the source is marked or the labels
+   * are read again. @internal
+   */
+  _sourceLinksUnknown = false;
+
   // Static ROIs: not tied to any specific frame (e.g., arena boundaries).
   _staticRois: ROI[];
 
@@ -891,6 +908,8 @@ export class Labels {
     this.labeledFrames = this._lazyFrameList.toArray();
     this._lazyFrameList = null;
     this._lazyDataStore = null;
+    // Every frame is read now: the store knows each linked instance's row.
+    if (store?._linkedRows.size) this._linkedRows = new Map(store._linkedRows);
 
     // Resolve deferred instance references on per-frame annotations. Links
     // are `/instances` rows; when the store skipped rows (a 3.0 instance type

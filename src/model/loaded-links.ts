@@ -88,3 +88,38 @@ export function linksChanged(det: Linked & object): boolean {
 export function forgetLinks(det: object): void {
   recorded.delete(det);
 }
+
+/** A detection's link state, as {@link recordLinks} would record it. */
+export type LinkSnapshot = Readonly<LinkState> | null;
+
+/**
+ * A detection's links now (with its row), to record later with
+ * {@link applyLinks}: `null` when it has none.
+ */
+export function snapshotLinks(
+  det: Linked & object,
+  row?: number,
+): LinkSnapshot {
+  const state = stateOf(det);
+  if (row !== undefined) state.row = row;
+  return hasLink(state) ? state : null;
+}
+
+/** Record a snapshot taken by {@link snapshotLinks} (`null` forgets). */
+export function applyLinks(det: object, snapshot: LinkSnapshot): void {
+  if (snapshot) recorded.set(det, { ...snapshot });
+  else recorded.delete(det);
+}
+
+/**
+ * The linked instances of `instances` by the `/instances` row recorded with
+ * their links: which instance the file's links tables point at, row by row.
+ */
+export function linkedRowsOf(instances: Iterable<object>): Map<number, object> {
+  const rows = new Map<number, object>();
+  for (const inst of instances) {
+    const row = recorded.get(inst)?.row;
+    if (row !== undefined) rows.set(row, inst);
+  }
+  return rows;
+}

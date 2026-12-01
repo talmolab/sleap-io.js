@@ -713,7 +713,17 @@ describe("in-place saves after a full save, and instance links", () => {
         slpVersion: "v2",
         savedToSource: true,
       });
-      expect(await check(bytes, labels)).toEqual({ ok: true });
+      const result = await check(bytes, labels);
+      if (lazy) {
+        // A lazy save copies the links of the file read, not the edit: what
+        // the file holds is unknown, so the check refuses.
+        expect(result.ok).toBe(false);
+        expect((result as { reason: string }).reason).toContain(
+          "last saved from lazy labels",
+        );
+      } else {
+        expect(result).toEqual({ ok: true });
+      }
     });
   }
 
@@ -1045,6 +1055,212 @@ describe("in-place saves after a copy was saved elsewhere", () => {
         false,
       ]);
     }
+  });
+});
+
+describe("in-place saves: failed saves, lazy saves to the source, replaced instances", () => {
+  function consumerOnDisk(labels: Labels) {
+    const {
+      categories: _c,
+      loadedCategories: _l,
+      linksChanged: _k,
+      hasInstanceLinks: _h,
+      linksUnknown: _u,
+      ...rest
+    } = buildExpectedSidecars(labels);
+    return rest;
+  }
+
+  /** The consumer-order in-place check (update first) against `bytes`. */
+  async function check(bytes: Uint8Array, labels: Labels) {
+    await ready;
+    const dir = mkdtempSync(join(tmpdir(), "inplace3-"));
+    const file = join(dir, "source.slp");
+    writeFileSync(file, bytes);
+    try {
+      const h5 = new H5File(file, "r");
+      try {
+        const update = buildLabelTableUpdate(labels);
+        return checkInPlaceWritable(update, onDiskTablesFromFile(h5), {
+          onDisk: consumerOnDisk(labels),
+          expected: buildExpectedSidecars(labels),
+        });
+      } finally {
+        h5.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  const linkedFile = () =>
+    saveSlpToBytes(labelsWithCatalog(), { slpVersion: "v2" });
+  const frame0 = (l: Labels) => l.frameAt(0) as LabeledFrame;
+  const missing = join(tmpdir(), "no-such-dir-sleap-io-js", "x.slp");
+
+  const FAILING_SAVES: Record<string, (l: Labels) => Promise<unknown>> = {
+    saveSlp: (l) => saveSlp(l, missing, { savedToSource: true }),
+    saveSlpSet: (l) => {
+      const set = new LabelsSet();
+      set.set(missing, l);
+      return saveSlpSet(set, { savedToSource: true });
+    },
+  };
+
+  for (const [name, save] of Object.entries(FAILING_SAVES)) {
+    for (const lazy of [false, true]) {
+      it(`a ${name} to the source that fails records nothing (${lazy ? "lazy" : "eager"})`, async () => {
+        const original = await linkedFile();
+        const labels = await loadSlp(original, { openVideos: false, lazy });
+        frame0(labels).instances[0].category = "plain";
+        await expect(save(labels)).rejects.toThrow();
+        frame0(labels).instances[1].points[0].xy = [9, 9];
+        expect((await check(original, labels)).ok).toBe(false);
+      });
+    }
+  }
+
+  const LAZY_SOURCE_SAVES: Record<string, (l: Labels) => Promise<Uint8Array>> =
+    {
+      saveSlpToBytes: (l) =>
+        saveSlpToBytes(l, { slpVersion: "v2", savedToSource: true }),
+      saveSlpStructureToBytes: (l) =>
+        saveSlpStructureToBytes(l, { slpVersion: "v2", savedToSource: true }),
+      saveSlp: async (l) => {
+        const dir = mkdtempSync(join(tmpdir(), "lazy-source-"));
+        try {
+          const path = join(dir, "s.slp");
+          await saveSlp(l, path, { slpVersion: "v2", savedToSource: true });
+          return new Uint8Array(readFileSync(path));
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      },
+      saveSlpSet: async (l) => {
+        const dir = mkdtempSync(join(tmpdir(), "lazy-source-set-"));
+        try {
+          const path = join(dir, "s.slp");
+          const set = new LabelsSet();
+          set.set(path, l);
+          await saveSlpSet(set, { slpVersion: "v2", savedToSource: true });
+          return new Uint8Array(readFileSync(path));
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      },
+      markSavedToSource: async (l) => {
+        const bytes = await saveSlpToBytes(l, { slpVersion: "v2" });
+        markSavedToSource(l);
+        return bytes;
+      },
+    };
+
+  for (const [name, save] of Object.entries(LAZY_SOURCE_SAVES)) {
+    it(`lazy labels with links saved to the source by ${name} stay refused`, async () => {
+      const labels = await loadSlp(await linkedFile(), {
+        openVideos: false,
+        lazy: true,
+      });
+      frame0(labels).instances[0].category = "plain";
+      frame0(labels).instances[1].identity = new Identity({ name: "x" });
+      const bytes = await save(labels);
+      frame0(labels).instances[0].points[0].xy = [9, 9];
+      expect((await check(bytes, labels)).ok).toBe(false);
+    });
+  }
+
+  it("lazy labels with links marked, then two instances swapped, stay refused", async () => {
+    const labels = await loadSlp(await linkedFile(), {
+      openVideos: false,
+      lazy: true,
+    });
+    const bytes = await saveSlpToBytes(labels, { slpVersion: "v2" });
+    markSavedToSource(labels);
+    frame0(labels).instances.reverse();
+    expect((await check(bytes, labels)).ok).toBe(false);
+  });
+
+  it("plain lazy labels saved to the source keep the fast path", async () => {
+    const video = new Video({ filename: "plain.mp4" });
+    const plain = new Labels({
+      labeledFrames: [
+        new LabeledFrame({
+          video,
+          frameIdx: 0,
+          instances: [
+            Instance.fromArray(
+              [
+                [1, 2],
+                [3, 4],
+              ],
+              SKELETON,
+            ),
+          ],
+        }),
+      ],
+      videos: [video],
+      skeletons: [SKELETON],
+    });
+    const labels = await loadSlp(
+      await saveSlpToBytes(plain, { slpVersion: "v2" }),
+      { openVideos: false, lazy: true },
+    );
+    const bytes = await saveSlpToBytes(labels, {
+      slpVersion: "v2",
+      savedToSource: true,
+    });
+    expect(await check(bytes, labels)).toEqual({ ok: true });
+  });
+
+  for (const lazy of [false, true]) {
+    it(`replacing a linked instance refuses (${lazy ? "lazy" : "eager"})`, async () => {
+      const original = await linkedFile();
+      const labels = await loadSlp(original, { openVideos: false, lazy });
+      const frame = frame0(labels);
+      // Instance 1 has the category "juvenile"; the new one has none.
+      frame.instances[1] = Instance.fromArray(
+        [
+          [5, 6],
+          [7, 8],
+        ],
+        labels.skeletons[0],
+      );
+      expect((await check(original, labels)).ok).toBe(false);
+    });
+  }
+
+  it("removing a linked instance and adding one elsewhere refuses (same count)", async () => {
+    const labels = labelsWithCatalog();
+    labels.labeledFrames.push(
+      new LabeledFrame({
+        video: labels.videos[0],
+        frameIdx: 5,
+        instances: [
+          Instance.fromArray(
+            [
+              [1, 1],
+              [2, 2],
+            ],
+            SKELETON,
+          ),
+        ],
+      }),
+    );
+    const original = await saveSlpToBytes(labels, { slpVersion: "v2" });
+    const back = await loadSlp(original, { openVideos: false });
+    // Remove the linked "juvenile" instance (the last of frame 0) and add a
+    // plain one to the last frame: the count is unchanged.
+    back.labeledFrames[0].instances.pop();
+    back.labeledFrames[1].instances.push(
+      Instance.fromArray(
+        [
+          [3, 3],
+          [4, 4],
+        ],
+        back.skeletons[0],
+      ),
+    );
+    expect((await check(original, back)).ok).toBe(false);
   });
 });
 

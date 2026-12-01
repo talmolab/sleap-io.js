@@ -149,6 +149,12 @@ export class LazyDataStore {
    */
   rawLegacyPoints = false;
 
+  /**
+   * The linked instances materialized so far, by `/instances` row (see
+   * `Labels._linkedRows`). @internal
+   */
+  _linkedRows = new Map<number, object>();
+
   /** Identity catalog for resolving per-instance identity links (SLP 2.5). @internal */
   identities?: Identity[];
   /** owner_id (global instance_id) → [identity_idx, score|null], OWNER_INSTANCE. @internal */
@@ -368,7 +374,10 @@ export class LazyDataStore {
       const catEmb = this._instanceCategoryEmbeddings?.get(instIdx);
       if (catEmb) instance.categoryEmbedding = catEmb;
       // The links as read, for the in-place save's check.
-      if (link || catLink) recordLinks(instance, instIdx);
+      if (link || catLink) {
+        recordLinks(instance, instIdx);
+        this._linkedRows.set(instIdx, instance);
+      }
 
       instanceById.set(instIdx, instance);
       this._instanceRow.set(instance, instIdx);

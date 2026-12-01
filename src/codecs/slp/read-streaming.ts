@@ -140,7 +140,7 @@ import {
   RecordingSession,
 } from "../../model/camera.js";
 import { Identity } from "../../model/identity.js";
-import { recordLinks } from "../../model/loaded-links.js";
+import { linkedRowsOf, recordLinks } from "../../model/loaded-links.js";
 import type { Category } from "../../model/category.js";
 import {
   categoriesFromCatalog,
@@ -1001,6 +1001,9 @@ export async function readFromStreamingFile(
     previewFrames,
   });
   labels._loadedCategories = categoryCatalogSignature(labels.categories);
+  labels._linkedRows = linkedRowsOf(
+    labels.labeledFrames.flatMap((f) => f.instances),
+  );
   labels.sourceFormat = format3?.sourceFormat ?? null;
   labels._rawLegacyPoints = loadedRawLegacyPoints(formatId, legacy);
   labels._sourceFormatId = formatId;
