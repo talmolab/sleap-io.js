@@ -989,20 +989,35 @@ but no per-detection category links.
   other JSON values (numbers, booleans, objects, `null`) reads them back as
   their JSON text (`true` becomes `"true"`, where Python's `str()` would give
   `"True"`).
-- An in-place save refuses when `labels.categories` changed, so the whole
-  file is saved instead. Build the `expected` side of `checkInPlaceWritable`
-  with `buildExpectedSidecars(labels)`; the `onDisk` side may give
-  `categories` (from `buildExpectedSidecars` of the labels as loaded), and
-  when it doesn't, the check uses the catalog the labels were read with (or
-  last saved). Labels not read from a file that have a catalog refuse, since
-  the file's catalog is unknown. It also refuses when an instance's
-  category or identity (or their scores) changed since it was read or last
-  saved, since an in-place save does not rewrite `/categories/links` or
-  `/identity/links`. Every full save of the labels (`saveSlp`,
-  `saveSlpToBytes`, `saveSlpSet`, a streaming writer opened with the labels)
-  records the catalog and links it wrote, so the fast path comes back after
-  it. Categories of boxes, centroids, masks and ROIs are not checked (no
-  annotation edit is).
+- **In-place saves.** An in-place save rewrites only the label tables, so
+  it can't write `/categories`, `/categories/links` or `/identity/links`.
+  `checkInPlaceWritable` therefore refuses (the caller does a full save)
+  when, compared with the file the labels were read from:
+  - the catalog changed (compared with the on-disk side's `categories` when
+    the caller gives them, otherwise with the catalog recorded when the labels
+    were read; labels not read from a file that have a catalog refuse);
+  - an instance's category or identity, or their scores, changed;
+  - instances were added or removed while any instance is linked, or (eager
+    labels) a linked instance moved to another row. Any add or remove in a
+    linked file takes the full-save path, also a harmless append after the
+    last linked instance;
+  - the labels are lazy and have links (rows can't be checked without reading
+    every frame): call `buildLabelTableUpdate`, which materializes them,
+    before `buildExpectedSidecars`, and the check is exact.
+
+  The record is what the labels were read with. Saving copies elsewhere
+  (drafts, exports, packages) changes nothing. After a full save **to the
+  file the labels were read from**, record it, or the next in-place save of
+  an edit is refused (a speed cost, never a data loss):
+  pass `savedToSource: true` to that save (`saveSlp`, `saveSlpToBytes`,
+  `saveSlpStructureToBytes`, `saveSlpSet`, `openSlpWriter`), or call
+  `markSavedToSource(labels)` right after writing its bytes to the source
+  path, before any further edit. A 2.x streaming writer writes no links:
+  pass `savedToSource` to `openSlpWriter`, which records that.
+  Build the `expected` side with `buildExpectedSidecars(labels)`. Categories
+  of boxes, centroids, masks and ROIs are not checked (no annotation edit is).
+  `buildLabelTableUpdate` materializes lazy labels in either layout, so an
+  in-place save of lazy labels costs what an eager one does.
 
 ```ts
 import { Category } from "@talmolab/sleap-io.js";

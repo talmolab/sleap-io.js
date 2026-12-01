@@ -50,6 +50,7 @@ import {
   categoryCatalogSignature,
 } from "./category-catalog.js";
 import {
+  forgetLinks,
   linkedRowMoved,
   linksChanged,
   recordLinks,
@@ -165,6 +166,15 @@ export class ExportCancelled extends Error {
 }
 
 export type SlpWriteOptions = {
+  /**
+   * Set when these bytes become the file the labels were read from (the file
+   * a later in-place save patches): the save then records the category
+   * catalog and the instances' links it wrote, which the in-place check
+   * compares with. Leave it unset for copies (drafts, exports, packages):
+   * they record nothing, so an edit stays refused in place until a full save
+   * to the source is marked (or {@link markSavedToSource} is called).
+   */
+  savedToSource?: boolean;
   embed?: EmbedOption;
   restoreOriginalVideos?: boolean;
   /**
@@ -1098,38 +1108,58 @@ function editableInstances(
 }
 
 /**
- * Record what a full save of `labels` just wrote, as every full save of a
- * `Labels` does through this one function (`saveSlpToBytes` and
- * `saveSlpStructureToBytes`, so `writeSlp`, `saveSlp` and `saveSlpSet`; and a
- * streaming writer opened with the labels as its header, on `close` and
- * `writeToSink`):
- *
- * - the layout: the next `"auto"` save keeps it, and `Labels.sourceFormatId`
- *   reports it. A save in format 3.0 also ends the mark of labels loaded raw
- *   from a file older than 3.0 (`Labels._rawLegacyPoints`): their hidden
- *   coordinates are occluded estimates from then on, as in Python sleap-io;
- * - the category catalog and, when the save wrote them (`wroteLinks`), the
- *   instances' identity and category links: what a later in-place save
- *   compares with (see {@link buildExpectedSidecars}).
+ * Record, as the state of the labels' source file, the category catalog and
+ * (when the save wrote them, `wroteLinks`) the instances' identity and
+ * category links: what a later in-place save compares with (see
+ * {@link buildExpectedSidecars}). Only for a save that became the source
+ * file: `savedToSource` on a save, or {@link markSavedToSource}.
  */
-function rememberSavedLayout(
-  labels: Labels,
-  layout: SlpLayout,
-  wroteLinks = true,
-): void {
+function recordSourceState(labels: Labels, wroteLinks: boolean): void {
   labels._loadedCategories = categoryCatalogSignature(labels.categories);
-  if (wroteLinks) {
-    if (labels._lazyFrameList) {
-      for (const inst of editableInstances(labels)) recordLinks(inst);
-    } else {
-      // Eager labels are written frame by frame, instance by instance: the
-      // running index is each instance's /instances row.
-      let row = 0;
-      for (const frame of labels.labeledFrames) {
-        for (const inst of frame.instances) recordLinks(inst, row++);
-      }
+  if (labels._lazyFrameList) {
+    for (const inst of editableInstances(labels)) {
+      if (wroteLinks) recordLinks(inst);
+      else forgetLinks(inst);
+    }
+    return;
+  }
+  // Eager labels are written frame by frame, instance by instance: the
+  // running index is each instance's /instances row.
+  let row = 0;
+  for (const frame of labels.labeledFrames) {
+    for (const inst of frame.instances) {
+      if (wroteLinks) recordLinks(inst, row);
+      else forgetLinks(inst);
+      row += 1;
     }
   }
+}
+
+/**
+ * Mark the last full save of `labels` as written to the file they were read
+ * from, the file a later in-place save patches: records the category catalog
+ * and the instances' links as they are now, which the in-place check
+ * (`checkInPlaceWritable` with {@link buildExpectedSidecars}) compares with.
+ *
+ * Call it after writing the bytes of a full save (`saveSlpToBytes`,
+ * `saveSlpStructureToBytes` plus the embedded frames, ...) to the source
+ * path, before any further edit, or pass `savedToSource: true` to the save
+ * instead. Saving copies elsewhere needs nothing. For a 2.x streaming writer,
+ * which writes no links, pass `savedToSource` to `openSlpWriter` instead.
+ */
+export function markSavedToSource(labels: Labels): void {
+  recordSourceState(labels, true);
+}
+
+/**
+ * Remember the layout labels were just saved in, as every full save of a
+ * `Labels` does: the next `"auto"` save keeps it, and
+ * `Labels.sourceFormatId` reports it. A save in format 3.0 also ends the
+ * mark of labels loaded raw from a file older than 3.0
+ * (`Labels._rawLegacyPoints`): their hidden coordinates are occluded
+ * estimates from then on, as in Python sleap-io.
+ */
+function rememberSavedLayout(labels: Labels, layout: SlpLayout): void {
   labels._slpLayout = layout;
   if (layout === "v3") {
     labels._sourceFormatId = SLP_FORMAT3_ID;
@@ -2128,6 +2158,15 @@ export class SlpStreamWriter {
   };
   /** The header labels, which remember the layout once the file is done. */
   private headerLabels: Labels | null = null;
+  /** Set by `openSlpWriter`'s `savedToSource`. @internal */
+  _savedToSource = false;
+
+  /** What a finished save of the header labels records (see rememberSavedLayout). */
+  private rememberSave(labels: Labels): void {
+    rememberSavedLayout(labels, this.layout);
+    // The 2.x streaming writer writes no per-detection links.
+    if (this._savedToSource) recordSourceState(labels, this.layout === "v3");
+  }
   /** The identity catalog written in the header. */
   private identities: Identity[] = [];
   private categories: Category[] = [];
@@ -3054,10 +3093,7 @@ export class SlpStreamWriter {
     const fs = getH5FileSystem(this.module);
     const bytes = fs.readFile!(this.memPath);
     fs.unlink!(this.memPath);
-    // The 2.x streaming writer writes no per-detection links.
-    if (this.headerLabels) {
-      rememberSavedLayout(this.headerLabels, this.layout, this.layout === "v3");
-    }
+    if (this.headerLabels) this.rememberSave(this.headerLabels);
     return bytes;
   }
 
@@ -3111,13 +3147,7 @@ export class SlpStreamWriter {
         }
       }
       if (sink.close) await sink.close();
-      if (this.headerLabels) {
-        rememberSavedLayout(
-          this.headerLabels,
-          this.layout,
-          this.layout === "v3",
-        );
-      }
+      if (this.headerLabels) this.rememberSave(this.headerLabels);
     } finally {
       fs.unlink!(this.memPath);
     }
@@ -3165,7 +3195,14 @@ export class SlpStreamWriter {
  */
 export async function openSlpWriter(
   header: SlpWriteHeader,
-  options?: { slpVersion?: SlpVersion },
+  options?: {
+    slpVersion?: SlpVersion;
+    /**
+     * With `Labels` as the header: the file this writer produces becomes the
+     * file the labels were read from (see `SlpWriteOptions.savedToSource`).
+     */
+    savedToSource?: boolean;
+  },
 ): Promise<SlpStreamWriter> {
   const sourceFormat = (header as { sourceFormat?: SlpSourceFormat | null })
     .sourceFormat;
@@ -3239,7 +3276,7 @@ export async function openSlpWriter(
       for (const table of ["frames", "instances", "points", "pred_points"]) {
         createAppendableColumnTable(file, table);
       }
-      return new SlpStreamWriter(
+      const writer = new SlpStreamWriter(
         module,
         file,
         memPath,
@@ -3254,6 +3291,8 @@ export async function openSlpWriter(
         layout,
         headerLabels,
       );
+      writer._savedToSource = options?.savedToSource ?? false;
+      return writer;
     }
 
     // dtype chars matter: h5wasm keys off the type CHAR and IGNORES the trailing
@@ -3300,7 +3339,7 @@ export async function openSlpWriter(
     throw e;
   }
 
-  return new SlpStreamWriter(
+  const writer = new SlpStreamWriter(
     module,
     file,
     memPath,
@@ -3314,6 +3353,8 @@ export async function openSlpWriter(
     layout,
     headerLabels,
   );
+  writer._savedToSource = options?.savedToSource ?? false;
+  return writer;
 }
 
 /**
@@ -3535,9 +3576,11 @@ async function writeSlpBytes(
     includeEmbeddedData,
     imageFormat,
   });
-  // The next "auto" save keeps the layout; a later in-place save compares
-  // with the catalog and links just written.
+  // The next "auto" save keeps the layout. A save that became the labels'
+  // source file also records the catalog and links it wrote, which a later
+  // in-place save compares with; a copy records nothing.
   rememberSavedLayout(labels, layout);
+  if (options?.savedToSource) recordSourceState(labels, true);
   return bytes;
 }
 
@@ -5871,11 +5914,11 @@ export function buildLabelTableUpdate(
     slpVersion?: SlpVersion;
   },
 ): LabelTableUpdate {
+  refuseViewOnly(labels);
   // Every row goes into the update: lazy labels hold theirs in the store,
   // so a 2.x update of unmaterialized labels would have none and empty the
-  // file's tables (a 3.0 update materializes too, below).
+  // file's tables. Materializing costs what an eager update costs.
   if (labels.isLazy) labels.materialize();
-  refuseViewOnly(labels);
   const layout = resolveSlpVersion(labels, checkSlpVersion(opts?.slpVersion), {
     warn: false,
   });
@@ -6182,7 +6225,7 @@ export function onDiskTablesFromFile(file: any): OnDiskTables {
  * The instances' identity and category links (`/identity/links`,
  * `/categories/links`) are covered by `linksChanged` on the expected side: an
  * instance whose category, identity or their scores differ from what was read
- * or last saved (see model/loaded-links.ts) refuses.
+ * or last marked saved to the source (see model/loaded-links.ts) refuses.
  *
  * NOT covered here (the in-place path is only safe for edits that leave these
  * unchanged; the caller must guarantee it, and the app's post-write verify is the
@@ -6206,7 +6249,8 @@ export interface OnDiskSidecars {
   categories?: string | null;
   /**
    * Set by {@link buildExpectedSidecars} on the expected side: the catalog
-   * as the labels read it from (or last saved it to) a file. Used when the
+   * as the labels read it from their file (or as a full save marked as
+   * written to it recorded it, see {@link markSavedToSource}). Used when the
    * on-disk side gives no `categories`.
    */
   loadedCategories?: string | null;
@@ -6268,7 +6312,10 @@ function instanceLinksChanged(labels: Labels): {
       if (inst.category || inst.identity) linked = true;
       if (linksChanged(inst)) return { changed: true, linked: true };
     }
-    return { changed: false, linked };
+    // Rows of lazy labels can't be checked without reading every frame, so
+    // lazy labels with links count as changed: build the update first
+    // (`buildLabelTableUpdate` materializes them), then the sidecars.
+    return { changed: linked, linked };
   }
   // Eager labels: also whether a linked instance moved to another row (the
   // links tables index rows), counting rows in the order the writers do.

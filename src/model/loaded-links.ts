@@ -1,7 +1,8 @@
 /**
  * The per-instance identity and category links (`/identity/links`,
- * `/categories/links`) as an instance was read from (or last saved to) a
- * file, so an in-place save, which cannot rewrite those tables, can tell
+ * `/categories/links`) as an instance was read from a file (or as a full
+ * save marked as written to that file recorded them, see
+ * `markSavedToSource`), so an in-place save, which cannot rewrite those tables, can tell
  * whether one changed (see `buildExpectedSidecars` in codecs/slp/write.ts).
  *
  * Only instances that have a link are recorded, so reading costs nothing for
@@ -43,7 +44,7 @@ const hasLink = (s: LinkState) => s.category !== null || s.identity !== null;
 
 /**
  * Record a detection's links as they are on disk now (after a read or a
- * full save). A detection without a link is not recorded.
+ * full save to the source). A detection without a link is not recorded.
  */
 export function recordLinks(det: Linked & object, row?: number): void {
   const state = stateOf(det);
@@ -78,4 +79,12 @@ export function linksChanged(det: Linked & object): boolean {
     !same(now.categoryScore, was.categoryScore) ||
     !same(now.identityScore, was.identityScore)
   );
+}
+
+/**
+ * Forget a detection's recorded links: the file holds none for it (a save to
+ * the source that wrote no links).
+ */
+export function forgetLinks(det: object): void {
+  recorded.delete(det);
 }
