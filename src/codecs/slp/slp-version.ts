@@ -87,5 +87,19 @@ export function checkSlpVersion(value: unknown): SlpVersion {
   return value;
 }
 
+/**
+ * Check a concrete `SlpLayout` value (`"v2"` or `"v3"`).
+ *
+ * @throws {TypeError} If it is not `"v2"` or `"v3"`.
+ */
+export function checkSlpLayout(value: unknown): SlpLayout {
+  if (value !== "v2" && value !== "v3") {
+    throw new TypeError(
+      `layout must be "v2" or "v3", got ${JSON.stringify(value)}.`,
+    );
+  }
+  return value;
+}
+
 /** The `format_id` of format 3.0, the layout of groups of columns. */
 export const SLP_FORMAT3_ID = 3.0;

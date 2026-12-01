@@ -408,8 +408,9 @@ Labels read raw can be cleaned later, in memory, with
 `labels.cleanLegacyPoints()` (or `cleanLegacyPoints("unlabeled")`), which
 returns the number of points changed, as Python's `Labels.clean_legacy_points`.
 It does nothing unless `labels.sourceFormatId`, the `format_id` of the file
-the labels came from (or were last saved to), is below 3.0. For lazy labels it
-cleans the store's tables, so frames read before keep their points.
+the labels came from (or were last saved to as their source), is below 3.0.
+For lazy labels it cleans both the store's tables and any frames already read
+from them (cached and supplementary frames).
 
 ### Format 3.0 files, and formats this version cannot read
 
@@ -477,8 +478,9 @@ writer's `appendStore` and `appendFrames`), `saveSlpMergedFromStores`,
 Any other value throws a `TypeError` before anything is written. With
 `"auto"`, a save writes format 3.0 when:
 
-1. the labels were last saved in format 3.0 (labels remember the layout they
-   were saved in, so the next default save keeps it);
+1. the labels were last saved to their source (`savedToSource: true` or
+   `markSavedToSource`) in format 3.0 (labels remember the layout they were
+   saved to their source in, so the next default save keeps it);
 2. otherwise, for labels loaded from a 3.0 file with `format3: "edit"` (below),
    never: that choice saves the 2.x layout;
 3. the format 3.0 defaults are on: `setV3Defaults(true)` for the process, or,
@@ -488,8 +490,8 @@ Any other value throws a `TypeError` before anything is written. With
 4. the labels, or any of their records, were loaded from a 3.0 file without
    `format3: "edit"`, so a file never changes layout silently. Copies,
    extracts, materialized lazy labels and records moved into other labels keep
-   this. Labels since saved in the 2.x layout no longer count as loaded from
-   3.0;
+   this. Labels since saved to their source in the 2.x layout no longer count
+   as loaded from 3.0;
 5. the labels hold something only format 3.0 can store: points marked as not
    labelled, occluded estimates (hidden points with coordinates, see below),
    metadata on instances, frames or bounding boxes, or unknown columns kept
@@ -505,23 +507,30 @@ sleap-io, a hidden point with coordinates counts as content only format 3.0
 keeps, with one exception: labels loaded from a file older than 3.0 with
 `cleanLegacyPoints: false` hold that file's stale positions, and a save keeps
 the 2.x layout for them (also after `copy()`, `extract()` and
-`materialize()`, until they are saved once in format 3.0; a 2.x save keeps
-it). The exception belongs to the labels, not to points: every hidden
-coordinate in them counts as stale, also one set after loading, and labels
-merged into them stay exempt, and labels with no frames take the exception
-on when raw legacy labels are merged into them; new labels built from their
-frames, and labels with frames they are merged into, are not exempt. An explicit
-`slpVersion: "v2"` writes the coordinates and warns that a default load
-clears them; it does not refuse. Labels with no frames that raw legacy labels
-are merged into take on their exception (and `sourceFormatId`), as in
-Python, also when they were themselves read from a 3.0 file and emptied
-(they then count as read from the old file); estimates merged into them
-later count as stale positions too.
+`materialize()`, until they are cleaned with `cleanLegacyPoints()` or saved to
+their source in format 3.0; a 2.x save keeps it). The exception belongs to the
+labels, not to points: every hidden coordinate in them counts as stale, also
+one set after loading, and labels merged into them stay exempt, and labels with
+no frames take the exception on when raw legacy labels are merged into them;
+new labels built from their frames, and labels with frames they are merged
+into, are not exempt. An explicit `slpVersion: "v2"` writes the coordinates
+and warns that a default load clears them; it does not refuse. Labels with no
+frames that raw legacy labels are merged into take on their exception (and
+`sourceFormatId`), as in Python, also when they were themselves read from a 3.0
+file and emptied (they then count as read from the old file); estimates merged
+into them later count as stale positions too.
 
-A save remembers the layout it wrote, whatever its target: after
-`saveSlp(labels, "share.slp", { slpVersion: "v2" })`, the next default save of
-the same labels, to any file, writes the 2.x layout unless the labels hold
-what only format 3.0 can store. Pass `slpVersion` again to choose.
+Only a save marked as written to the labels' source (`savedToSource: true`, or
+`markSavedToSource(labels, { layout })` after writing bytes to disk) remembers
+the layout it wrote, updates `sourceFormatId`, or clears the raw-legacy
+exemption. Copies, autosave drafts, and exports (where `savedToSource` is
+unset) leave `labels` untouched: writing a background draft or a 2.x copy
+(`saveSlpToBytes(labels, { slpVersion: "v2" })`) does not alter what a later
+default save writes. After a source save in a chosen layout — for example
+`saveSlp(labels, sourcePath, { slpVersion: "v2", savedToSource: true })` or
+`markSavedToSource(labels, { layout: "v2" })` — the next default save writes
+the 2.x layout unless the labels hold what only format 3.0 can store. Pass
+`slpVersion` again to choose.
 
 ```ts
 import { saveSlp, resolveSlpVersion, setV3Defaults } from "@talmolab/sleap-io.js";
@@ -747,8 +756,11 @@ An in-place save can't write the category catalog or the identity and
 category links, so the check refuses edits of them (see "Category catalog"
 in the API docs). It compares with what the labels were read with; after a
 full save to the file they were read from, pass `savedToSource: true` to that
-save, or call `markSavedToSource(labels)` after writing its bytes there.
-Copies saved elsewhere need nothing.
+save, or call `markSavedToSource(labels)` (passing `{ layout }` if the save
+used an explicit `slpVersion` that may differ from `"auto"`) after writing its
+bytes there — which updates both the remembered layout/`sourceFormatId` and the
+recorded catalog/links. Copies saved elsewhere need nothing and leave `labels`
+unchanged.
 
 Every reader (`loadSlp`, `readSlp`, `readSlpLazy`, `readSlpStreaming`, and
 `loadSlpMetadata` and `validateSlpBuffer` in the lite build) throws

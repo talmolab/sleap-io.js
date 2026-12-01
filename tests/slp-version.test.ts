@@ -48,6 +48,7 @@ import {
   buildExpectedSidecars,
   buildLabelTableUpdate,
   checkInPlaceWritable,
+  markSavedToSource,
   onDiskTablesFromFile,
   openSlpWriter,
   resolveSlpVersion,
@@ -709,24 +710,194 @@ describe('the "auto" rule', () => {
     ).toBeInstanceOf(SlpFormat3ChoiceError);
   });
 
-  it("remembers the layout last written", async () => {
-    // Labels built in memory, saved in format 3.0, stay in format 3.0.
+  it("remembers the layout last written to the source, and leaves copies unchanged", async () => {
+    // Labels built in memory: a copy in format 3.0 leaves layout state alone;
+    // saving to the source in format 3.0 makes future "auto" saves stay in 3.0.
     const mine = built();
     expect(resolveSlpVersion(mine)).toBe("v2");
-    await saveSlpToBytes(mine, { slpVersion: "v3" });
+    expect(
+      await layoutOf(await saveSlpToBytes(mine, { slpVersion: "v3" })),
+    ).toBe("v3");
+    expect(mine._slpLayout).toBeNull();
+    expect(mine.sourceFormatId).toBeNull();
+    expect(resolveSlpVersion(mine)).toBe("v2");
+    await saveSlpToBytes(mine, { slpVersion: "v3", savedToSource: true });
+    expect(mine._slpLayout).toBe("v3");
+    expect(mine.sourceFormatId).toBe(3);
     expect(await layoutOf(await saveSlpToBytes(mine))).toBe("v3");
-    // A format 3.0 file saved in the 2.x layout stays in it.
+
+    // A format 3.0 file saved to the source in the 2.x layout stays in it.
     const pose = await readSlp(slpPath(POSE), { openVideos: false });
-    await saveSlpToBytes(pose, { slpVersion: "v2" });
+    await saveSlpToBytes(pose, { slpVersion: "v2", savedToSource: true });
+    expect(pose._slpLayout).toBe("v2");
+    expect(pose.sourceFormatId).toBeNull();
     expect(await layoutOf(await saveSlpToBytes(pose))).toBe("v2");
+
     // ...unless it holds what only format 3.0 can store: then it warns.
     const meta = await readSlp(slpPath(META), KEEP);
-    await saveSlpToBytes(meta, { slpVersion: "v2", unlabeledAs: "absent" });
+    await saveSlpToBytes(meta, {
+      slpVersion: "v2",
+      unlabeledAs: "absent",
+      savedToSource: true,
+    });
     warn.mockClear();
     expect(await layoutOf(await saveSlpToBytes(meta))).toBe("v3");
     const message = layoutWarnings()[0];
     expect(message).toContain("2 point(s) marked as not labelled");
     expect(message).toContain("unknown columns kept from a newer file");
+  });
+
+  it("non-source 2.x copies never downgrade a format 3.0 keep project", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "sleap-io-js-copy-v2-"));
+    // Both POSE (no v3-only pose content: would silently downgrade if
+    // _slpLayout were mutated to "v2") and META (with unlabeledAs: "absent").
+    for (const [fixture, readOpts] of [
+      [POSE, { openVideos: false }],
+      [META, KEEP],
+    ] as const) {
+      const labels = await readSlp(slpPath(fixture), readOpts);
+      expect(labels._slpLayout).toBeNull();
+      expect(labels.sourceFormatId).toBe(3);
+
+      // Every writer without savedToSource writes 2.x bytes but mutates nothing.
+      expect(
+        await layoutOf(
+          await saveSlpToBytes(labels, {
+            slpVersion: "v2",
+            unlabeledAs: "absent",
+          }),
+        ),
+      ).toBe("v2");
+      expect(
+        await layoutOf(
+          await saveSlpStructureToBytes(labels, {
+            slpVersion: "v2",
+            unlabeledAs: "absent",
+          }),
+        ),
+      ).toBe("v2");
+      const copyFile = path.join(dir, `copy-${fixture}`);
+      await saveSlp(labels, copyFile, {
+        slpVersion: "v2",
+        unlabeledAs: "absent",
+      });
+      expect(await layoutOf(copyFile)).toBe("v2");
+      const set = new LabelsSet();
+      const setFile = path.join(dir, `set-${fixture}`);
+      set.set(setFile, labels);
+      await saveSlpSet(set, { slpVersion: "v2", unlabeledAs: "absent" });
+      expect(await layoutOf(setFile)).toBe("v2");
+
+      expect(labels._slpLayout).toBeNull();
+      expect(labels.sourceFormatId).toBe(3);
+
+      // Subsequent default ("auto") save still writes format 3.0 without warning.
+      warn.mockClear();
+      expect(resolveSlpVersion(labels, "auto", { warn: false })).toBe("v3");
+      expect(await layoutOf(await saveSlpToBytes(labels))).toBe("v3");
+      expect(layoutWarnings()).toEqual([]);
+    }
+  });
+
+  it("markSavedToSource updates remembered layout (auto or explicit) and validates options", async () => {
+    // 1. Default auto-resolved layout: 2.x labels with unlabeled point saved in
+    //    format 3.0 -> markSavedToSource(labels) records "v3" without warning.
+    const labels = await readSlp(slpPath(V2), { openVideos: false });
+    expect(labels._slpLayout).toBeNull();
+    expect(labels.sourceFormatId).toBeLessThan(3);
+    labels.labeledFrames[0].instances[0].points[0].visible = false;
+    labels.labeledFrames[0].instances[0].points[0].labeled = false;
+    // Background structure draft mutates nothing.
+    await saveSlpStructureToBytes(labels, { embed: false, preview: false });
+    expect(labels._slpLayout).toBeNull();
+    expect(labels.sourceFormatId).toBeLessThan(3);
+    // Full save + markSavedToSource updates layout silently.
+    const v3Bytes = await saveSlpToBytes(labels);
+    expect(await layoutOf(v3Bytes)).toBe("v3");
+    warn.mockClear();
+    markSavedToSource(labels);
+    expect(warnings()).toEqual([]);
+    expect(labels._slpLayout).toBe("v3");
+    expect(labels.sourceFormatId).toBe(3);
+    // Even after removing the unlabeled point, "auto" stays format 3.0.
+    labels.labeledFrames[0].instances[0].points[0].labeled = true;
+    labels.labeledFrames[0].instances[0].points[0].visible = true;
+    expect(resolveSlpVersion(labels, "auto", { warn: false })).toBe("v3");
+
+    // 2. Explicit layout override: format 3.0 keep project downgraded to 2.x.
+    const pose = await readSlp(slpPath(POSE), { openVideos: false });
+    await saveSlpToBytes(pose, { slpVersion: "v2" });
+    expect(pose._slpLayout).toBeNull();
+    markSavedToSource(pose, { layout: "v2" });
+    expect(pose._slpLayout).toBe("v2");
+    expect(pose.sourceFormatId).toBeNull();
+    expect(resolveSlpVersion(pose, "auto", { warn: false })).toBe("v2");
+
+    // 3. Explicit layout override: plain 2.x project upgraded to 3.0.
+    const plain = built();
+    await saveSlpToBytes(plain, { slpVersion: "v3" });
+    expect(plain._slpLayout).toBeNull();
+    markSavedToSource(plain, { layout: "v3" });
+    expect(plain._slpLayout).toBe("v3");
+    expect(plain.sourceFormatId).toBe(3);
+    expect(resolveSlpVersion(plain, "auto", { warn: false })).toBe("v3");
+
+    // 4. Invalid layout throws TypeError before mutating anything.
+    const untouched = await readSlp(slpPath(V2), { openVideos: false });
+    const prevFormatId = untouched.sourceFormatId;
+    for (const bad of ["auto", "v4", "", null, 3] as unknown[]) {
+      expect(() =>
+        markSavedToSource(untouched, { layout: bad as never }),
+      ).toThrow(TypeError);
+    }
+    expect(untouched._slpLayout).toBeNull();
+    expect(untouched.sourceFormatId).toBe(prevFormatId);
+  });
+
+  it("failed source saves leave _slpLayout and sourceFormatId untouched", async () => {
+    const missing = path.join(
+      tmpdir(),
+      "no-such-dir-sleap-io-js-layout",
+      "out.slp",
+    );
+    const labels = await readSlp(slpPath(V2), { openVideos: false });
+    const prevFormatId = labels.sourceFormatId;
+    await expect(
+      saveSlp(labels, missing, { slpVersion: "v3", savedToSource: true }),
+    ).rejects.toThrow();
+    expect(labels._slpLayout).toBeNull();
+    expect(labels.sourceFormatId).toBe(prevFormatId);
+
+    const set = new LabelsSet();
+    set.set(missing, labels);
+    await expect(
+      saveSlpSet(set, { slpVersion: "v3", savedToSource: true }),
+    ).rejects.toThrow();
+    expect(labels._slpLayout).toBeNull();
+    expect(labels.sourceFormatId).toBe(prevFormatId);
+
+    const writer = await openSlpWriter(labels, {
+      slpVersion: "v3",
+      savedToSource: true,
+    });
+    writer.appendFrames(labels.labeledFrames);
+    await expect(
+      writer.writeToSink({
+        write: () => {
+          throw new Error("disk full");
+        },
+      }),
+    ).rejects.toThrow("disk full");
+    expect(labels._slpLayout).toBeNull();
+    expect(labels.sourceFormatId).toBe(prevFormatId);
+
+    const disposed = await openSlpWriter(labels, {
+      slpVersion: "v3",
+      savedToSource: true,
+    });
+    disposed.dispose();
+    expect(labels._slpLayout).toBeNull();
+    expect(labels.sourceFormatId).toBe(prevFormatId);
   });
 
   it("the format 3.0 defaults: the switch, the environment, explicit options win", async () => {
@@ -976,12 +1147,19 @@ describe("the streaming writer", () => {
     expect(await caught(() => plain.appendStore(store))).toBeInstanceOf(Error);
     plain.appendStore(store, { slpVersion: "v2" });
     expect(await layoutOf(plain.close())).toBe("v2");
-    // Opened from the labels (or asked), it writes format 3.0.
+    // Opened from the labels (or asked), it writes format 3.0; without
+    // savedToSource it does not mutate _slpLayout.
     const v3 = await openSlpWriter(lazy);
     expect(v3.layout).toBe("v3");
     v3.appendStore(store);
     const bytes = v3.close();
     expect(await layoutOf(bytes)).toBe("v3");
+    expect(lazy._slpLayout).toBeNull();
+    // With savedToSource: true, closing records the layout on the header labels.
+    const v3Source = await openSlpWriter(lazy, { savedToSource: true });
+    expect(v3Source.layout).toBe("v3");
+    v3Source.appendStore(store);
+    v3Source.close();
     expect(lazy._slpLayout).toBe("v3");
     const back = await readSlp(bytes, {
       openVideos: false,

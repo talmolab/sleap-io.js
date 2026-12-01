@@ -25,9 +25,11 @@ import {
   buildExpectedSidecars,
   buildLabelTableUpdate,
   checkInPlaceWritable,
+  markSavedToSource,
   onDiskTablesFromFile,
   openSlpWriter,
   resolveSlpVersion,
+  saveSlpStructureToBytes,
   saveSlpToBytes,
 } from "../src/codecs/slp/write.js";
 import type { SlpVersion } from "../src/codecs/slp/slp-version.js";
@@ -303,18 +305,75 @@ describe("labels loaded raw from a file older than 3.0", () => {
     expect(resolveSlpVersion(labels, "auto", { warn: false })).toBe("v3");
   });
 
-  it("a save in format 3.0 ends the exception", async () => {
+  it("a format 3.0 copy keeps the exception; a source save ends it", async () => {
     const labels = await readSlp(slpPath(LEGACY), RAW);
-    const v3 = await saveSlpToBytes(labels, { slpVersion: "v3" });
+    // A copy (savedToSource omitted) leaves the raw-legacy exception intact.
+    const copy = await saveSlpToBytes(labels, { slpVersion: "v3" });
+    expect(await storedFormatId(copy)).toBe(3);
+    expect(labels._rawLegacyPoints).toBe(true);
+    expect(labels._slpLayout).toBeNull();
+    expect(labels.sourceFormatId).toBeCloseTo(1.4);
+    expect(resolveSlpVersion(labels, "auto", { warn: false })).toBe("v2");
+    // And the copy itself reads back as occluded from the 3.0 file.
+    const back = await loadSlp(copy, { openVideos: false });
+    expect(states(back)[0][1]).toBe(OCCLUDED);
+
+    // Marking the save as written to the source ends the exception.
+    const v3 = await saveSlpToBytes(labels, {
+      slpVersion: "v3",
+      savedToSource: true,
+    });
     expect(await storedFormatId(v3)).toBe(3);
     expect(labels._rawLegacyPoints).toBe(false);
+    expect(labels._slpLayout).toBe("v3");
+    expect(labels.sourceFormatId).toBe(3);
     // The stale positions are occluded estimates from now on (the limit
     // Python documents): an explicit 2.x save warns about them.
     await saveSlpToBytes(labels, { slpVersion: "v2" });
     expect(warnings().some((w) => w.includes(V2_WARNING))).toBe(true);
-    // And they read back as occluded from the 3.0 file.
-    const back = await loadSlp(v3, { openVideos: false });
-    expect(states(back)[0][1]).toBe(OCCLUDED);
+
+    // Lazy raw legacy labels: copy leaves both flags set; markSavedToSource
+    // with explicit layout: "v3" clears both.
+    const lazy = await readSlpLazy(slpPath(LEGACY), RAW);
+    await saveSlpToBytes(lazy, { slpVersion: "v3" });
+    expect(lazy._rawLegacyPoints).toBe(true);
+    expect(lazy._lazyDataStore?.rawLegacyPoints).toBe(true);
+    expect(lazy._slpLayout).toBeNull();
+    markSavedToSource(lazy, { layout: "v3" });
+    expect(lazy._rawLegacyPoints).toBe(false);
+    expect(lazy._lazyDataStore?.rawLegacyPoints).toBe(false);
+    expect(lazy._slpLayout).toBe("v3");
+    expect(lazy.sourceFormatId).toBe(3);
+  });
+
+  it("background autosave (saveSlpStructureToBytes) of a 2.x project with an occluded point does not mutate layout or break undo", async () => {
+    const labels = await readSlp(slpPath(LEGACY), { openVideos: false });
+    expect(labels._slpLayout).toBeNull();
+    expect(labels.sourceFormatId).toBeCloseTo(1.4);
+    expect(labels._rawLegacyPoints).toBe(false);
+    expect(resolveSlpVersion(labels, "auto", { warn: false })).toBe("v2");
+
+    // Hide a visible point while keeping its coordinates (occluded estimate).
+    const pt = labels.labeledFrames[1].instances[0].points[0];
+    expect(pt.visible).toBe(true);
+    pt.visible = false;
+    expect(resolveSlpVersion(labels, "auto", { warn: false })).toBe("v3");
+
+    // Background autosave writes a 3.0 draft without savedToSource: must NOT
+    // mutate _slpLayout, _sourceFormatId, or _rawLegacyPoints.
+    const draft = await saveSlpStructureToBytes(labels, {
+      embed: false,
+      preview: false,
+    });
+    expect(await storedFormatId(draft)).toBe(3);
+    expect(labels._slpLayout).toBeNull();
+    expect(labels.sourceFormatId).toBeCloseTo(1.4);
+    expect(labels._rawLegacyPoints).toBe(false);
+
+    // Undo (restore visibility): project cleanly reverts to 2.x layout!
+    pt.visible = true;
+    expect(resolveSlpVersion(labels, "auto", { warn: false })).toBe("v2");
+    expect(buildLabelTableUpdate(labels).layout).toBeUndefined();
   });
 
   it("count per set of labels", () => {
@@ -526,14 +585,24 @@ describe("Labels.sourceFormatId", () => {
     ).toBeNull();
   });
 
-  it("follows saves as Python's does, and merge keeps the target's", async () => {
+  it("follows source saves as Python's does, leaves copies unchanged, and merge keeps the target's", async () => {
     const legacy = await readSlp(slpPath(LEGACY), RAW);
-    await saveSlpToBytes(legacy, { slpVersion: "v2" });
-    expect(legacy.sourceFormatId).toBeCloseTo(1.4);
+    // Copies do not change sourceFormatId.
     await saveSlpToBytes(legacy, { slpVersion: "v3" });
+    expect(legacy.sourceFormatId).toBeCloseTo(1.4);
+    // Source saves update sourceFormatId.
+    await saveSlpToBytes(legacy, { slpVersion: "v2", savedToSource: true });
+    expect(legacy.sourceFormatId).toBeCloseTo(1.4);
+    await saveSlpToBytes(legacy, { slpVersion: "v3", savedToSource: true });
     expect(legacy.sourceFormatId).toBe(3);
+    // A 2.x copy of a 3.0-saved labels leaves sourceFormatId at 3; a 2.x
+    // source save clears it to null.
+    await saveSlpToBytes(legacy, { slpVersion: "v2" });
+    expect(legacy.sourceFormatId).toBe(3);
+    markSavedToSource(legacy, { layout: "v2" });
+    expect(legacy.sourceFormatId).toBeNull();
     const built = occludedLabels();
-    await saveSlpToBytes(built, { slpVersion: "v2" });
+    await saveSlpToBytes(built, { slpVersion: "v2", savedToSource: true });
     expect(built.sourceFormatId).toBeNull();
     const target = await readSlp(slpPath(LEGACY), RAW);
     await target.merge(occludedLabels());

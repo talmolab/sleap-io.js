@@ -287,10 +287,13 @@ export class Labels {
   sourceFormat: SlpSourceFormat | null = null;
 
   /**
-   * The SLP layout these labels were last saved in (`"v2"` or `"v3"`), or
-   * `null`. A later save with `slpVersion: "auto"` keeps that layout: labels
-   * saved in format 3.0 stay in format 3.0, and labels saved in the 2.x layout
-   * go back to the content rule. Carried by {@link copy} and {@link extract}.
+   * The SLP layout these labels were last saved to their source file in
+   * (`"v2"` or `"v3"`), or `null` (updated only by a save marked with
+   * `savedToSource: true` or via `markSavedToSource`). A later save with
+   * `slpVersion: "auto"` keeps that layout: labels saved to their source in
+   * format 3.0 stay in format 3.0, and labels saved to their source in the 2.x
+   * layout go back to the content rule. Carried by {@link copy} and
+   * {@link extract}.
    * @internal
    */
   _slpLayout: "v2" | "v3" | null = null;
@@ -301,7 +304,8 @@ export class Labels {
    * the file's stale positions, not occluded estimates, so a save with
    * `slpVersion: "auto"` keeps the 2.x layout for them (as Python sleap-io's
    * `Labels._raw_legacy_points`). Carried by {@link copy}, {@link extract} and
-   * {@link materialize}; cleared by a save in format 3.0.
+   * {@link materialize}; cleared by {@link cleanLegacyPoints} or a format 3.0
+   * save to the source (`savedToSource: true` / `markSavedToSource`).
    * @internal
    */
   _rawLegacyPoints = false;
@@ -311,18 +315,20 @@ export class Labels {
 
   /**
    * The SLP `format_id` of the file the labels were loaded from or last saved
-   * to, as Python sleap-io's `Labels.source_format_id`. `null` for labels
-   * built in memory or loaded from another format. Below 3.0, the labels came
-   * from a file older than format 3.0 (a file without a `format_id` counts as
-   * 1.0), whose hidden coordinates the readers clear by default (see
+   * to as their source (`savedToSource: true` / `markSavedToSource`), as
+   * Python sleap-io's `Labels.source_format_id`. `null` for labels built in
+   * memory or loaded from another format. Below 3.0, the labels came from a
+   * file older than format 3.0 (a file without a `format_id` counts as 1.0),
+   * whose hidden coordinates the readers clear by default (see
    * {@link cleanLegacyPoints}); the value stays below 3.0 after a clean-up.
    *
    * It follows the labels through {@link copy}, {@link extract} and
    * {@link materialize}; {@link merge} keeps the value of the labels merged
    * into. New `Labels` built from the frames of loaded labels start with
-   * `null`. A save in format 3.0 sets it to 3.0; a save in the 2.x layout keeps
-   * a value below 3.0 and otherwise leaves `null`, so labels built in memory
-   * are never taken for an old file.
+   * `null`. A save to the source in format 3.0 sets it to 3.0; a save to the
+   * source in the 2.x layout keeps a value below 3.0 and otherwise leaves
+   * `null`, so labels built in memory are never taken for an old file. Copies
+   * saved without `savedToSource: true` leave it unchanged.
    */
   get sourceFormatId(): number | null {
     return this._sourceFormatId;
@@ -343,9 +349,9 @@ export class Labels {
    * their hidden coordinates as an old file's stale positions.
    *
    * Does nothing, and returns 0, unless {@link sourceFormatId} is below 3.0:
-   * labels loaded from (or last saved in) format 3.0, and labels built in
-   * memory, are left as they are, since their hidden points with coordinates
-   * are occluded estimates.
+   * labels loaded from (or last saved to their source in) format 3.0, and
+   * labels built in memory, are left as they are, since their hidden points
+   * with coordinates are occluded estimates.
    *
    * @param legacyHidden `"absent"` (default) or `"unlabeled"`.
    * @returns The number of points changed. For lazy labels the store's point
