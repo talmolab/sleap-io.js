@@ -1,249 +1,81 @@
 import {
-  CARRIED_TABLES,
   Edge,
-  FORMAT3_TABLES,
-  LOSSLESS_FORMAT3_ASKS,
-  METADATA_SUBGROUP,
-  METADATA_TABLES,
   Node,
-  PARTLY_READ_GROUPS,
   SLP_FORMAT_ID_LIMIT,
   SLP_SUPPORTED_FEATURES,
   Skeleton,
-  SlpFormat3ChoiceError,
   SlpFormatError,
-  SlpTableError,
-  SlpViewOnlyError,
   Symmetry,
-  TABLE_SPECS,
   Track,
-  buildFormat3Summary,
   checkSlpFormat,
-  countUnlabeledPoints,
-  getAttrs,
-  getShape,
-  getValue,
-  isDataset,
-  isGroup,
-  isKnownTableColumn,
-  openJsfiveFile,
   parseJsonAttr,
   parseSessionsMetadata,
   parseSkeletons,
   parseSuggestions,
   parseTracks,
-  parseVideosMetadata,
-  readPreviewJsfive,
-  reportTableProblems,
-  sessionProblems,
-  streamingUnreadMembers,
-  tableFromColumns,
-  unknownColumns,
-  unknownTableColumns,
-  unknownTableGroups,
-  unreadMembers,
-  unreadMetadataMembers,
-  unreadTableMembers
-} from "./chunk-E27SQE2I.js";
+  parseVideosMetadata
+} from "./chunk-Y4L5NRYY.js";
 import "./chunk-3UBNQTMV.js";
 
-// src/lite.ts
-function isGroupPath(file, path) {
-  let prefix = "";
-  for (const part of path.split("/")) {
-    prefix = prefix ? `${prefix}/${part}` : part;
-    if (!isGroup(file.get(prefix))) return false;
+// src/codecs/slp/jsfive.ts
+import * as hdf5 from "jsfive";
+function openJsfiveFile(source, filename) {
+  let buffer;
+  if (source instanceof Uint8Array) {
+    const slice = source.buffer.slice(
+      source.byteOffset,
+      source.byteOffset + source.byteLength
+    );
+    buffer = slice;
+  } else {
+    buffer = source;
   }
-  return true;
-}
-function groupDatasets(file, path) {
-  if (!isGroupPath(file, path)) return [];
-  const node = file.get(path);
-  return node.keys.filter((name) => isDataset(file.get(`${path}/${name}`)));
-}
-function readColumnTableJsfive(file, table, labelsPath) {
-  if (!isGroupPath(file, table)) return null;
-  const columns = {};
-  const unknownLengths = {};
-  for (const name of groupDatasets(file, table)) {
-    const dataset = file.get(`${table}/${name}`);
-    if (!isKnownTableColumn(table, name)) {
-      const shape = getShape(dataset);
-      if (name !== TABLE_SPECS[table].buffer && shape.length) {
-        unknownLengths[name] = shape[0];
+  const file = new hdf5.File(buffer, filename ?? "data.slp");
+  return {
+    get: (path) => {
+      try {
+        const item = file.get(path);
+        if (!item) return null;
+        return item;
+      } catch {
+        return null;
       }
-      continue;
-    }
-    const value = getValue(dataset);
-    if (value && typeof value === "object" && "length" in value) {
-      columns[name] = value;
-    }
-  }
-  return tableFromColumns(table, columns, labelsPath, unknownLengths);
-}
-function columnJsfive(file, path, column) {
-  const node = file.get(path);
-  if (isGroup(node)) {
-    if (!node.keys.includes(column)) return [];
-    const value = getValue(file.get(`${path}/${column}`));
-    return value && typeof value === "object" && "length" in value ? Array.from(value, Number) : null;
-  }
-  const flat = getValue(node);
-  const shape = getShape(node);
-  const raw = getAttrs(node)?.field_names;
-  let fields = [];
-  try {
-    fields = typeof raw === "string" ? JSON.parse(raw) : [];
-  } catch {
-    fields = [];
-  }
-  const j = fields.indexOf(column);
-  if (!flat || shape.length !== 2 || j < 0) return null;
-  const [rows, cols] = shape;
-  return Array.from({ length: rows }, (_, i) => Number(flat[i * cols + j]));
-}
-function streamingUnreadJsfive(file) {
-  const owners = {};
-  for (const group of ["identity", "categories"]) {
-    const node = file.get(group);
-    if (isGroup(node) && node.keys.includes("links")) {
-      owners[`${group}/links`] = columnJsfive(
-        file,
-        `${group}/links`,
-        "owner_type"
-      );
-    }
-  }
-  const embeddings = file.get("embeddings");
-  if (isGroup(embeddings)) {
-    const types = [];
-    for (const column of ["owner_type", "category_owner_type"]) {
-      if (!embeddings.keys.includes(column)) continue;
-      types.push(...columnJsfive(file, "embeddings", column) ?? [Number.NaN]);
-    }
-    owners.embeddings = types;
-  }
-  return streamingUnreadMembers({ root: file.keys, owners });
-}
-function isMetadataDtype(dtype) {
-  if (Array.isArray(dtype)) return dtype[0] === "VLEN_STRING";
-  if (typeof dtype !== "string") return false;
-  return /^[<>|=]?[biuf]\d+$/.test(dtype) || /^\|?S\d+$/.test(dtype);
-}
-function jsfiveInfo(node) {
-  if (!isDataset(node)) return null;
-  const shape = getShape(node);
-  const dtype = node.dtype;
-  if (Array.isArray(dtype)) {
-    return dtype[0] === "VLEN_STRING" ? { type: 3, shape } : null;
-  }
-  if (typeof dtype !== "string") return null;
-  if (/^\|?S\d+$/.test(dtype)) return { type: 3, shape };
-  const m = /^[<>|=]?([biuf])(\d+)$/.exec(dtype);
-  if (!m) return null;
-  const size = Number(m[2]);
-  switch (m[1]) {
-    case "b":
-      return { type: 8, size: 1, shape };
-    case "f":
-      return { type: 1, size, shape };
-    default:
-      return { type: 0, size, signed: m[1] === "i", shape };
-  }
-}
-function format3SummaryJsfive(file, formatId, provenanceInMetadata) {
-  const members = (path) => {
-    const node = file.get(path);
-    return isGroup(node) ? node.keys : [];
-  };
-  const datasets = (path) => members(path).filter((name) => isDataset(file.get(`${path}/${name}`)));
-  const column = (path) => {
-    const value = getValue(file.get(path));
-    return value && typeof value === "object" && "length" in value ? value : void 0;
-  };
-  const unlabeled = (table) => isGroup(file.get(table)) ? countUnlabeledPoints({
-    labeled: column(`${table}/labeled`),
-    visible: column(`${table}/visible`)
-  }) : 0;
-  const keys = (table) => {
-    const base = `${table}/${METADATA_SUBGROUP}`;
-    return members(base).filter((key) => {
-      const values = file.get(`${base}/${key}/values`);
-      return isGroup(file.get(`${base}/${key}`)) && isDataset(values) && getShape(values).length === 1 && isMetadataDtype(values.dtype);
-    });
-  };
-  const poseTables = [
-    "frames",
-    "instances",
-    "points",
-    "pred_points"
-  ];
-  return buildFormat3Summary({
-    formatId,
-    unreadTables: [
-      ...unreadMembers({
-        root: file.keys,
-        groups: Object.fromEntries(
-          PARTLY_READ_GROUPS.filter((g) => isGroup(file.get(g))).map((g) => [
-            g,
-            members(g)
-          ])
-        ),
-        provenanceInMetadata
-      }),
-      ...FORMAT3_TABLES.flatMap(
-        (table) => isGroupPath(file, table) ? unknownTableGroups(
-          table,
-          members(table).filter((n) => isGroup(file.get(`${table}/${n}`)))
-        ) : []
-      ),
-      // What a format 3.0 save would not write back (see carry-read.ts).
-      ...CARRIED_TABLES.flatMap(
-        (table) => isGroupPath(file, table) ? unreadTableMembers(
-          table,
-          members(table).map((name) => {
-            const node = file.get(`${table}/${name}`);
-            return isGroup(node) ? { name, group: true } : { name, group: false, info: jsfiveInfo(node) };
-          })
-        ) : []
-      ),
-      ...METADATA_TABLES.flatMap(
-        (table) => isGroupPath(file, `${table}/${METADATA_SUBGROUP}`) ? unreadMetadataMembers(
-          table,
-          members(`${table}/${METADATA_SUBGROUP}`),
-          keys(table)
-        ) : []
-      )
-    ],
-    unlabeledUserPoints: unlabeled("points"),
-    unlabeledPredictedPoints: unlabeled("pred_points"),
-    metadataKeys: {
-      instances: keys("instances"),
-      frames: keys("frames"),
-      bboxes: keys("bboxes")
     },
-    unknownColumns: [
-      ...poseTables.flatMap((table) => unknownColumns(table, datasets(table))),
-      ...unknownColumns("bboxes", datasets("bboxes")),
-      ...FORMAT3_TABLES.flatMap(
-        (table) => unknownTableColumns(table, groupDatasets(file, table))
-      )
-    ]
-  });
+    keys: file.keys,
+    close: () => {
+    }
+  };
 }
-function readSessionDataJsfive(file, labelsPath) {
+function isDataset(item) {
+  if (!item) return false;
+  return "value" in item || "shape" in item;
+}
+function isGroup(item) {
+  if (!item) return false;
+  return "keys" in item && !("value" in item);
+}
+function getAttrs(item) {
+  if (!item) return {};
+  return item.attrs ?? {};
+}
+function getShape(item) {
+  if (!item || !isDataset(item)) return [];
+  return item.shape ?? [];
+}
+function getValue(item) {
+  if (!item || !isDataset(item)) return null;
+  try {
+    return item.value;
+  } catch {
+    return null;
+  }
+}
+
+// src/lite.ts
+function readSessionDataJsfive(file) {
   const grp = file.get("session_data");
   if (!grp || !isGroup(grp)) return null;
-  const columnar = ["frame_groups", "instance_groups", "instance_group_members"].some((name) => isGroupPath(file, `session_data/${name}`));
   const struct = (name) => {
-    if (columnar) {
-      const table = `session_data/${name}`;
-      return readColumnTableJsfive(file, table, labelsPath) ?? tableFromColumns(
-        table,
-        Object.fromEntries(TABLE_SPECS[table].numbers.map((c) => [c, []])),
-        labelsPath
-      );
-    }
     const ds = file.get(`session_data/${name}`);
     if (!ds || !isDataset(ds)) return null;
     const flat = getValue(ds);
@@ -287,32 +119,12 @@ function readSessionDataJsfive(file, labelsPath) {
     if (Array.isArray(v)) return v;
     return v != null ? [v] : null;
   };
-  const points3d = matrix("points_3d", 3);
-  const predPoints3d = matrix("pred_points_3d", 4);
-  if (columnar) {
-    const rows = (m) => m && m.ncols > 0 ? Math.floor(m.flat.length / m.ncols) : 0;
-    const frames = file.get("frames");
-    reportTableProblems(
-      labelsPath,
-      sessionProblems({
-        frameGroups,
-        instanceGroups,
-        members,
-        nPoints3d: rows(points3d),
-        nPredPoints3d: rows(predPoints3d),
-        nIdentities: getShape(file.get("identity/name"))[0] ?? 0,
-        nFrames: frames ? getShape(
-          isGroup(frames) ? file.get("frames/frame_idx") : frames
-        )[0] ?? 0 : null
-      })
-    );
-  }
   return {
     frameGroups,
     instanceGroups,
     members,
-    points3d,
-    predPoints3d,
+    points3d: matrix("points_3d", 3),
+    predPoints3d: matrix("pred_points_3d", 4),
     frameGroupMeta: meta("frame_group_meta"),
     instanceGroupMeta: meta("instance_group_meta")
   };
@@ -374,24 +186,22 @@ async function loadSlpMetadata(source, options) {
     const sessionsValue = getValue(sessionsDataset);
     const sessions = Array.isArray(sessionsValue) ? parseSessionsMetadata(
       sessionsValue,
-      readSessionDataJsfive(file, labelsPath),
+      readSessionDataJsfive(file),
       skeletons
     ) : [];
     const framesDs = file.get("frames");
     const instancesDs = file.get("instances");
     const pointsDs = file.get("points");
     const predPointsDs = file.get("pred_points");
-    const rows = (table, columnPath) => getShape(isGroup(table) ? file.get(columnPath) : table)[0] ?? 0;
     const counts = {
-      labeledFrames: rows(framesDs, "frames/frame_idx"),
-      instances: rows(instancesDs, "instances/instance_type"),
-      points: rows(pointsDs, "points/x"),
-      predictedPoints: rows(predPointsDs, "pred_points/x")
+      labeledFrames: getShape(framesDs)[0] ?? 0,
+      instances: getShape(instancesDs)[0] ?? 0,
+      points: getShape(pointsDs)[0] ?? 0,
+      predictedPoints: getShape(predPointsDs)[0] ?? 0
     };
     const hasEmbeddedImages = videos.some(
       (v) => v.embedded && (v.format || v.width)
     );
-    const hasPreview = file.keys.includes("preview") && isGroup(file.get("preview"));
     return {
       version: metadataJson.version ?? "unknown",
       formatId,
@@ -402,25 +212,8 @@ async function loadSlpMetadata(source, options) {
       sessions,
       counts,
       hasEmbeddedImages,
-      hasPreview,
-      provenance: metadataJson.provenance,
-      streamingUnreadTables: streamingUnreadJsfive(file),
-      ...formatId >= 3 ? {
-        format3: format3SummaryJsfive(
-          file,
-          formatId,
-          "provenance" in metadataJson
-        )
-      } : {}
+      provenance: metadataJson.provenance
     };
-  } finally {
-    file.close();
-  }
-}
-async function loadSlpPreview(source, options) {
-  const file = openJsfiveFile(source, options?.filename);
-  try {
-    return readPreviewJsfive(file);
   } finally {
     file.close();
   }
@@ -457,19 +250,14 @@ function isHdf5Buffer(source) {
 }
 export {
   Edge,
-  LOSSLESS_FORMAT3_ASKS,
   Node,
   SLP_FORMAT_ID_LIMIT,
   SLP_SUPPORTED_FEATURES,
   Skeleton,
-  SlpFormat3ChoiceError,
   SlpFormatError,
-  SlpTableError,
-  SlpViewOnlyError,
   Symmetry,
   Track,
   isHdf5Buffer,
   loadSlpMetadata,
-  loadSlpPreview,
   validateSlpBuffer
 };
