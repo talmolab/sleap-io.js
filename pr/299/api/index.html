@@ -1712,15 +1712,30 @@ but no per-detection category links.</p>
     every frame): call <code>buildLabelTableUpdate</code>, which materializes them,
     before <code>buildExpectedSidecars</code>, and the check is exact.</li>
 </ul>
-<p>The record is what the labels were read with. Saving copies elsewhere
-  (drafts, exports, packages) changes nothing. After a full save <strong>to the
-  file the labels were read from</strong>, record it, or the next in-place save of
-  an edit is refused (a speed cost, never a data loss):
-  pass <code>savedToSource: true</code> to that save (<code>saveSlp</code>, <code>saveSlpToBytes</code>,
-  <code>saveSlpStructureToBytes</code>, <code>saveSlpSet</code>, <code>openSlpWriter</code>), or call
-  <code>markSavedToSource(labels)</code> right after writing its bytes to the source
-  path, before any further edit. A 2.x streaming writer writes no links:
-  pass <code>savedToSource</code> to <code>openSlpWriter</code>, which records that.
+<p><strong>Consumer contract.</strong> The check compares with the file the labels were
+  read from. Saving copies elsewhere (drafts, exports, packages) needs
+  nothing. After a full save <strong>to that file</strong>, mark it once its bytes are on
+  disk, or the next in-place save of an edit is refused and a full save
+  follows:
+  - <code>saveSlp(labels, sourcePath, { savedToSource: true })</code> and <code>saveSlpSet</code>
+    with <code>savedToSource</code> mark it themselves after the file is written (a
+    save that fails marks nothing);
+  - after writing the bytes of <code>saveSlpToBytes</code> / <code>saveSlpStructureToBytes</code>
+    (plus any appended frames) to the source path yourself, call
+    <code>markSavedToSource(labels)</code>, before any further edit. Their
+    <code>savedToSource</code> option marks when the bytes are built, before you write
+    them, so prefer <code>markSavedToSource</code>;
+  - <code>openSlpWriter(labels, { savedToSource: true })</code> marks on <code>close()</code> (when
+    the bytes are returned) or <code>writeToSink</code> (after the sink closes). It
+    requires the frames to be appended in the order the labels hold them;
+    otherwise the recorded rows are wrong.</p>
+<p>Limits: a marked save of <strong>lazy</strong> labels with links can't say what links
+  the file holds (a lazy save copies the store's links, not edits of frames
+  already read), so the check refuses until the file is read again or a save
+  of materialized labels is marked. Two live <code>Labels</code> of one file: after one
+  is saved and marked, an in-place save from the other would mix its tables
+  with the first one's links, so don't keep a second live <code>Labels</code> of a file
+  you overwrite.
   Build the <code>expected</code> side with <code>buildExpectedSidecars(labels)</code>. Categories
   of boxes, centroids, masks and ROIs are not checked (no annotation edit is).
   <code>buildLabelTableUpdate</code> materializes lazy labels in either layout, so an

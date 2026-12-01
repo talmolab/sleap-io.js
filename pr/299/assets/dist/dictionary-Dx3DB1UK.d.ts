@@ -3204,6 +3204,11 @@ declare class LazyDataStore {
      * stale positions (see `Labels._rawLegacyPoints`). @internal
      */
     rawLegacyPoints: boolean;
+    /**
+     * The linked instances materialized so far, by `/instances` row (see
+     * `Labels._linkedRows`). @internal
+     */
+    _linkedRows: Map<number, object>;
     /** Identity catalog for resolving per-instance identity links (SLP 2.5). @internal */
     identities?: Identity[];
     /** owner_id (global instance_id) → [identity_idx, score|null], OWNER_INSTANCE. @internal */
@@ -3338,6 +3343,21 @@ declare class Labels {
      * @internal
      */
     _loadedCategories: string | null | undefined;
+    /**
+     * The linked instances of the labels' source file by `/instances` row, as
+     * read (or as a marked eager save to the source wrote them): the in-place
+     * check refuses when one of them is no longer at its row (moved, replaced
+     * or removed). @internal
+     */
+    _linkedRows: Map<number, object> | undefined;
+    /**
+     * Set when a save of lazy labels with links was marked as written to the
+     * source: the lazy writer copies the store's links, not edits of frames
+     * already read, so what the file's links hold is unknown and the in-place
+     * check refuses until an eager save to the source is marked or the labels
+     * are read again. @internal
+     */
+    _sourceLinksUnknown: boolean;
     _staticRois: ROI[];
     /** @internal Lazy frame list for on-demand materialization. */
     _lazyFrameList: LazyFrameList | null;

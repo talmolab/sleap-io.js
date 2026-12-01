@@ -1,4 +1,4 @@
-import { bA as VideoBackend, bP as RangeSource$1, bz as GetFrameOptions, by as VideoFrame, k as SlpSourceFormat, bQ as MetadataColumn, l as Labels, V as Video, S as Skeleton, T as Track, aE as SuggestionFrame, aW as Identity, aX as Category, aS as RecordingSession, a$ as LazyDataStore, m as LabeledFrame, bR as MetadataKind, ac as FsResolver, bG as CropRect, bO as Fill, bH as FlatPoints, bI as PointPairs, bv as UserLabelImage, j as Format3Option, t as LegacyPointsOptions, n as LabelsSet, b3 as Geometry, R as ROI, I as Instance, q as SegmentationMask, o as PredictedInstance, p as LabelImage, B as BoundingBox } from './dictionary-CnbmDPiq.js';
+import { bA as VideoBackend, bP as RangeSource$1, bz as GetFrameOptions, by as VideoFrame, k as SlpSourceFormat, bQ as MetadataColumn, l as Labels, V as Video, S as Skeleton, T as Track, aE as SuggestionFrame, aW as Identity, aX as Category, aS as RecordingSession, a$ as LazyDataStore, m as LabeledFrame, bR as MetadataKind, ac as FsResolver, bG as CropRect, bO as Fill, bH as FlatPoints, bI as PointPairs, bv as UserLabelImage, j as Format3Option, t as LegacyPointsOptions, n as LabelsSet, b3 as Geometry, R as ROI, I as Instance, q as SegmentationMask, o as PredictedInstance, p as LabelImage, B as BoundingBox } from './dictionary-Dx3DB1UK.js';
 import { CustomVideoDecoder, EncodedPacket } from 'mediabunny';
 
 /**
@@ -790,7 +790,10 @@ type SlpWriteOptions = {
      * catalog and the instances' links it wrote, which the in-place check
      * compares with. Leave it unset for copies (drafts, exports, packages):
      * they record nothing, so an edit stays refused in place until a full save
-     * to the source is marked (or {@link markSavedToSource} is called).
+     * to the source is marked. `writeSlp`/`saveSlp` record it only after the
+     * file is written; the bytes functions record it when the bytes are built,
+     * before the caller writes them, so with those prefer calling
+     * {@link markSavedToSource} once the bytes are on disk.
      */
     savedToSource?: boolean;
     embed?: EmbedOption;
@@ -914,11 +917,15 @@ declare function resolveSlpVersion(labels: Labels | Iterable<Labels>, slpVersion
  * and the instances' links as they are now, which the in-place check
  * (`checkInPlaceWritable` with {@link buildExpectedSidecars}) compares with.
  *
- * Call it after writing the bytes of a full save (`saveSlpToBytes`,
- * `saveSlpStructureToBytes` plus the embedded frames, ...) to the source
- * path, before any further edit, or pass `savedToSource: true` to the save
- * instead. Saving copies elsewhere needs nothing. For a 2.x streaming writer,
- * which writes no links, pass `savedToSource` to `openSlpWriter` instead.
+ * Call it after the bytes of a full save (`saveSlpToBytes`,
+ * `saveSlpStructureToBytes` plus the embedded frames, ...) are written to the
+ * source path, before any further edit; `saveSlp` with `savedToSource: true`
+ * does it after writing the file. Saving copies elsewhere needs nothing. For
+ * a 2.x streaming writer, which writes no links, pass `savedToSource` to
+ * `openSlpWriter` instead. Lazy labels with links: what the file's links hold
+ * is recorded as unknown (a lazy save copies the store's links, not edits of
+ * frames read), so in-place saves stay refused until the file is read again
+ * or a save of materialized labels is marked.
  */
 declare function markSavedToSource(labels: Labels): void;
 /** Static header (everything except the pose frames) for {@link openSlpWriter}. */
@@ -1004,8 +1011,6 @@ declare class SlpStreamWriter {
     private metaKinds;
     /** The header labels, which remember the layout once the file is done. */
     private headerLabels;
-    /** Set by `openSlpWriter`'s `savedToSource`. @internal */
-    _savedToSource: boolean;
     /** What a finished save of the header labels records (see rememberSavedLayout). */
     private rememberSave;
     /** The identity catalog written in the header. */
@@ -1151,7 +1156,10 @@ declare function openSlpWriter(header: SlpWriteHeader, options?: {
     slpVersion?: SlpVersion;
     /**
      * With `Labels` as the header: the file this writer produces becomes the
-     * file the labels were read from (see `SlpWriteOptions.savedToSource`).
+     * file the labels were read from (see `SlpWriteOptions.savedToSource`),
+     * recorded on `close()` or after `writeToSink`. The frames must be
+     * appended in the order the labels hold them, or the recorded rows are
+     * wrong.
      */
     savedToSource?: boolean;
 }): Promise<SlpStreamWriter>;
@@ -1529,6 +1537,12 @@ interface OnDiskSidecars {
      * of `/instances` rows refuses too, since the links index rows.
      */
     hasInstanceLinks?: boolean;
+    /**
+     * Set by {@link buildExpectedSidecars} when the labels' source file was
+     * last written from lazy labels with links, whose links on disk are not
+     * known (see `markSavedToSource`): the check refuses.
+     */
+    linksUnknown?: boolean;
 }
 /**
  * Serialize the sidecars a `labels` would write, for exact comparison against

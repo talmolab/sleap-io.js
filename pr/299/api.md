@@ -1005,15 +1005,31 @@ but no per-detection category links.
     every frame): call `buildLabelTableUpdate`, which materializes them,
     before `buildExpectedSidecars`, and the check is exact.
 
-  The record is what the labels were read with. Saving copies elsewhere
-  (drafts, exports, packages) changes nothing. After a full save **to the
-  file the labels were read from**, record it, or the next in-place save of
-  an edit is refused (a speed cost, never a data loss):
-  pass `savedToSource: true` to that save (`saveSlp`, `saveSlpToBytes`,
-  `saveSlpStructureToBytes`, `saveSlpSet`, `openSlpWriter`), or call
-  `markSavedToSource(labels)` right after writing its bytes to the source
-  path, before any further edit. A 2.x streaming writer writes no links:
-  pass `savedToSource` to `openSlpWriter`, which records that.
+  **Consumer contract.** The check compares with the file the labels were
+  read from. Saving copies elsewhere (drafts, exports, packages) needs
+  nothing. After a full save **to that file**, mark it once its bytes are on
+  disk, or the next in-place save of an edit is refused and a full save
+  follows:
+  - `saveSlp(labels, sourcePath, { savedToSource: true })` and `saveSlpSet`
+    with `savedToSource` mark it themselves after the file is written (a
+    save that fails marks nothing);
+  - after writing the bytes of `saveSlpToBytes` / `saveSlpStructureToBytes`
+    (plus any appended frames) to the source path yourself, call
+    `markSavedToSource(labels)`, before any further edit. Their
+    `savedToSource` option marks when the bytes are built, before you write
+    them, so prefer `markSavedToSource`;
+  - `openSlpWriter(labels, { savedToSource: true })` marks on `close()` (when
+    the bytes are returned) or `writeToSink` (after the sink closes). It
+    requires the frames to be appended in the order the labels hold them;
+    otherwise the recorded rows are wrong.
+
+  Limits: a marked save of **lazy** labels with links can't say what links
+  the file holds (a lazy save copies the store's links, not edits of frames
+  already read), so the check refuses until the file is read again or a save
+  of materialized labels is marked. Two live `Labels` of one file: after one
+  is saved and marked, an in-place save from the other would mix its tables
+  with the first one's links, so don't keep a second live `Labels` of a file
+  you overwrite.
   Build the `expected` side with `buildExpectedSidecars(labels)`. Categories
   of boxes, centroids, masks and ROIs are not checked (no annotation edit is).
   `buildLabelTableUpdate` materializes lazy labels in either layout, so an

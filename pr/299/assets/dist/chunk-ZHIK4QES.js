@@ -6484,8 +6484,22 @@ function linksChanged(det) {
   const same = (a, b) => a === b || a !== null && b !== null && Number.isNaN(a) && Number.isNaN(b);
   return now.category !== was.category || now.identity !== was.identity || !same(now.categoryScore, was.categoryScore) || !same(now.identityScore, was.identityScore);
 }
-function forgetLinks(det) {
-  recorded.delete(det);
+function snapshotLinks(det, row) {
+  const state = stateOf(det);
+  if (row !== void 0) state.row = row;
+  return hasLink(state) ? state : null;
+}
+function applyLinks(det, snapshot) {
+  if (snapshot) recorded.set(det, { ...snapshot });
+  else recorded.delete(det);
+}
+function linkedRowsOf(instances) {
+  const rows = /* @__PURE__ */ new Map();
+  for (const inst of instances) {
+    const row = recorded.get(inst)?.row;
+    if (row !== void 0) rows.set(row, inst);
+  }
+  return rows;
 }
 
 // src/model/video-id-map.ts
@@ -6627,6 +6641,11 @@ var LazyDataStore = class _LazyDataStore {
    * stale positions (see `Labels._rawLegacyPoints`). @internal
    */
   rawLegacyPoints = false;
+  /**
+   * The linked instances materialized so far, by `/instances` row (see
+   * `Labels._linkedRows`). @internal
+   */
+  _linkedRows = /* @__PURE__ */ new Map();
   /** Identity catalog for resolving per-instance identity links (SLP 2.5). @internal */
   identities;
   /** owner_id (global instance_id) → [identity_idx, score|null], OWNER_INSTANCE. @internal */
@@ -6801,7 +6820,10 @@ var LazyDataStore = class _LazyDataStore {
       }
       const catEmb = this._instanceCategoryEmbeddings?.get(instIdx);
       if (catEmb) instance.categoryEmbedding = catEmb;
-      if (link || catLink) recordLinks(instance, instIdx);
+      if (link || catLink) {
+        recordLinks(instance, instIdx);
+        this._linkedRows.set(instIdx, instance);
+      }
       instanceById.set(instIdx, instance);
       this._instanceRow.set(instance, instIdx);
       if (Number.isNaN(rawTrackingScore) && this.formatId < 3) {
@@ -7202,6 +7224,21 @@ var Labels = class _Labels {
    * @internal
    */
   _loadedCategories = void 0;
+  /**
+   * The linked instances of the labels' source file by `/instances` row, as
+   * read (or as a marked eager save to the source wrote them): the in-place
+   * check refuses when one of them is no longer at its row (moved, replaced
+   * or removed). @internal
+   */
+  _linkedRows = void 0;
+  /**
+   * Set when a save of lazy labels with links was marked as written to the
+   * source: the lazy writer copies the store's links, not edits of frames
+   * already read, so what the file's links hold is unknown and the in-place
+   * check refuses until an eager save to the source is marked or the labels
+   * are read again. @internal
+   */
+  _sourceLinksUnknown = false;
   // Static ROIs: not tied to any specific frame (e.g., arena boundaries).
   _staticRois;
   /** @internal Lazy frame list for on-demand materialization. */
@@ -7736,6 +7773,7 @@ To use, first materialize:
     this.labeledFrames = this._lazyFrameList.toArray();
     this._lazyFrameList = null;
     this._lazyDataStore = null;
+    if (store?._linkedRows.size) this._linkedRows = new Map(store._linkedRows);
     let allInstances = this.labeledFrames.flatMap((f) => f.instances);
     if (store && hasSkippedInstanceRows(store.instancesData)) {
       const byRow = [];
@@ -17544,6 +17582,9 @@ async function readFromStreamingFile(file, url, filenameHint, openVideos = false
     previewFrames
   });
   labels._loadedCategories = categoryCatalogSignature(labels.categories);
+  labels._linkedRows = linkedRowsOf(
+    labels.labeledFrames.flatMap((f) => f.instances)
+  );
   labels.sourceFormat = format3?.sourceFormat ?? null;
   labels._rawLegacyPoints = loadedRawLegacyPoints(formatId, legacy);
   labels._sourceFormatId = formatId;
@@ -19847,26 +19888,36 @@ function editableInstances(labels) {
   ] : labels.labeledFrames;
   return frames.flatMap((f) => f.instances);
 }
-function recordSourceState(labels, wroteLinks) {
-  labels._loadedCategories = categoryCatalogSignature(labels.categories);
+function captureSourceState(labels, wroteLinks) {
+  const catalog = categoryCatalogSignature(labels.categories);
   if (labels._lazyFrameList) {
+    const store = labels._lazyDataStore;
+    let linked = !!(store?._instanceIdentityLinks?.size || store?._instanceCategoryLinks?.size);
     for (const inst of editableInstances(labels)) {
-      if (wroteLinks) recordLinks(inst);
-      else forgetLinks(inst);
+      if (inst.category || inst.identity) linked = true;
     }
-    return;
+    return () => {
+      labels._loadedCategories = catalog;
+      labels._sourceLinksUnknown = linked;
+    };
   }
+  const snapshots = [];
   let row = 0;
   for (const frame of labels.labeledFrames) {
     for (const inst of frame.instances) {
-      if (wroteLinks) recordLinks(inst, row);
-      else forgetLinks(inst);
+      snapshots.push([inst, wroteLinks ? snapshotLinks(inst, row) : null]);
       row += 1;
     }
   }
+  return () => {
+    labels._loadedCategories = catalog;
+    labels._sourceLinksUnknown = false;
+    for (const [inst, snapshot] of snapshots) applyLinks(inst, snapshot);
+    labels._linkedRows = linkedRowsOf(snapshots.map(([inst]) => inst));
+  };
 }
 function markSavedToSource(labels) {
-  recordSourceState(labels, true);
+  captureSourceState(labels, true)();
 }
 function rememberSavedLayout(labels, layout) {
   labels._slpLayout = layout;
@@ -20414,6 +20465,7 @@ function pushLabeled(target, instance) {
 function newAnnBucket() {
   return { anns: [], ctx: [], inst: [] };
 }
+var savedToSourceWriters = /* @__PURE__ */ new WeakSet();
 var SlpStreamWriter = class {
   file;
   module;
@@ -20439,12 +20491,12 @@ var SlpStreamWriter = class {
   };
   /** The header labels, which remember the layout once the file is done. */
   headerLabels = null;
-  /** Set by `openSlpWriter`'s `savedToSource`. @internal */
-  _savedToSource = false;
   /** What a finished save of the header labels records (see rememberSavedLayout). */
   rememberSave(labels) {
     rememberSavedLayout(labels, this.layout);
-    if (this._savedToSource) recordSourceState(labels, this.layout === "v3");
+    if (savedToSourceWriters.has(this)) {
+      captureSourceState(labels, this.layout === "v3")();
+    }
   }
   /** The identity catalog written in the header. */
   identities = [];
@@ -21341,7 +21393,7 @@ async function openSlpWriter(header, options) {
         layout,
         headerLabels
       );
-      writer2._savedToSource = options?.savedToSource ?? false;
+      if (options?.savedToSource) savedToSourceWriters.add(writer2);
       return writer2;
     }
     createAppendableMatrixDataset(file, "frames", FRAMES_FIELDS, "<i8");
@@ -21378,7 +21430,7 @@ async function openSlpWriter(header, options) {
     layout,
     headerLabels
   );
-  writer._savedToSource = options?.savedToSource ?? false;
+  if (options?.savedToSource) savedToSourceWriters.add(writer);
   return writer;
 }
 function skeletonSignature(skeletons) {
@@ -21462,10 +21514,18 @@ async function saveSlpMergedToSink(stores, sink, options) {
   await writer.writeToSink(sink, { chunkBytes: options?.chunkBytes });
 }
 async function saveSlpToBytes(labels, options) {
-  return writeSlpBytes(labels, options, { includeEmbeddedData: true });
+  const { bytes, commit } = await writeSlpBytes(labels, options, {
+    includeEmbeddedData: true
+  });
+  commit();
+  return bytes;
 }
 async function saveSlpStructureToBytes(labels, options) {
-  return writeSlpBytes(labels, options, { includeEmbeddedData: false });
+  const { bytes, commit } = await writeSlpBytes(labels, options, {
+    includeEmbeddedData: false
+  });
+  commit();
+  return bytes;
 }
 async function writeSlpBytes(labels, options, { includeEmbeddedData }) {
   refuseViewOnly(labels);
@@ -21483,8 +21543,9 @@ async function writeSlpBytes(labels, options, { includeEmbeddedData }) {
     imageFormat
   });
   rememberSavedLayout(labels, layout);
-  if (options?.savedToSource) recordSourceState(labels, true);
-  return bytes;
+  const commit = options?.savedToSource ? captureSourceState(labels, true) : () => {
+  };
+  return { bytes, commit };
 }
 async function writeSlpBytesIn(labels, options, layout, {
   includeEmbeddedData,
@@ -21672,14 +21733,16 @@ async function writeSlpBytesIn(labels, options, layout, {
   }
 }
 async function writeSlp(filename, labels, options) {
-  const bytes = await saveSlpToBytes(labels, options);
-  if (_writeToFile) {
-    await _writeToFile(filename, bytes);
-  } else {
+  if (!_writeToFile) {
     throw new Error(
       "writeSlp requires a Node.js environment for file I/O. Use saveSlpToBytes() to get the SLP data as a Uint8Array in the browser."
     );
   }
+  const { bytes, commit } = await writeSlpBytes(labels, options, {
+    includeEmbeddedData: true
+  });
+  await _writeToFile(filename, bytes);
+  commit();
 }
 function buildMetadataJson(labels) {
   const { skeletons, nodes } = serializeSkeletons(labels.skeletons);
@@ -23179,7 +23242,8 @@ function buildExpectedSidecars(labels) {
     ...(() => {
       const links = instanceLinksChanged(labels);
       return { linksChanged: links.changed, hasInstanceLinks: links.linked };
-    })()
+    })(),
+    ...labels._sourceLinksUnknown ? { linksUnknown: true } : {}
   };
 }
 function instanceLinksChanged(labels) {
@@ -23192,16 +23256,20 @@ function instanceLinksChanged(labels) {
     }
     return { changed: linked, linked };
   }
-  let row = 0;
+  const current = [];
   for (const frame of labels.labeledFrames) {
     for (const inst of frame.instances) {
       if (inst.category || inst.identity) linked = true;
-      if (linksChanged(inst) || linkedRowMoved(inst, row)) {
+      if (linksChanged(inst) || linkedRowMoved(inst, current.length)) {
         return { changed: true, linked: true };
       }
-      row += 1;
+      current.push(inst);
     }
   }
+  for (const [row, inst] of labels._linkedRows ?? []) {
+    if (current[row] !== inst) return { changed: true, linked: true };
+  }
+  if (labels._linkedRows?.size) linked = true;
   return { changed: false, linked };
 }
 function sameStringArray(a, b) {
@@ -23356,6 +23424,12 @@ function checkSidecarsUnchanged(update, sidecars) {
     return {
       ok: false,
       reason: "the suggestions changed; an in-place save cannot update suggestions_json \u2014 re-save the whole file instead"
+    };
+  }
+  if (sidecars.expected.linksUnknown) {
+    return {
+      ok: false,
+      reason: "the file was last saved from lazy labels with category or identity links, which a lazy save copies from the file read rather than from the frames edited; read the file again, or save it in full from materialized labels \u2014 re-save the whole file instead"
     };
   }
   if (sidecars.expected.linksChanged) {
@@ -30478,6 +30552,9 @@ async function readSlp(source, options) {
       previewFrames
     });
     labels._loadedCategories = categoryCatalogSignature(labels.categories);
+    labels._linkedRows = linkedRowsOf(
+      labels.labeledFrames.flatMap((f) => f.instances)
+    );
     labels.sourceFormat = format3?.sourceFormat ?? null;
     labels._rawLegacyPoints = loadedRawLegacyPoints(formatId, legacy);
     labels._sourceFormatId = formatId;
@@ -30813,6 +30890,9 @@ async function readSlpLazy(source, options) {
     labels._lazyFrameList = lazyFrames;
     labels._lazyDataStore = store;
     labels._loadedCategories = categoryCatalogSignature(labels.categories);
+    labels._linkedRows = linkedRowsOf(
+      labels.labeledFrames.flatMap((f) => f.instances)
+    );
     labels.sourceFormat = format3?.sourceFormat ?? null;
     labels._rawLegacyPoints = loadedRawLegacyPoints(formatId, legacy);
     labels._sourceFormatId = formatId;
