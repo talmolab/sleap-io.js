@@ -13,6 +13,7 @@ export * from "./model/preview.js";
 export * from "./model/labels-set.js";
 export * from "./model/camera.js";
 export * from "./model/identity.js";
+export * from "./model/category.js";
 export * from "./model/embedding.js";
 export * from "./model/instance3d.js";
 export * from "./model/lazy.js";

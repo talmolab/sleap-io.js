@@ -11,7 +11,8 @@
  *   coordinates and visible points without coordinates;
  * - `py_point_states.slp`: format 3.0 with every point state;
  * - `py_preview.slp`: a `/preview` group with one JPEG frame;
- * - `py_category_metadata.slp` / `.v3.slp`: categories on instances.
+ * - `py_category_metadata.slp` / `.v3.slp` / `.analysis.h5`: categories with
+ *   metadata on instances, and one no detection uses.
  *
  * Every SLP reader is checked, with each of the legacy point options
  * (`cleanLegacyPoints`, `legacyHidden`) where Python recorded a read with it: in memory (`readSlp`), lazy (`readSlpLazy`,
@@ -30,6 +31,7 @@ import { loadSlpMetadata, loadSlpPreview } from "../src/lite.js";
 import { PredictedInstance } from "../src/model/instance.js";
 import type { Instance } from "../src/model/instance.js";
 import type { Labels } from "../src/model/labels.js";
+import { loadAnalysisH5 } from "../src/io/main.js";
 import { slpBytes, slpPath, streamingFile } from "./slp-format3-files";
 
 type Json = any;
@@ -297,18 +299,31 @@ describe("py_preview.slp (/preview group)", () => {
   });
 });
 
-describe("py_category_metadata.slp (categories)", () => {
-  for (const [name, format3] of [
-    ["py_category_metadata.slp", undefined],
-    // This version does not read category metadata, so a 3.0 file holding it
-    // needs a choice of what a save may do (see slp-format3-choice.test.ts).
-    ["py_category_metadata.v3.slp", "edit"],
-  ] as const) {
+describe("py_category_metadata (categories with metadata)", () => {
+  /** The catalog, in the shape the generator records. */
+  const describeCategories = (labels: Labels) =>
+    labels.categories.map((c) => ({ name: c.name, metadata: c.metadata }));
+
+  for (const name of [
+    "py_category_metadata.slp",
+    "py_category_metadata.v3.slp",
+  ]) {
     const fixture = PYTHON[name];
-    for (const [label, read] of Object.entries(readers(format3))) {
+    for (const [label, read] of Object.entries(readers())) {
       it(`${label} reads the categories of ${name} as Python does`, async () => {
-        expect(describeFrames(await read(name))).toEqual(fixture.reads.default);
+        const labels = await read(name);
+        expect(describeFrames(labels)).toEqual(fixture.reads.default);
+        // The catalog, with its metadata and a category no detection uses.
+        expect(describeCategories(labels)).toEqual(fixture.categories);
+        // Nothing in it is left unread, so a 3.0 file needs no choice.
+        expect(labels.sourceFormat?.summary.unreadTables ?? []).toEqual([]);
       });
     }
   }
+
+  it("the analysis HDF5 reader reads the catalog as Python does", async () => {
+    const name = "py_category_metadata.analysis.h5";
+    const labels = await loadAnalysisH5(slpBytes(name));
+    expect(describeCategories(labels)).toEqual(PYTHON[name].categories);
+  });
 });

@@ -737,8 +737,18 @@ checks `writeLabelTablesInPlace` and the worker's `updateLabelsInPlace` run
 before their first write catch what they can, but a failure after the first
 write (an I/O error, a read-back check, a resize the caller's `onDisk` did not
 describe) leaves tables patched and others not, and only a full save repairs
-that. A 3.0 update of lazy labels materializes them
-(`buildLabelTableUpdate` calls `labels.materialize()`).
+that. An update of lazy labels materializes them, in either layout
+(`buildLabelTableUpdate` calls `labels.materialize()`, after refusing
+view-only labels), so it costs time and memory like an eager update; before
+0.6.0-alpha.2 a 2.x update of lazy labels held no rows, and writing it
+emptied the file's tables.
+
+An in-place save can't write the category catalog or the identity and
+category links, so the check refuses edits of them (see "Category catalog"
+in the API docs). It compares with what the labels were read with; after a
+full save to the file they were read from, pass `savedToSource: true` to that
+save, or call `markSavedToSource(labels)` after writing its bytes there.
+Copies saved elsewhere need nothing.
 
 Every reader (`loadSlp`, `readSlp`, `readSlpLazy`, `readSlpStreaming`, and
 `loadSlpMetadata` and `validateSlpBuffer` in the lite build) throws

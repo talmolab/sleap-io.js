@@ -140,6 +140,12 @@ import {
   RecordingSession,
 } from "../../model/camera.js";
 import { Identity } from "../../model/identity.js";
+import { linkedRowsOf, recordLinks } from "../../model/loaded-links.js";
+import type { Category } from "../../model/category.js";
+import {
+  categoriesFromCatalog,
+  categoryCatalogSignature,
+} from "./category-catalog.js";
 import { Embedding } from "../../model/embedding.js";
 import { StreamingHdf5VideoBackend } from "../../video/streaming-hdf5-video.js";
 import { CropVideoBackend } from "../../video/crop-backend.js";
@@ -865,6 +871,7 @@ export async function readFromStreamingFile(
   // Read identities
   report(8);
   const identities = await readIdentitiesStreaming(file);
+  const categories = await readCategoriesStreaming(file);
 
   // Per-detection identity (SLP 2.5) + category (SLP 2.7), OWNER_INSTANCE. Applied
   // directly to concrete instances (non-lazy) or handed to the lazy store for
@@ -896,6 +903,11 @@ export async function readFromStreamingFile(
             inst.category = categoryCatalog[idx];
             inst.categoryScore = score;
           }
+        }
+        // The links as read, for the in-place save's check.
+        for (const ownerId of [...links.keys(), ...catLinks.keys()]) {
+          const inst = allInstances(ownerId);
+          if (inst) recordLinks(inst, ownerId);
         }
         for (const [ownerId, emb] of catEmbs) {
           const inst = allInstances(ownerId);
@@ -984,9 +996,14 @@ export async function readFromStreamingFile(
     suggestions,
     sessions,
     identities,
+    categories,
     provenance: (metadataJson?.provenance as Record<string, unknown>) ?? {},
     previewFrames,
   });
+  labels._loadedCategories = categoryCatalogSignature(labels.categories);
+  labels._linkedRows = linkedRowsOf(
+    labels.labeledFrames.flatMap((f) => f.instances),
+  );
   labels.sourceFormat = format3?.sourceFormat ?? null;
   labels._rawLegacyPoints = loadedRawLegacyPoints(formatId, legacy);
   labels._sourceFormatId = formatId;
@@ -1702,6 +1719,35 @@ async function readIdentitiesStreaming(
   } catch {
     return [];
   }
+}
+
+/**
+ * Read the `/categories` group (SLP 2.7) as `Labels.categories`: the `name`
+ * catalog with its optional `meta_owner`/`meta_key`/`meta_val` metadata, as
+ * the in-memory reader does. Empty when absent.
+ */
+async function readCategoriesStreaming(
+  file: StreamingH5File,
+): Promise<Category[]> {
+  // Errors propagate, as in the in-memory reader: an unreadable catalog must
+  // not read as "no categories".
+  if (!file.keys().includes("categories")) return [];
+  const children = await file.getKeys("categories");
+  if (!children.includes("name")) return [];
+  const text = async (path: string) =>
+    normalizeDatasetArray((await file.getDatasetValue(path)).value).map(
+      // A numeric dataset reads as its values' text, as Python's str().
+      (v) => decodeEntryText(v) ?? String(v ?? ""),
+    );
+  const names = await text("categories/name");
+  if (!children.includes("meta_owner")) return categoriesFromCatalog(names);
+  return categoriesFromCatalog(names, {
+    owners: normalizeDatasetArray(
+      (await file.getDatasetValue("categories/meta_owner")).value,
+    ).map(Number),
+    keys: await text("categories/meta_key"),
+    values: await text("categories/meta_val"),
+  });
 }
 
 /**

@@ -46,6 +46,7 @@ import { LabeledFrame } from "../model/labeled-frame.js";
 import { Skeleton } from "../model/skeleton.js";
 import { Video } from "../model/video.js";
 import { Identity } from "../model/identity.js";
+import { Category } from "../model/category.js";
 import { Embedding } from "../model/embedding.js";
 import type {
   MetadataKind,
@@ -1310,6 +1311,28 @@ export async function readLabels(
     const categoryNames = categoryNamesDs
       ? decodeStringArray(categoryNamesDs.value)
       : [];
+    // The catalog with each category's metadata (`category_metadata`: one
+    // JSON object per category, as Python writes it), as `Labels.categories`.
+    const categoryMetaDs = safeGetDs(file, "category_metadata");
+    const categoryMetaRaw = categoryMetaDs
+      ? decodeStringArray(categoryMetaDs.value)
+      : [];
+    const categories: Category[] = categoryNames.map((name, i) => {
+      const metadata: Record<string, string> = {};
+      if (categoryMetaRaw[i]) {
+        try {
+          const parsed = JSON.parse(categoryMetaRaw[i]);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            for (const [k, v] of Object.entries(parsed)) {
+              metadata[k] = typeof v === "string" ? v : JSON.stringify(v);
+            }
+          }
+        } catch {
+          // Unreadable metadata reads as none, as for identities.
+        }
+      }
+      return new Category({ name, metadata });
+    });
 
     // --- Frame map (by original 0-based video frameIdx). ---
     const frameMap = new Map<number, LabeledFrame>();
@@ -2397,6 +2420,7 @@ export async function readLabels(
       skeletons: skeleton ? [skeleton] : [],
       tracks: realTracks,
       identities,
+      categories,
       rois: staticRois,
       sessions,
       provenance,
@@ -3618,13 +3642,24 @@ export async function writeLabelsToBytes(
     for (const ig of fg.instanceGroups) registerIdentity(ig.identity);
   }
 
-  // Build unified category catalog (distinct non-empty strings in first-seen order).
+  // Build unified category catalog: the labels' catalog (`Labels.categories`,
+  // with its metadata), then the other non-empty strings in first-seen order,
+  // as Python seeds it with `labels.categories`.
   const categoryNames: string[] = [];
   const categoryToIdx = new Map<string, number>();
+  const categoryMetadata: Record<string, string>[] = [];
+  for (const category of labels.categories) {
+    if (!categoryToIdx.has(category.name)) {
+      categoryToIdx.set(category.name, categoryNames.length);
+    }
+    categoryNames.push(category.name);
+    categoryMetadata.push({ ...category.metadata });
+  }
   const registerCategory = (cat: string | null | undefined): void => {
     if (!cat || categoryToIdx.has(cat)) return;
     categoryToIdx.set(cat, categoryNames.length);
     categoryNames.push(cat);
+    categoryMetadata.push({});
   };
   if (pose) {
     for (const inst of pose.slottedInstances) {
@@ -3988,6 +4023,15 @@ export async function writeLabelsToBytes(
 
     if (categoryNames.length > 0) {
       writeStringDataset(f, "category_names", categoryNames);
+      // One JSON object per category, only when any category has metadata,
+      // as Python writes `category_metadata`.
+      if (categoryMetadata.some((m) => Object.keys(m).length > 0)) {
+        writeStringDataset(
+          f,
+          "category_metadata",
+          categoryMetadata.map((m) => JSON.stringify(m)),
+        );
+      }
     }
 
     // --- Standalone Detection Groups (presence-guarded). ---

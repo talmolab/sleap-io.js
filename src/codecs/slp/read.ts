@@ -129,6 +129,12 @@ import {
   RecordingSession,
 } from "../../model/camera.js";
 import { Identity } from "../../model/identity.js";
+import { linkedRowsOf, recordLinks } from "../../model/loaded-links.js";
+import type { Category } from "../../model/category.js";
+import {
+  categoriesFromCatalog,
+  categoryCatalogSignature,
+} from "./category-catalog.js";
 import { Embedding } from "../../model/embedding.js";
 import { LazyDataStore, LazyFrameList } from "../../model/lazy.js";
 import { buildVideoIdMap } from "../../model/video-id-map.js";
@@ -565,10 +571,15 @@ export async function readSlp(
       suggestions,
       sessions,
       identities,
+      categories: pdMaps.categories,
       provenance: (metadataJson?.provenance as Record<string, unknown>) ?? {},
       rois: staticRois,
       previewFrames,
     });
+    labels._loadedCategories = categoryCatalogSignature(labels.categories);
+    labels._linkedRows = linkedRowsOf(
+      labels.labeledFrames.flatMap((f) => f.instances),
+    );
     labels.sourceFormat = format3?.sourceFormat ?? null;
     labels._rawLegacyPoints = loadedRawLegacyPoints(formatId, legacy);
     labels._sourceFormatId = formatId;
@@ -1023,6 +1034,7 @@ export async function readSlpLazy(
       suggestions,
       sessions,
       identities,
+      categories: pdMaps.categories,
       provenance: (metadataJson?.provenance as Record<string, unknown>) ?? {},
       previewFrames,
     });
@@ -1033,6 +1045,10 @@ export async function readSlpLazy(
     // Replace the eager labeledFrames with lazy proxy
     labels._lazyFrameList = lazyFrames;
     labels._lazyDataStore = store;
+    labels._loadedCategories = categoryCatalogSignature(labels.categories);
+    labels._linkedRows = linkedRowsOf(
+      labels.labeledFrames.flatMap((f) => f.instances),
+    );
     labels.sourceFormat = format3?.sourceFormat ?? null;
     labels._rawLegacyPoints = loadedRawLegacyPoints(formatId, legacy);
     labels._sourceFormatId = formatId;
@@ -1696,7 +1712,25 @@ const readCategoryLinks = (
 function readCategoryCatalog(file: any): string[] {
   const ds = file.get("categories/name");
   if (!ds) return [];
-  return (ds.value ?? []).map(decodeStr);
+  // Array.from: a numeric dataset reads as its values' text (Python's str()).
+  return Array.from(ds.value ?? [], decodeStr);
+}
+
+/**
+ * Read the `/categories` group (SLP 2.7) as `Labels.categories`: the `name`
+ * catalog with the optional entity-attribute-value metadata
+ * (`meta_owner`/`meta_key`/`meta_val`), as Python's `read_categories`. The
+ * same in every layout. Empty when the group is absent.
+ */
+function readCategoryGroup(file: any): Category[] {
+  const names = readCategoryCatalog(file);
+  const owners = file.get("categories/meta_owner");
+  if (!owners) return categoriesFromCatalog(names);
+  return categoriesFromCatalog(names, {
+    owners: Array.from(owners.value ?? [], Number),
+    keys: Array.from(file.get("categories/meta_key")?.value ?? [], decodeStr),
+    values: Array.from(file.get("categories/meta_val")?.value ?? [], decodeStr),
+  });
 }
 
 /**
@@ -1812,6 +1846,8 @@ interface PerDetectionMaps {
   catLinks: Map<number, Map<number, [number, number | null]>>;
   catEmbs: Map<number, Map<number, Embedding>>;
   categoryCatalog: string[];
+  /** The catalog with each category's metadata (`Labels.categories`). */
+  categories: Category[];
 }
 
 function readPerDetectionMaps(
@@ -1825,6 +1861,7 @@ function readPerDetectionMaps(
     catLinks: readCategoryLinks(file, labelsPath, emscripten),
     catEmbs: readCategoryEmbeddings(file),
     categoryCatalog: readCategoryCatalog(file),
+    categories: readCategoryGroup(file),
   };
 }
 
@@ -1847,6 +1884,15 @@ function attachOwnerType(
     maps.catLinks.get(ownerType),
     maps.catEmbs.get(ownerType),
   );
+  // Instances: the links as read, for the in-place save's check.
+  if (ownerType === 0) {
+    for (const links of [maps.idLinks.get(0), maps.catLinks.get(0)]) {
+      for (const ownerId of links?.keys() ?? []) {
+        const owner = owners[ownerId];
+        if (owner) recordLinks(owner, ownerId);
+      }
+    }
+  }
 }
 
 /**

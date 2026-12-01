@@ -695,6 +695,7 @@ labels.bboxes;         // BoundingBox[]
 labels.centroids;      // Centroid[]
 labels.labelImages;    // LabelImage[]
 labels.identities;     // Identity[]
+labels.categories;     // Category[]: the category catalog with metadata (see below)
 labels.staticRois;     // Static (video-level) ROIs, e.g. arena boundaries
 labels.temporalRois;   // Frame-bound ROIs (flat view across frames)
 
@@ -956,6 +957,91 @@ const pred3d = new PredictedInstance3D({
   score: 0.95,
   pointScores: [0.99, 0.87],
 });
+```
+
+### Category catalog
+
+Detections name their category with a string (`instance.category`,
+`bbox.category`, ...). `labels.categories` is the catalog, as Python
+sleap-io's `Labels.categories`: each `Category` has a `name` and string
+`metadata` (for example a color), and the catalog may list categories no
+detection uses.
+
+The SLP readers (2.x and format 3.0, every read path) and the analysis HDF5
+reader fill it from the file (`/categories/name` with
+`meta_owner`/`meta_key`/`meta_val`, or `category_names` with
+`category_metadata`). The writers write it first, then any other category a
+detection names, so metadata and unused categories survive a round trip. The
+2.x streaming writer (`openSlpWriter` with the 2.x layout, and
+`saveSlpMergedFromStores` when it writes 2.x) writes the header's `categories`
+but no per-detection category links.
+
+- `copy()` copies the catalog and each instance's category; `extract()` keeps
+  the catalog entries the extracted detections use, as Python does;
+  `merge()` adds the other labels' entries whose names these labels lack (an
+  entry of the same name here wins).
+- **Names identify categories.** A detection's string names the *first*
+  catalog entry with that name. If the catalog holds two entries of the same
+  name (Python allows it), every detection linked to the second one is linked
+  to the first when this library writes the file.
+- Metadata values are strings, as Python declares them
+  (`dict[str, str]`). An analysis HDF5 file whose `category_metadata` holds
+  other JSON values (numbers, booleans, objects, `null`) reads them back as
+  their JSON text (`true` becomes `"true"`, where Python's `str()` would give
+  `"True"`).
+- **In-place saves.** An in-place save rewrites only the label tables, so
+  it can't write `/categories`, `/categories/links` or `/identity/links`.
+  `checkInPlaceWritable` therefore refuses (the caller does a full save)
+  when, compared with the file the labels were read from:
+  - the catalog changed (compared with the on-disk side's `categories` when
+    the caller gives them, otherwise with the catalog recorded when the labels
+    were read; labels not read from a file that have a catalog refuse);
+  - an instance's category or identity, or their scores, changed;
+  - instances were added or removed while any instance is linked, or (eager
+    labels) a linked instance moved to another row. Any add or remove in a
+    linked file takes the full-save path, also a harmless append after the
+    last linked instance;
+  - the labels are lazy and have links (rows can't be checked without reading
+    every frame): call `buildLabelTableUpdate`, which materializes them,
+    before `buildExpectedSidecars`, and the check is exact.
+
+  **Consumer contract.** The check compares with the file the labels were
+  read from. Saving copies elsewhere (drafts, exports, packages) needs
+  nothing. After a full save **to that file**, mark it once its bytes are on
+  disk, or the next in-place save of an edit is refused and a full save
+  follows:
+  - `saveSlp(labels, sourcePath, { savedToSource: true })` and `saveSlpSet`
+    with `savedToSource` mark it themselves after the file is written (a
+    save that fails marks nothing);
+  - after writing the bytes of `saveSlpToBytes` / `saveSlpStructureToBytes`
+    (plus any appended frames) to the source path yourself, call
+    `markSavedToSource(labels)`, before any further edit. Their
+    `savedToSource` option marks when the bytes are built, before you write
+    them, so prefer `markSavedToSource`;
+  - `openSlpWriter(labels, { savedToSource: true })` marks on `close()` (when
+    the bytes are returned) or `writeToSink` (after the sink closes). It
+    requires the frames to be appended in the order the labels hold them;
+    otherwise the recorded rows are wrong.
+
+  Limits: a marked save of **lazy** labels with links can't say what links
+  the file holds (a lazy save copies the store's links, not edits of frames
+  already read), so the check refuses until the file is read again or a save
+  of materialized labels is marked. Two live `Labels` of one file: after one
+  is saved and marked, an in-place save from the other would mix its tables
+  with the first one's links, so don't keep a second live `Labels` of a file
+  you overwrite.
+  Build the `expected` side with `buildExpectedSidecars(labels)`. Categories
+  of boxes, centroids, masks and ROIs are not checked (no annotation edit is).
+  `buildLabelTableUpdate` materializes lazy labels in either layout, so an
+  in-place save of lazy labels costs what an eager one does.
+
+```ts
+import { Category } from "@talmolab/sleap-io.js";
+
+labels.categories = [
+  new Category({ name: "adult", metadata: { color: "#ff0000" } }),
+];
+instance.category = "adult";
 ```
 
 ### 3D Fields on Existing Types

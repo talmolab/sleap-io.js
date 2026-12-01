@@ -239,9 +239,16 @@ export async function saveSlp(
     unlabeledAs?: UnlabeledAs;
     slpVersion?: SlpVersion;
     preview?: PreviewOption;
+    /**
+     * `filename` is the file the labels were read from: record the catalog
+     * and links written, for later in-place saves (see
+     * `SlpWriteOptions.savedToSource`). Leave unset for copies.
+     */
+    savedToSource?: boolean;
   },
 ): Promise<void> {
   await writeSlp(filename, labels, {
+    savedToSource: options?.savedToSource,
     embed: options?.embed ?? false,
     restoreOriginalVideos: options?.restoreOriginalVideos ?? true,
     embedAllVideos: options?.embedAllVideos,
@@ -321,6 +328,7 @@ export {
   buildVideoSignatures,
   buildExpectedSidecars,
   checkInPlaceWritable,
+  markSavedToSource,
   onDiskTableFromMeta,
   onDiskColumnTableFromMeta,
   onDiskTablesFromFile,
@@ -515,6 +523,11 @@ export async function saveSlpSet(
     imageQuality?: number | null;
     unlabeledAs?: UnlabeledAs;
     slpVersion?: SlpVersion;
+    /**
+     * Each file is the one its labels were read from (see `saveSlp`'s
+     * `savedToSource`). Leave unset for copies.
+     */
+    savedToSource?: boolean;
   },
 ): Promise<void> {
   // Refuse the whole set before writing any file: bad image options, an

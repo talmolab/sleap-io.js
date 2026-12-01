@@ -1,3 +1,4 @@
+import { recordLinks } from "./loaded-links.js";
 import { LabeledFrame } from "./labeled-frame.js";
 import { Instance, PredictedInstance, type Track } from "./instance.js";
 import type { Skeleton } from "./skeleton.js";
@@ -147,6 +148,12 @@ export class LazyDataStore {
    * stale positions (see `Labels._rawLegacyPoints`). @internal
    */
   rawLegacyPoints = false;
+
+  /**
+   * The linked instances materialized so far, by `/instances` row (see
+   * `Labels._linkedRows`). @internal
+   */
+  _linkedRows = new Map<number, object>();
 
   /** Identity catalog for resolving per-instance identity links (SLP 2.5). @internal */
   identities?: Identity[];
@@ -366,6 +373,11 @@ export class LazyDataStore {
       }
       const catEmb = this._instanceCategoryEmbeddings?.get(instIdx);
       if (catEmb) instance.categoryEmbedding = catEmb;
+      // The links as read, for the in-place save's check.
+      if (link || catLink) {
+        recordLinks(instance, instIdx);
+        this._linkedRows.set(instIdx, instance);
+      }
 
       instanceById.set(instIdx, instance);
       this._instanceRow.set(instance, instIdx);
