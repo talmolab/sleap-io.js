@@ -240,8 +240,9 @@ export async function saveSlp(
     slpVersion?: SlpVersion;
     preview?: PreviewOption;
     /**
-     * `filename` is the file the labels were read from: record the catalog
-     * and links written, for later in-place saves (see
+     * `filename` is the file the labels were read from: record the written
+     * layout (`sourceFormatId`, remembered layout) and the catalog and links
+     * written, for later `"auto"` and in-place saves (see
      * `SlpWriteOptions.savedToSource`). Leave unset for copies.
      */
     savedToSource?: boolean;
@@ -338,6 +339,7 @@ export type {
   LabelTable,
   LabelTableRows,
   LabelTableUpdate,
+  MarkSavedToSourceOptions,
   OnDiskMember,
   OnDiskTable,
   OnDiskTables,

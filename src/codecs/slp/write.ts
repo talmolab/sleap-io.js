@@ -76,6 +76,7 @@ import {
 import {
   type SlpLayout,
   type SlpVersion,
+  checkSlpLayout,
   checkSlpVersion,
   getV3Defaults,
   SLP_FORMAT3_ID,
@@ -170,14 +171,17 @@ export class ExportCancelled extends Error {
 export type SlpWriteOptions = {
   /**
    * Set when these bytes become the file the labels were read from (the file
-   * a later in-place save patches): the save then records the category
-   * catalog and the instances' links it wrote, which the in-place check
-   * compares with. Leave it unset for copies (drafts, exports, packages):
-   * they record nothing, so an edit stays refused in place until a full save
-   * to the source is marked. `writeSlp`/`saveSlp` record it only after the
-   * file is written; the bytes functions record it when the bytes are built,
-   * before the caller writes them, so with those prefer calling
-   * {@link markSavedToSource} once the bytes are on disk.
+   * a later in-place save patches): the save then records both the written
+   * SLP layout (remembered for future `"auto"` saves, `Labels.sourceFormatId`,
+   * and ending the raw-legacy exemption on format 3.0) and the category
+   * catalog and instances' links it wrote, which the in-place check compares
+   * with. Leave it unset for copies (drafts, exports, packages): they mutate
+   * nothing on `labels`, so background autosaves or 2.x copies cannot alter
+   * layout state or bypass in-place refusals until a full save to the source
+   * is marked. `writeSlp`/`saveSlp` record it only after the file is written
+   * (a failed write records nothing); the bytes functions record it when the
+   * bytes are built, before the caller writes them, so with those prefer
+   * calling {@link markSavedToSource} once the bytes are on disk.
    */
   savedToSource?: boolean;
   embed?: EmbedOption;
@@ -1062,18 +1066,21 @@ function decideLayout(
  *
  * With `slpVersion: "auto"` (the default of every writer), the layout is:
  *
- * 1. the layout the labels were last saved in, when that was format 3.0;
+ * 1. the layout the labels were last saved to their source in
+ *    (`savedToSource: true` or {@link markSavedToSource}), when that was
+ *    format 3.0;
  * 2. the 2.x layout for labels loaded from a 3.0 file with `format3: "edit"`
  *    (the caller chose to save that layout and drop what it cannot store);
  * 3. format 3.0 when the format 3.0 defaults are on ({@link setV3Defaults});
  * 4. format 3.0 when the labels, or any of their records, were loaded from a
  *    3.0 file without `"edit"`, so a file never changes layout silently
  *    (copies, extracts and materialized labels keep this) — unless the labels
- *    were since saved in the 2.x layout;
+ *    were since saved to their source in the 2.x layout;
  * 5. format 3.0 when the labels hold what only format 3.0 can store: points
- *    marked as not labelled, metadata on instances, frames or bounding boxes,
- *    or unknown columns kept from a newer file. This warns once
- *    (`console.warn`), naming the content;
+ *    marked as not labelled, occluded estimates (hidden points with
+ *    coordinates), metadata on instances, frames or bounding boxes, or unknown
+ *    columns kept from a newer file. This warns once (`console.warn`), naming
+ *    the content;
  * 6. the 2.x layout otherwise.
  *
  * Several files written together share one layout: format 3.0 if any of them
@@ -1159,33 +1166,59 @@ function captureSourceState(labels: Labels, wroteLinks: boolean): () => void {
   };
 }
 
+/** Options for {@link markSavedToSource}. */
+export type MarkSavedToSourceOptions = {
+  /**
+   * The SLP layout the save wrote (`"v2"` or `"v3"`). When omitted, resolved
+   * from `labels` with `slpVersion: "auto"` (matching a default save, without
+   * warning). Pass this when the save used an explicit `slpVersion` (`"v2"` or
+   * `"v3"`) that may differ from `"auto"`.
+   */
+  layout?: SlpLayout;
+};
+
 /**
- * Mark the last full save of `labels` as written to the file they were read
- * from, the file a later in-place save patches: records the category catalog
- * and the instances' links as they are now, which the in-place check
+ * Mark a full save of `labels` as written to the file they were read from (the
+ * file a later in-place save patches): records both the written SLP layout
+ * (remembered for future `"auto"` saves, updating `Labels.sourceFormatId`, and
+ * ending the raw-legacy exemption on format 3.0) and the category catalog and
+ * instances' links as they are now, which the in-place check
  * (`checkInPlaceWritable` with {@link buildExpectedSidecars}) compares with.
  *
  * Call it after the bytes of a full save (`saveSlpToBytes`,
  * `saveSlpStructureToBytes` plus the embedded frames, ...) are written to the
  * source path, before any further edit; `saveSlp` with `savedToSource: true`
- * does it after writing the file. Saving copies elsewhere needs nothing. For
- * a 2.x streaming writer, which writes no links, pass `savedToSource` to
- * `openSlpWriter` instead. Lazy labels with links: what the file's links hold
- * is recorded as unknown (a lazy save copies the store's links, not edits of
- * frames read), so in-place saves stay refused until the file is read again
- * or a save of materialized labels is marked.
+ * does it after writing the file. Saving copies elsewhere needs nothing and
+ * leaves `labels`'s layout and source state untouched. When the save used an
+ * explicit `slpVersion` (`"v2"` or `"v3"`) that may differ from `"auto"`, pass
+ * `{ layout }`. For a 2.x streaming writer, which writes no links, pass
+ * `savedToSource: true` to `openSlpWriter` instead. Lazy labels with links:
+ * what the file's links hold is recorded as unknown (a lazy save copies the
+ * store's links, not edits of frames read), so in-place saves stay refused
+ * until the file is read again or a save of materialized labels is marked.
+ *
+ * @throws {TypeError} If `options.layout` is set and is not `"v2"` or `"v3"`.
  */
-export function markSavedToSource(labels: Labels): void {
+export function markSavedToSource(
+  labels: Labels,
+  options?: MarkSavedToSourceOptions,
+): void {
+  const layout =
+    options?.layout !== undefined
+      ? checkSlpLayout(options.layout)
+      : resolveSlpVersion(labels, "auto", { warn: false });
+  rememberSavedLayout(labels, layout);
   captureSourceState(labels, true)();
 }
 
 /**
- * Remember the layout labels were just saved in, as every full save of a
- * `Labels` does: the next `"auto"` save keeps it, and
- * `Labels.sourceFormatId` reports it. A save in format 3.0 also ends the
- * mark of labels loaded raw from a file older than 3.0
- * (`Labels._rawLegacyPoints`): their hidden coordinates are occluded
- * estimates from then on, as in Python sleap-io.
+ * Remember the layout labels were saved to their source file in (called only
+ * when a save becomes the labels' source via `savedToSource: true` or
+ * {@link markSavedToSource}): the next `"auto"` save keeps it, and
+ * `Labels.sourceFormatId` reports it. A save in format 3.0 also ends the mark
+ * of labels loaded raw from a file older than 3.0 (`Labels._rawLegacyPoints`):
+ * their hidden coordinates are occluded estimates from then on, as in Python
+ * sleap-io.
  */
 function rememberSavedLayout(labels: Labels, layout: SlpLayout): void {
   labels._slpLayout = layout;
@@ -2187,15 +2220,17 @@ export class SlpStreamWriter {
     frames: new Map<string, MetadataKind>(),
     bboxes: new Map<string, MetadataKind>(),
   };
-  /** The header labels, which remember the layout once the file is done. */
+  /**
+   * The header labels, which record layout and source state when the writer
+   * was opened with `savedToSource: true` and finishes.
+   */
   private headerLabels: Labels | null = null;
-  /** What a finished save of the header labels records (see rememberSavedLayout). */
+  /** What a finished source save of the header labels records. */
   private rememberSave(labels: Labels): void {
+    if (!savedToSourceWriters.has(this)) return;
     rememberSavedLayout(labels, this.layout);
     // The 2.x streaming writer writes no per-detection links.
-    if (savedToSourceWriters.has(this)) {
-      captureSourceState(labels, this.layout === "v3")();
-    }
+    captureSourceState(labels, this.layout === "v3")();
   }
   /** The identity catalog written in the header. */
   private identities: Identity[] = [];
@@ -3620,13 +3655,19 @@ async function writeSlpBytes(
     includeEmbeddedData,
     imageFormat,
   });
-  // The next "auto" save keeps the layout. A save that became the labels'
-  // source file also records the catalog and links it wrote, which a later
-  // in-place save compares with; a copy records nothing. The caller of the
-  // bytes says when (see writeSlp, which waits for the file).
-  rememberSavedLayout(labels, layout);
+  // Only a save marked as becoming the labels' source file records the written
+  // layout (`rememberSavedLayout`) and the catalog/links snapshot
+  // (`captureSourceState`); copies, drafts and exports mutate nothing on
+  // `labels`. The caller of the bytes says when (see `writeSlp`, which waits
+  // for the file).
   const commit = options?.savedToSource
-    ? captureSourceState(labels, true)
+    ? (() => {
+        const applySource = captureSourceState(labels, true);
+        return () => {
+          rememberSavedLayout(labels, layout);
+          applySource();
+        };
+      })()
     : () => {};
   return { bytes, commit };
 }

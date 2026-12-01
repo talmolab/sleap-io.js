@@ -88,7 +88,7 @@ const labels = await loadSlp("/data/session.slp", {
 - `options.format3`: what a later save may do with an SLP format 3.0 file: `"keep"` (default) loads it editable and saves keep format 3.0; `"view"` marks it view-only, so every SLP writer refuses it; `"edit"` saves it in the 2.x layout, dropping what that layout cannot store; `"ask"` throws `SlpFormat3ChoiceError` with a summary of the file, for applications that ask the user first. Without the option, a file holding content this version does not read (the summary's `unreadTables`) throws as `"ask"` does. Ignored for files before 3.0; any other value throws a `TypeError`. See "Opening a format 3.0 file" in the usage guide.
 - `options.cleanLegacyPoints`: whether to clean up the points of a file older than SLP format 3.0, as Python sleap-io's `clean_legacy_points` (default `true`): hidden points get NaN coordinates and stay labelled (absent), and visible points without coordinates become hidden. `false` keeps the stored points as they are. Files in format 3.0 are never changed.
 - `options.legacyHidden`: how hidden points in a file older than 3.0 are read, as Python's `legacy_hidden`: `"absent"` (default) or `"unlabeled"` (not labelled). `"unlabeled"` with `cleanLegacyPoints: false` throws a `TypeError`, as does any other value of either option, before anything is read. The same two options are taken by `loadSlpSet`, `readSlp`, `readSlpLazy` and `readSlpStreaming`. See "Hidden points in files older than format 3.0" in the usage guide.
-- After a raw load, `labels.cleanLegacyPoints(legacyHidden?)` applies the same cleanup in memory and returns the number of points changed (0 unless `labels.sourceFormatId`, the `format_id` of the source file or of the last save, is below 3.0). `sourceFormatId` is `null` for labels built in memory; a save in format 3.0 sets it to 3.0, and a 2.x save keeps a value below 3.0 and otherwise leaves `null`, as Python's `Labels.source_format_id`.
+- After a raw load, `labels.cleanLegacyPoints(legacyHidden?)` applies the same cleanup in memory and returns the number of points changed (0 unless `labels.sourceFormatId`, the `format_id` of the source file or of the last source save, is below 3.0). `sourceFormatId` is `null` for labels built in memory; a save marked as written to the source (`savedToSource: true` or `markSavedToSource`) in format 3.0 sets it to 3.0, and a 2.x source save keeps a value below 3.0 and otherwise leaves `null`, as Python's `Labels.source_format_id`. Copies saved without `savedToSource` leave `sourceFormatId` unchanged.
 
 ### `saveSlp(labels, filename, options)`
 Write `.slp` (Node/Electron).
@@ -113,7 +113,8 @@ await saveSlp(labels, "/tmp/roundtrip.slp", {
 - `options.imageFormat`: the image format embedded frames are stored in, as Python's `image_format`: `"png"` (lossless) or `"jpg"` (lossy, smaller); `"jpeg"` is stored as `"jpg"`. With it, frames already encoded in that format are stored verbatim and the rest are decoded and encoded in it, including the images of already-embedded videos stored in another format (a PNG package becomes a JPEG one); a grayscale video stores one-channel images. Omitted (default): new frames are stored as PNG and already-embedded images are copied as they are. See "Image format" in the usage guide.
 - `options.imageQuality`: JPEG quality (0-100, default 95) with `"jpg"`, or PNG compression level (0-9) with `"png"`, as Python's `image_quality`. Needs an explicit `imageFormat`. Frames stored verbatim keep their bytes.
 - Invalid `imageFormat` / `imageQuality` throw before anything is written.
-- `options.slpVersion`: the layout written. `"auto"` (default) writes format 3.0 when the labels were last saved in format 3.0; otherwise the 2.x layout for labels loaded with `format3: "edit"`; otherwise format 3.0 when the format 3.0 defaults are on (`setV3Defaults`), the labels were loaded from a 3.0 file (and not since saved in the 2.x layout), or they hold what only 3.0 can store, including occluded estimates (hidden points with coordinates) unless the labels were loaded raw (`cleanLegacyPoints: false`) from a file older than 3.0 (with a warning); and the 2.x layout in every other case. `"v2"` always writes the 2.x layout and `"v3"` always format 3.0. Any other value throws before anything is written. See "Which layout a save writes" in the usage guide.
+- `options.slpVersion`: the layout written. `"auto"` (default) writes format 3.0 when the labels were last saved to their source in format 3.0; otherwise the 2.x layout for labels loaded with `format3: "edit"`; otherwise format 3.0 when the format 3.0 defaults are on (`setV3Defaults`), the labels were loaded from a 3.0 file (and not since saved to their source in the 2.x layout), or they hold what only 3.0 can store, including occluded estimates (hidden points with coordinates) unless the labels were loaded raw (`cleanLegacyPoints: false`) from a file older than 3.0 (with a warning); and the 2.x layout in every other case. `"v2"` always writes the 2.x layout and `"v3"` always format 3.0. Any other value throws before anything is written. See "Which layout a save writes" in the usage guide.
+- `options.savedToSource`: set `true` when writing to the file `labels` were read from (so the save records both the written layout/`sourceFormatId` and the category catalog + instance links after the write succeeds). Leave unset for copies, drafts, and exports so `labels` are not mutated.
 
 ### `saveSlpToBytes(labels, options)`
 Serialize Labels to SLP format and return the bytes. Works in both Node.js and browser environments.
@@ -123,7 +124,7 @@ const bytes: Uint8Array = await saveSlpToBytes(labels, { embed: false });
 ```
 
 - `labels`: `Labels` object to serialize.
-- `options`: the same `embed`, `embedAllVideos`, `onProgress`, `restoreOriginalVideos`, `imageFormat`, `imageQuality` and `slpVersion` options as `saveSlp`.
+- `options`: the same `embed`, `embedAllVideos`, `onProgress`, `restoreOriginalVideos`, `imageFormat`, `imageQuality`, `slpVersion` and `savedToSource` options as `saveSlp` (when writing the returned bytes to the source file yourself, prefer calling `markSavedToSource(labels, { layout? })` after the write succeeds rather than setting `savedToSource: true`).
 - Returns `Promise<Uint8Array>`.
 
 ### `loadVideo(source, options)`
@@ -1005,23 +1006,29 @@ but no per-detection category links.
     every frame): call `buildLabelTableUpdate`, which materializes them,
     before `buildExpectedSidecars`, and the check is exact.
 
-  **Consumer contract.** The check compares with the file the labels were
-  read from. Saving copies elsewhere (drafts, exports, packages) needs
-  nothing. After a full save **to that file**, mark it once its bytes are on
-  disk, or the next in-place save of an edit is refused and a full save
-  follows:
+  **Consumer contract.** Both the remembered layout (`_slpLayout`,
+  `sourceFormatId`, raw-legacy exemption) and the in-place sidecar state
+  (category catalog and instance links) track the file the labels were read
+  from. Saving copies elsewhere (autosave drafts, exports, packages) needs
+  nothing and mutates none of that state on `labels`. After a full save **to
+  that file**, mark it once its bytes are on disk, or the remembered layout
+  stays unchanged and the next in-place save of a catalog/link edit is refused
+  and a full save follows:
   - `saveSlp(labels, sourcePath, { savedToSource: true })` and `saveSlpSet`
-    with `savedToSource` mark it themselves after the file is written (a
-    save that fails marks nothing);
+    with `savedToSource` mark both layout and catalog/links themselves after
+    the file is written (a save that fails marks nothing);
   - after writing the bytes of `saveSlpToBytes` / `saveSlpStructureToBytes`
     (plus any appended frames) to the source path yourself, call
-    `markSavedToSource(labels)`, before any further edit. Their
-    `savedToSource` option marks when the bytes are built, before you write
-    them, so prefer `markSavedToSource`;
-  - `openSlpWriter(labels, { savedToSource: true })` marks on `close()` (when
-    the bytes are returned) or `writeToSink` (after the sink closes). It
-    requires the frames to be appended in the order the labels hold them;
-    otherwise the recorded rows are wrong.
+    `markSavedToSource(labels)` (or `markSavedToSource(labels, { layout })`
+    when the save used an explicit `slpVersion` — `"v2"` or `"v3"` — that may
+    differ from `"auto"`), before any further edit. When `layout` is omitted,
+    it is resolved with `resolveSlpVersion(labels, "auto", { warn: false })`.
+    Their `savedToSource` option marks when the bytes are built, before you
+    write them, so prefer `markSavedToSource`;
+  - `openSlpWriter(labels, { savedToSource: true })` marks both layout and
+    catalog/links on `close()` (when the bytes are returned) or `writeToSink`
+    (after the sink closes). It requires the frames to be appended in the order
+    the labels hold them; otherwise the recorded rows are wrong.
 
   Limits: a marked save of **lazy** labels with links can't say what links
   the file holds (a lazy save copies the store's links, not edits of frames

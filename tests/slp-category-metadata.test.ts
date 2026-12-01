@@ -21,6 +21,7 @@ import {
   checkInPlaceWritable,
   onDiskTablesFromFile,
   openSlpWriter,
+  resolveSlpVersion,
   saveSlpMergedFromStores,
   markSavedToSource,
   saveSlpStructureToBytes,
@@ -1261,6 +1262,58 @@ describe("in-place saves: failed saves, lazy saves to the source, replaced insta
       ),
     );
     expect((await check(original, back)).ok).toBe(false);
+  });
+
+  it("savedToSource and markSavedToSource update both links/catalog and remembered layout together", async () => {
+    const original = await linkedFile();
+    const labels = await loadSlp(original, { openVideos: false });
+    expect(labels._slpLayout).toBeNull();
+    expect(labels.sourceFormatId).toBeLessThan(3);
+
+    // Edit category metadata, instance category link, and hide a point (occluded).
+    labels.categories[0].metadata.color = "#123456";
+    frame0(labels).instances[0].category = "plain";
+    const pt = frame0(labels).instances[0].points[0];
+    pt.visible = false;
+
+    // Background autosave (saveSlpStructureToBytes without savedToSource)
+    // leaves BOTH layout and catalog/links state untouched.
+    await saveSlpStructureToBytes(labels, { embed: false, preview: false });
+    expect(labels._slpLayout).toBeNull();
+    expect(labels.sourceFormatId).toBeLessThan(3);
+    expect((await check(original, labels)).ok).toBe(false);
+
+    // Full save to bytes (writes format 3.0) + markSavedToSource updates BOTH
+    // remembered layout and catalog/links snapshot.
+    const savedV3 = await saveSlpToBytes(labels);
+    expect(labels._slpLayout).toBeNull();
+    markSavedToSource(labels);
+    expect(labels._slpLayout).toBe("v3");
+    expect(labels.sourceFormatId).toBe(3);
+    expect(await check(savedV3, labels)).toEqual({ ok: true });
+
+    // Even after unhiding the point (no occluded estimates left), layout sticks
+    // to format 3.0 and in-place save against the newly written 3.0 file works.
+    pt.visible = true;
+    expect(resolveSlpVersion(labels, "auto", { warn: false })).toBe("v3");
+    expect(await check(savedV3, labels)).toEqual({ ok: true });
+
+    // A non-source 2.x copy leaves layout at "v3" and catalog/links intact.
+    await saveSlpToBytes(labels, { slpVersion: "v2", unlabeledAs: "absent" });
+    expect(labels._slpLayout).toBe("v3");
+    expect(labels.sourceFormatId).toBe(3);
+    expect(await check(savedV3, labels)).toEqual({ ok: true });
+
+    // Explicit source downgrade with savedToSource: true updates BOTH layout
+    // and catalog/links together.
+    labels.categories[0].metadata.color = "#654321";
+    const savedV2 = await saveSlpToBytes(labels, {
+      slpVersion: "v2",
+      savedToSource: true,
+    });
+    expect(labels._slpLayout).toBe("v2");
+    expect(labels.sourceFormatId).toBeNull();
+    expect(await check(savedV2, labels)).toEqual({ ok: true });
   });
 });
 
