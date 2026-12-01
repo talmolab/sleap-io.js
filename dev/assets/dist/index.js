@@ -110,6 +110,7 @@ import {
   computeTrails,
   configureLibavDecoder,
   configureWebDemuxer,
+  countHiddenLeadingSamples,
   createDecodeWorker,
   createSkeletonFromCategory,
   createVideoBackend,
@@ -134,6 +135,7 @@ import {
   drawSquare,
   drawTrails,
   drawTriangle,
+  editListStartTime,
   encodePngPixels,
   encodeRle,
   encodeWkb,
@@ -253,7 +255,7 @@ import {
   writeGeoJSON,
   writeLabelTablesInPlace,
   writeSkeletonJson
-} from "./chunk-NVWSQRND.js";
+} from "./chunk-2ZNWLJT2.js";
 import {
   Camera,
   CameraGroup,
@@ -3566,6 +3568,7 @@ export {
   computeTrails,
   configureLibavDecoder,
   configureWebDemuxer,
+  countHiddenLeadingSamples,
   createDataYaml,
   createDecodeWorker,
   createSkeletonFromCategory,
@@ -3599,6 +3602,7 @@ export {
   drawSquare,
   drawTrails,
   drawTriangle,
+  editListStartTime,
   encodePng,
   encodeRle,
   encodeWkb,

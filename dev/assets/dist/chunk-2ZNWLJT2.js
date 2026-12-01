@@ -4675,6 +4675,10 @@ var CropVideoBackend = class _CropVideoBackend {
   get frameNumbers() {
     return this.inner.frameNumbers;
   }
+  /** Inner backend's edit-list-hidden frame count (delegated; #274). */
+  get hiddenLeadingFrames() {
+    return this.inner.hiddenLeadingFrames;
+  }
   /** Inner backend's embedded blob format (delegated; a crop is spatial). */
   get embeddedFormat() {
     return this.inner.embeddedFormat;
@@ -4849,6 +4853,10 @@ var GrayscaleVideoBackend = class _GrayscaleVideoBackend {
   /** Inner backend's embedded frame numbers (delegated; channel-forcing is frame-preserving). */
   get frameNumbers() {
     return this.inner.frameNumbers;
+  }
+  /** Inner backend's edit-list-hidden frame count (delegated; #274). */
+  get hiddenLeadingFrames() {
+    return this.inner.hiddenLeadingFrames;
   }
   /** Inner backend's embedded blob format (delegated). */
   get embeddedFormat() {
@@ -5617,6 +5625,25 @@ function backendTypeName(video) {
   return video.backend?.constructor?.name ?? "";
 }
 
+// src/video/edit-list.ts
+function editListStartTime(entries) {
+  if (!entries?.length) return null;
+  for (const entry of entries) {
+    if (entry.segment_duration === 0) continue;
+    if (entry.media_time === -1) continue;
+    return entry.media_time;
+  }
+  return null;
+}
+function countHiddenLeadingSamples(sortedTimes, startTime) {
+  if (startTime === null) return 0;
+  let hidden = 0;
+  while (hidden < sortedTimes.length && sortedTimes[hidden] < startTime) {
+    hidden += 1;
+  }
+  return hidden >= sortedTimes.length ? 0 : hidden;
+}
+
 // src/video/libav-h264-decoder.ts
 import {
   CustomVideoDecoder,
@@ -6070,11 +6097,21 @@ import {
   EncodedPacketSink,
   ALL_FORMATS
 } from "mediabunny";
+var ISOBMFF_MIME_TYPES = /* @__PURE__ */ new Set(["video/mp4", "video/quicktime"]);
+async function isIsobmff(input) {
+  try {
+    return ISOBMFF_MIME_TYPES.has((await input.getFormat()).mimeType);
+  } catch {
+    return false;
+  }
+}
 var MediaBunnyVideoBackend = class _MediaBunnyVideoBackend {
   filename;
   shape;
   fps;
   dataset = null;
+  /** Frames an MP4/MOV edit list hides; see {@link VideoBackend.hiddenLeadingFrames}. */
+  hiddenLeadingFrames = 0;
   input = null;
   sink = null;
   _frameTimes = [];
@@ -6148,6 +6185,15 @@ var MediaBunnyVideoBackend = class _MediaBunnyVideoBackend {
         this._frameTimes.push(packet.timestamp);
       }
       this._frameTimes.sort((a, b) => a - b);
+      if (await isIsobmff(this.input)) {
+        this.hiddenLeadingFrames = countHiddenLeadingSamples(
+          this._frameTimes,
+          0
+        );
+        if (this.hiddenLeadingFrames > 0) {
+          this._frameTimes = this._frameTimes.slice(this.hiddenLeadingFrames);
+        }
+      }
     } catch (error) {
       this._frameTimes = [];
       this.sink = null;
@@ -9897,6 +9943,14 @@ var Mp4BoxVideoBackend = class {
   shape;
   fps;
   dataset;
+  /**
+   * Frames an MP4/MOV edit list hides (#274); see
+   * {@link VideoBackend.hiddenLeadingFrames}. They stay in {@link samples} (later
+   * frames need them as decode references) but are not part of the public frame
+   * index: public frame `i` is `samples[i + hiddenLeadingFrames]`. Every
+   * internal index (cache, keyframes, decode ranges) is a `samples` index.
+   */
+  hiddenLeadingFrames;
   ready;
   mp4box;
   mp4boxFile;
@@ -9945,6 +9999,7 @@ var Mp4BoxVideoBackend = class {
     const asRange = isRangeSource(source);
     this.filename = asRange ? options?.filename ?? "" : source instanceof Blob ? source.name ?? "" : source;
     this.dataset = null;
+    this.hiddenLeadingFrames = 0;
     this.headers = options?.headers ?? {};
     this.samples = [];
     this.keyframeIndices = [];
@@ -9974,6 +10029,8 @@ var Mp4BoxVideoBackend = class {
   }
   async getFrame(frameIndex, opts) {
     await this.ready;
+    if (frameIndex < 0) return null;
+    frameIndex += this.hiddenLeadingFrames;
     if (frameIndex < 0 || frameIndex >= this.samples.length) return null;
     if (this.cache.has(frameIndex)) {
       return this.takeFromCache(frameIndex, opts);
@@ -10020,6 +10077,7 @@ var Mp4BoxVideoBackend = class {
    */
   decodeAhead(fromFrame, opts) {
     if (!this.samples.length) return;
+    fromFrame = Math.max(0, fromFrame) + this.hiddenLeadingFrames;
     if (opts?.signal?.aborted) return;
     if (this.aheadScheduled) return;
     const probe = fromFrame + DECODE_AHEAD_MARGIN;
@@ -10047,7 +10105,7 @@ var Mp4BoxVideoBackend = class {
   }
   async getFrameTimes() {
     await this.ready;
-    return this.samples.map((sample) => sample.timestamp / 1e6);
+    return this.samples.slice(this.hiddenLeadingFrames).map((sample) => sample.timestamp / 1e6);
   }
   /**
    * The parse result (sample table, keyframe indices, decoder config, shape/fps)
@@ -10072,7 +10130,8 @@ var Mp4BoxVideoBackend = class {
       },
       shape: this.shape,
       fps: this.fps,
-      fileSize: this.fileSize
+      fileSize: this.fileSize,
+      hiddenLeadingFrames: this.hiddenLeadingFrames
     };
   }
   /**
@@ -10082,8 +10141,12 @@ var Mp4BoxVideoBackend = class {
    */
   nearestKeyframe(frameIndex) {
     if (!this.samples.length) return 0;
-    const clamped = Math.max(0, Math.min(frameIndex, this.samples.length - 1));
-    return this.findKeyframeBefore(clamped);
+    const hidden = this.hiddenLeadingFrames;
+    const clamped = Math.max(
+      hidden,
+      Math.min(frameIndex + hidden, this.samples.length - 1)
+    );
+    return Math.max(0, this.findKeyframeBefore(clamped) - hidden);
   }
   close() {
     if (this.decoder) {
@@ -10142,7 +10205,7 @@ var Mp4BoxVideoBackend = class {
     this.extractSamples();
     const duration = this.videoTrack.duration / this.videoTrack.timescale;
     this.fps = duration ? this.samples.length / duration : void 0;
-    const frameCount = this.samples.length;
+    const frameCount = this.samples.length - this.hiddenLeadingFrames;
     const height = this.videoTrack.video.height;
     const width = this.videoTrack.video.width;
     this.shape = [frameCount, height, width, 3];
@@ -10226,6 +10289,11 @@ var Mp4BoxVideoBackend = class {
     this.samples.forEach((sample, index) => {
       if (sample.isKeyframe) this.keyframeIndices.push(index);
     });
+    const trak = this.mp4boxFile.getTrackById(this.videoTrack.id);
+    this.hiddenLeadingFrames = countHiddenLeadingSamples(
+      this.samples.map((sample) => sample.cts),
+      editListStartTime(trak?.edts?.elst?.entries)
+    );
   }
   findKeyframeBefore(frameIndex) {
     let result = 0;
@@ -10689,6 +10757,13 @@ var WorkerMp4BoxBackend = class _WorkerMp4BoxBackend {
   shape;
   fps;
   dataset;
+  /**
+   * Frames an MP4/MOV edit list hides (#274), from the parse result; see
+   * {@link VideoBackend.hiddenLeadingFrames}. Public frame `i` is
+   * `samples[i + hiddenLeadingFrames]`; every internal index (cache, keyframes,
+   * worker decode ranges) is a `samples` index.
+   */
+  hiddenLeadingFrames;
   worker;
   samples;
   keyframeIndices;
@@ -10715,6 +10790,7 @@ var WorkerMp4BoxBackend = class _WorkerMp4BoxBackend {
     this.samples = params.parseResult.samples;
     this.keyframeIndices = params.parseResult.keyframeIndices;
     this.samplesLength = this.samples.length;
+    this.hiddenLeadingFrames = params.parseResult.hiddenLeadingFrames ?? 0;
     this.shape = params.parseResult.shape;
     this.fps = params.parseResult.fps;
     this.dataset = null;
@@ -10809,6 +10885,8 @@ var WorkerMp4BoxBackend = class _WorkerMp4BoxBackend {
   }
   async getFrame(frameIndex, opts) {
     await this.ready;
+    if (frameIndex < 0) return null;
+    frameIndex += this.hiddenLeadingFrames;
     if (frameIndex < 0 || frameIndex >= this.samplesLength) return null;
     if (this.cache.has(frameIndex)) {
       return this.noteReturned(frameIndex, this.cache.get(frameIndex), opts);
@@ -10902,6 +10980,7 @@ var WorkerMp4BoxBackend = class _WorkerMp4BoxBackend {
   }
   decodeAhead(fromFrame, opts) {
     if (this.closed || !this.samplesLength) return;
+    fromFrame = Math.max(0, fromFrame) + this.hiddenLeadingFrames;
     if (opts?.signal?.aborted) return;
     if (this.aheadInFlight) return;
     const has = (i) => this.cache.has(i);
@@ -10943,11 +11022,18 @@ var WorkerMp4BoxBackend = class _WorkerMp4BoxBackend {
   }
   nearestKeyframe(frameIndex) {
     if (!this.samplesLength) return 0;
-    const clamped = Math.max(0, Math.min(frameIndex, this.samplesLength - 1));
-    return findKeyframeBefore(this.keyframeIndices, clamped);
+    const hidden = this.hiddenLeadingFrames;
+    const clamped = Math.max(
+      hidden,
+      Math.min(frameIndex + hidden, this.samplesLength - 1)
+    );
+    return Math.max(
+      0,
+      findKeyframeBefore(this.keyframeIndices, clamped) - hidden
+    );
   }
   async getFrameTimes() {
-    return this.samples.map((sample) => sample.timestamp / 1e6);
+    return this.samples.slice(this.hiddenLeadingFrames).map((sample) => sample.timestamp / 1e6);
   }
   addToCache(frameIndex, bitmap) {
     const existing = this.cache.get(frameIndex);
@@ -26811,6 +26897,8 @@ export {
   EXISTS_TTL_MS,
   resolveCropRect,
   Video,
+  editListStartTime,
+  countHiddenLeadingSamples,
   configureLibavDecoder,
   isLibavDecoderConfigured,
   overrideNativeH264Decodable,

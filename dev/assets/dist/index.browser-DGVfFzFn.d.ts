@@ -1,5 +1,45 @@
-import { bb as VideoBackend, bq as RangeSource$1, ba as GetFrameOptions, b9 as VideoFrame, L as Labels, V as Video, S as Skeleton, T as Track, ap as SuggestionFrame, ay as Identity, au as RecordingSession, aC as LazyDataStore, e as LabeledFrame, Z as FsResolver, bh as CropRect, bp as Fill, bi as FlatPoints, bj as PointPairs, b6 as UserLabelImage, f as LabelsSet, aG as Geometry, R as ROI, I as Instance, h as SegmentationMask, P as PredictedInstance, g as LabelImage, B as BoundingBox } from './format-check-DyY4P6hf.js';
+import { bb as VideoBackend, bq as RangeSource$1, ba as GetFrameOptions, b9 as VideoFrame, L as Labels, V as Video, S as Skeleton, T as Track, ap as SuggestionFrame, ay as Identity, au as RecordingSession, aC as LazyDataStore, e as LabeledFrame, Z as FsResolver, bh as CropRect, bp as Fill, bi as FlatPoints, bj as PointPairs, b6 as UserLabelImage, f as LabelsSet, aG as Geometry, R as ROI, I as Instance, h as SegmentationMask, P as PredictedInstance, g as LabelImage, B as BoundingBox } from './format-check-hF6EvQNJ.js';
 import { CustomVideoDecoder, EncodedPacket } from 'mediabunny';
+
+/**
+ * MP4/MOV edit lists and the frames they hide (issue #274).
+ *
+ * A clip cut with stream copy (`ffmpeg -ss 1.0 -i in.mp4 -t 9 -c copy out.mp4`)
+ * usually starts between two keyframes. The muxer keeps the samples back to
+ * the previous keyframe (the decoder needs them as references) and writes an
+ * edit list (`elst`) whose `media_time` says "start showing here". Samples whose
+ * presentation time falls before that point are decoded but never shown:
+ * ffmpeg marks them as discard, and Python sleap-io (which reads through ffmpeg)
+ * never counts them. sleap-io.js indexes frames the same way, so frame 0 is the
+ * first frame that is actually shown.
+ *
+ * sleap-io.js 0.5.17 and earlier counted these hidden frames, so on such a video
+ * every frame index was too high by `VideoBackend.hiddenLeadingFrames`.
+ *
+ * @module
+ */
+/** One `elst` entry as mp4box.js parses it. */
+interface EditListEntry {
+    /** Edit duration in MOVIE timescale units (0 = ignore this entry). */
+    segment_duration: number;
+    /** First media time shown, in TRACK timescale units; -1 = empty edit (a gap). */
+    media_time: number;
+}
+/**
+ * The track media time where presentation starts, from an edit list: the
+ * `media_time` of the first edit that maps media. Returns `null` when there is
+ * no edit list or only empty edits, i.e. nothing is hidden. Only the first
+ * such edit is used, like MediaBunny.
+ */
+declare function editListStartTime(entries: readonly EditListEntry[] | null | undefined): number | null;
+/**
+ * How many samples, in PRESENTATION order, start before `startTime` and are
+ * therefore hidden by the edit list. `sortedTimes` must be ascending and in the
+ * same units as `startTime`. A sample that starts before the edit but runs
+ * past it is still hidden: ffmpeg drops it too. Never hides every sample (a
+ * broken edit list must not make the video empty).
+ */
+declare function countHiddenLeadingSamples(sortedTimes: readonly number[], startTime: number | null): number;
 
 /**
  * Pure, WebCodecs-free helpers shared by the on-main mp4 backend
@@ -60,6 +100,12 @@ interface Mp4ParseResult {
     shape: [number, number, number, number];
     fps?: number;
     fileSize: number;
+    /**
+     * Leading samples an MP4 edit list hides (#274): `samples` keeps them as
+     * decode references, but public frame `i` is `samples[i + hiddenLeadingFrames]`
+     * and `shape[0]` counts only shown frames. Absent = 0.
+     */
+    hiddenLeadingFrames?: number;
 }
 /** One decode-order sample plus its PRESENTATION index (position in `samples`). */
 interface FeedEntry {
@@ -179,6 +225,14 @@ declare class Mp4BoxVideoBackend implements VideoBackend {
     shape?: [number, number, number, number];
     fps?: number;
     dataset?: string | null;
+    /**
+     * Frames an MP4/MOV edit list hides (#274); see
+     * {@link VideoBackend.hiddenLeadingFrames}. They stay in {@link samples} (later
+     * frames need them as decode references) but are not part of the public frame
+     * index: public frame `i` is `samples[i + hiddenLeadingFrames]`. Every
+     * internal index (cache, keyframes, decode ranges) is a `samples` index.
+     */
+    hiddenLeadingFrames: number;
     private ready;
     private mp4box;
     private mp4boxFile;
@@ -414,6 +468,13 @@ declare class WorkerMp4BoxBackend implements VideoBackend {
     shape?: [number, number, number, number];
     fps?: number;
     dataset?: string | null;
+    /**
+     * Frames an MP4/MOV edit list hides (#274), from the parse result; see
+     * {@link VideoBackend.hiddenLeadingFrames}. Public frame `i` is
+     * `samples[i + hiddenLeadingFrames]`; every internal index (cache, keyframes,
+     * worker decode ranges) is a `samples` index.
+     */
+    hiddenLeadingFrames: number;
     private worker;
     private samples;
     private keyframeIndices;
@@ -478,6 +539,8 @@ declare class MediaBunnyVideoBackend implements VideoBackend {
     shape?: [number, number, number, number];
     fps?: number;
     dataset?: string | null;
+    /** Frames an MP4/MOV edit list hides; see {@link VideoBackend.hiddenLeadingFrames}. */
+    hiddenLeadingFrames: number;
     private input;
     private sink;
     private _frameTimes;
@@ -2313,6 +2376,8 @@ declare class CropVideoBackend implements VideoBackend {
      * a cropped `pkg.slp` would report no embedded set (see {@link VideoBackend.frameNumbers}).
      */
     get frameNumbers(): number[] | undefined;
+    /** Inner backend's edit-list-hidden frame count (delegated; #274). */
+    get hiddenLeadingFrames(): number | undefined;
     /** Inner backend's embedded blob format (delegated; a crop is spatial). */
     get embeddedFormat(): string | undefined;
     /** Inner backend's embedded blob channel order (delegated). */
@@ -2468,6 +2533,8 @@ declare class GrayscaleVideoBackend implements VideoBackend {
     get fps(): number | undefined;
     /** Inner backend's embedded frame numbers (delegated; channel-forcing is frame-preserving). */
     get frameNumbers(): number[] | undefined;
+    /** Inner backend's edit-list-hidden frame count (delegated; #274). */
+    get hiddenLeadingFrames(): number | undefined;
     /** Inner backend's embedded blob format (delegated). */
     get embeddedFormat(): string | undefined;
     /** Inner backend's embedded blob channel order (delegated). */
@@ -4273,4 +4340,4 @@ declare class SlpPointSpanError extends Error {
     });
 }
 
-export { openStreamingH5 as $, SeqHeader as A, SeqIndex as B, type Config as C, type DlcFileSystem as D, BlobByteSource as E, type ByteSource as F, createVideoBackend as G, type VideoBackendType as H, type ImageBytesReader as I, type CreateVideoBackendOptions as J, CropVideoBackend as K, LibavH264Decoder as L, type CropWrapOptions as M, GrayscaleVideoBackend as N, type GrayscaleWrapOptions as O, type PaletteName as P, parseGdrive as Q, type ReadCocoOptions as R, SeqVideoBackend as S, urlFromConfirmation as T, UnsupportedVideoFormatError as U, type VideoOptions as V, checkDownloadHost as W, openGdrive as X, DEFAULT_MAX_BYTES as Y, StreamingH5File as Z, StreamingH5Writer as _, type RenderOptions as a, type LabelImageFileReader as a$, openH5Worker as a0, isStreamingSupported as a1, isRangeSource as a2, serviceRangeBridge as a3, serviceWriteBridge as a4, serviceTruncateBridge as a5, type StreamingH5Source as a6, type RangeSource as a7, type RangeSink as a8, readSlpStreaming as a9, type WorkerLike as aA, type WorkerBackendParams as aB, WorkerMp4BoxBackend as aC, type MediaBunnyOptions as aD, MediaBunnyVideoBackend as aE, type WebDemuxerConfig as aF, configureWebDemuxer as aG, isWebDemuxerConfigured as aH, type AviVideoOptions as aI, AviVideoBackend as aJ, StreamingHdf5VideoBackend as aK, type ImageVideoOptions as aL, computePrefetchWindow as aM, ImageVideoBackend as aN, loadSlp as aO, saveSlp as aP, loadAnalysisH5 as aQ, saveAnalysisH5 as aR, saveAnalysisH5ToBytes as aS, loadNwb as aT, loadSlpSet as aU, saveSlpSet as aV, loadVideo as aW, loadLabelImages as aX, setLabelImageFileReader as aY, type PagesAs as aZ, type LoadLabelImagesOptions as a_, SlpPointSpanError as aa, type PointSpanMismatch as ab, Mp4BoxVideoBackend as ac, type Mp4Sample as ad, type SerializableDecoderConfig as ae, type Mp4ParseResult as af, type FeedEntry as ag, type ReadRegion as ah, findKeyframeBefore as ai, planDecodeRange as aj, CACHE_WINDOW_BEHIND as ak, viewedFrameCapacity as al, computeCacheWindow as am, markViewed as an, pickEvictionVictim as ao, selectFeedSamples as ap, planReadRegions as aq, readSamplesByDecodeOrder as ar, nextUncached as as, shouldDecodeAhead as at, type ByteSourceDescriptor as au, type WorkerInMessage as av, type WorkerOutMessage as aw, MP4_DECODE_WORKER_CODE as ax, createDecodeWorker as ay, isWorkerDecodeAvailable as az, type RGB as b, identityHeaders as b$, saveSlpToBytes as b0, ExportCancelled as b1, type EmbedOption as b2, type SlpWriteOptions as b3, saveSlpStructureToBytes as b4, openSlpWriter as b5, SlpStreamWriter as b6, saveSlpMergedFromStores as b7, saveSlpMergedToSink as b8, type SlpWriteHeader as b9, type OnDiskMember as bA, type OnDiskTable as bB, type OnDiskTables as bC, type OnDiskSidecars as bD, type InPlaceWritable as bE, type DatasetMetaLike as bF, isAnalysisH5File as bG, readNwb as bH, isNwbFile as bI, labelsToCsv as bJ, saveLabelsCsv as bK, type CsvExportOptions as bL, URL_SCHEMES as bM, CLOUD_SCHEMES as bN, GDRIVE_HOSTS as bO, SENSITIVE_HEADERS as bP, SENSITIVE_QUERY_PARAMS as bQ, RETRYABLE_STATUSES as bR, isUrl as bS, isGdriveUrl as bT, redactUrl as bU, redactedCauseSummary as bV, RemoteIOError as bW, type ResolvedUrl as bX, resolveUrl as bY, statusToMessage as bZ, raiseRemote as b_, type AppendStoreOptions as ba, type SlpWriteSink as bb, type MergeStoresOptions as bc, buildSerializableEmbedPlan as bd, type EmbeddedVideoAttrs as be, type SerializableEmbedEntry as bf, type SerializableEncodeEntry as bg, type SerializableEmbedPlan as bh, appendEncodedVideos as bi, type AppendEncodedVideosOptions as bj, type EncodeFramePayload as bk, type EncodedVideoSink as bl, type ExternalFrameReader as bm, buildLabelTableRows as bn, buildLabelTableUpdate as bo, buildMetadataJson as bp, buildTracksJson as bq, buildSuggestionsJson as br, buildVideoSignatures as bs, buildExpectedSidecars as bt, checkInPlaceWritable as bu, onDiskTableFromMeta as bv, writeLabelTablesInPlace as bw, type LabelTable as bx, type LabelTableRows as by, type LabelTableUpdate as bz, type RawLabelImage as c, determineColorScheme as c$, stripCrossOriginHeaders as c0, withRetries as c1, parseRetryAfterMs as c2, fetchRetrying as c3, headOrRangeProbe as c4, type GeoJSONFeature as c5, type GeoJSONFeatureCollection as c6, roisToGeoJSON as c7, roisFromGeoJSON as c8, writeGeoJSON as c9, findProjectCsvs as cA, resolveProjectConfigPath as cB, readDlcDataframe as cC, type ReadDlcOptions as cD, type ReadDlcProjectOptions as cE, type DlcDataframe as cF, toNumpy as cG, fromNumpy as cH, labelsFromNumpy as cI, decodeYamlSkeleton as cJ, encodeYamlSkeleton as cK, readSkeletonJson as cL, writeSkeletonJson as cM, readTrainingConfigSkeletons as cN, readTrainingConfigSkeleton as cO, isTrainingConfig as cP, type RGBA as cQ, type ColorSpec as cR, type ColorScheme as cS, type MarkerShape as cT, type Overlay as cU, type VideoOverlay as cV, NAMED_COLORS as cW, PALETTES as cX, getPalette as cY, resolveColor as cZ, rgbToCSS as c_, readGeoJSON as ca, type CocoCategory as cb, type CocoImage as cc, type CocoRle as cd, type CocoSegmentation as ce, type CocoAnnotation as cf, type CocoJson as cg, isCocoData as ch, parseCocoJson as ci, createSkeletonFromCategory as cj, decodeKeypoints as ck, decodeCompressedRleCounts as cl, decodeCocoRle as cm, decodeSegmentation as cn, readCoco as co, readCocoSet as cp, readDlc as cq, readDlcProject as cr, isDlcData as cs, parseDlcCrop as ct, looksLikeDlcConfig as cu, attachConfigSkeleton as cv, videoSetsStemMap as cw, extractFrameIndex as cx, resolveConfig as cy, setSourceVideo as cz, configureLibavDecoder as d, drawCircle as d0, drawSquare as d1, drawDiamond as d2, drawTriangle as d3, drawCross as d4, drawTrails as d5, getMarkerFunction as d6, MARKER_FUNCTIONS as d7, type DrawTrailsOptions as d8, resolveTrailNode as d9, computeTrails as da, nTrailPaletteColors as db, collectTracks as dc, type TrailTarget as dd, type Trail as de, RenderContext as df, InstanceContext as dg, drawMasks as dh, drawLabelImage as di, warn as dj, isDlcProjectPath as dk, readDlcConfig as dl, discoverConfig as dm, clampAlpha as dn, pickColor as dp, ensureNativeH264Probe as e, type LibavDecoderConfig as f, getImageBytesReader as g, resolveVideoSource as h, isLibavDecoderConfigured as i, anchorCandidate as j, derivePrefixSwap as k, applyPrefixSwap as l, resolveFirstExisting as m, nativeH264DecodableSync as n, overrideNativeH264Decodable as o, parsePath as p, formatPath as q, registerLibavH264Decoder as r, setImageBytesReader as s, posixDirname as t, posixBasename as u, videoPathCandidates as v, posixJoin as w, type PosixPath as x, type PrefixSwap as y, type ResolvedVideoSource as z };
+export { openStreamingH5 as $, SeqHeader as A, SeqIndex as B, type Config as C, type DlcFileSystem as D, BlobByteSource as E, type ByteSource as F, createVideoBackend as G, type VideoBackendType as H, type ImageBytesReader as I, type CreateVideoBackendOptions as J, CropVideoBackend as K, LibavH264Decoder as L, type CropWrapOptions as M, GrayscaleVideoBackend as N, type GrayscaleWrapOptions as O, type PaletteName as P, parseGdrive as Q, type ReadCocoOptions as R, SeqVideoBackend as S, urlFromConfirmation as T, UnsupportedVideoFormatError as U, type VideoOptions as V, checkDownloadHost as W, openGdrive as X, DEFAULT_MAX_BYTES as Y, StreamingH5File as Z, StreamingH5Writer as _, type RenderOptions as a, setLabelImageFileReader as a$, openH5Worker as a0, isStreamingSupported as a1, isRangeSource as a2, serviceRangeBridge as a3, serviceWriteBridge as a4, serviceTruncateBridge as a5, type StreamingH5Source as a6, type RangeSource as a7, type RangeSink as a8, readSlpStreaming as a9, MP4_DECODE_WORKER_CODE as aA, createDecodeWorker as aB, isWorkerDecodeAvailable as aC, type WorkerLike as aD, type WorkerBackendParams as aE, WorkerMp4BoxBackend as aF, type MediaBunnyOptions as aG, MediaBunnyVideoBackend as aH, type WebDemuxerConfig as aI, configureWebDemuxer as aJ, isWebDemuxerConfigured as aK, type AviVideoOptions as aL, AviVideoBackend as aM, StreamingHdf5VideoBackend as aN, type ImageVideoOptions as aO, computePrefetchWindow as aP, ImageVideoBackend as aQ, loadSlp as aR, saveSlp as aS, loadAnalysisH5 as aT, saveAnalysisH5 as aU, saveAnalysisH5ToBytes as aV, loadNwb as aW, loadSlpSet as aX, saveSlpSet as aY, loadVideo as aZ, loadLabelImages as a_, SlpPointSpanError as aa, type PointSpanMismatch as ab, type EditListEntry as ac, editListStartTime as ad, countHiddenLeadingSamples as ae, Mp4BoxVideoBackend as af, type Mp4Sample as ag, type SerializableDecoderConfig as ah, type Mp4ParseResult as ai, type FeedEntry as aj, type ReadRegion as ak, findKeyframeBefore as al, planDecodeRange as am, CACHE_WINDOW_BEHIND as an, viewedFrameCapacity as ao, computeCacheWindow as ap, markViewed as aq, pickEvictionVictim as ar, selectFeedSamples as as, planReadRegions as at, readSamplesByDecodeOrder as au, nextUncached as av, shouldDecodeAhead as aw, type ByteSourceDescriptor as ax, type WorkerInMessage as ay, type WorkerOutMessage as az, type RGB as b, resolveUrl as b$, type PagesAs as b0, type LoadLabelImagesOptions as b1, type LabelImageFileReader as b2, saveSlpToBytes as b3, ExportCancelled as b4, type EmbedOption as b5, type SlpWriteOptions as b6, saveSlpStructureToBytes as b7, openSlpWriter as b8, SlpStreamWriter as b9, type LabelTable as bA, type LabelTableRows as bB, type LabelTableUpdate as bC, type OnDiskMember as bD, type OnDiskTable as bE, type OnDiskTables as bF, type OnDiskSidecars as bG, type InPlaceWritable as bH, type DatasetMetaLike as bI, isAnalysisH5File as bJ, readNwb as bK, isNwbFile as bL, labelsToCsv as bM, saveLabelsCsv as bN, type CsvExportOptions as bO, URL_SCHEMES as bP, CLOUD_SCHEMES as bQ, GDRIVE_HOSTS as bR, SENSITIVE_HEADERS as bS, SENSITIVE_QUERY_PARAMS as bT, RETRYABLE_STATUSES as bU, isUrl as bV, isGdriveUrl as bW, redactUrl as bX, redactedCauseSummary as bY, RemoteIOError as bZ, type ResolvedUrl as b_, saveSlpMergedFromStores as ba, saveSlpMergedToSink as bb, type SlpWriteHeader as bc, type AppendStoreOptions as bd, type SlpWriteSink as be, type MergeStoresOptions as bf, buildSerializableEmbedPlan as bg, type EmbeddedVideoAttrs as bh, type SerializableEmbedEntry as bi, type SerializableEncodeEntry as bj, type SerializableEmbedPlan as bk, appendEncodedVideos as bl, type AppendEncodedVideosOptions as bm, type EncodeFramePayload as bn, type EncodedVideoSink as bo, type ExternalFrameReader as bp, buildLabelTableRows as bq, buildLabelTableUpdate as br, buildMetadataJson as bs, buildTracksJson as bt, buildSuggestionsJson as bu, buildVideoSignatures as bv, buildExpectedSidecars as bw, checkInPlaceWritable as bx, onDiskTableFromMeta as by, writeLabelTablesInPlace as bz, type RawLabelImage as c, getPalette as c$, statusToMessage as c0, raiseRemote as c1, identityHeaders as c2, stripCrossOriginHeaders as c3, withRetries as c4, parseRetryAfterMs as c5, fetchRetrying as c6, headOrRangeProbe as c7, type GeoJSONFeature as c8, type GeoJSONFeatureCollection as c9, extractFrameIndex as cA, resolveConfig as cB, setSourceVideo as cC, findProjectCsvs as cD, resolveProjectConfigPath as cE, readDlcDataframe as cF, type ReadDlcOptions as cG, type ReadDlcProjectOptions as cH, type DlcDataframe as cI, toNumpy as cJ, fromNumpy as cK, labelsFromNumpy as cL, decodeYamlSkeleton as cM, encodeYamlSkeleton as cN, readSkeletonJson as cO, writeSkeletonJson as cP, readTrainingConfigSkeletons as cQ, readTrainingConfigSkeleton as cR, isTrainingConfig as cS, type RGBA as cT, type ColorSpec as cU, type ColorScheme as cV, type MarkerShape as cW, type Overlay as cX, type VideoOverlay as cY, NAMED_COLORS as cZ, PALETTES as c_, roisToGeoJSON as ca, roisFromGeoJSON as cb, writeGeoJSON as cc, readGeoJSON as cd, type CocoCategory as ce, type CocoImage as cf, type CocoRle as cg, type CocoSegmentation as ch, type CocoAnnotation as ci, type CocoJson as cj, isCocoData as ck, parseCocoJson as cl, createSkeletonFromCategory as cm, decodeKeypoints as cn, decodeCompressedRleCounts as co, decodeCocoRle as cp, decodeSegmentation as cq, readCoco as cr, readCocoSet as cs, readDlc as ct, readDlcProject as cu, isDlcData as cv, parseDlcCrop as cw, looksLikeDlcConfig as cx, attachConfigSkeleton as cy, videoSetsStemMap as cz, configureLibavDecoder as d, resolveColor as d0, rgbToCSS as d1, determineColorScheme as d2, drawCircle as d3, drawSquare as d4, drawDiamond as d5, drawTriangle as d6, drawCross as d7, drawTrails as d8, getMarkerFunction as d9, MARKER_FUNCTIONS as da, type DrawTrailsOptions as db, resolveTrailNode as dc, computeTrails as dd, nTrailPaletteColors as de, collectTracks as df, type TrailTarget as dg, type Trail as dh, RenderContext as di, InstanceContext as dj, drawMasks as dk, drawLabelImage as dl, warn as dm, isDlcProjectPath as dn, readDlcConfig as dp, discoverConfig as dq, clampAlpha as dr, pickColor as ds, ensureNativeH264Probe as e, type LibavDecoderConfig as f, getImageBytesReader as g, resolveVideoSource as h, isLibavDecoderConfigured as i, anchorCandidate as j, derivePrefixSwap as k, applyPrefixSwap as l, resolveFirstExisting as m, nativeH264DecodableSync as n, overrideNativeH264Decodable as o, parsePath as p, formatPath as q, registerLibavH264Decoder as r, setImageBytesReader as s, posixDirname as t, posixBasename as u, videoPathCandidates as v, posixJoin as w, type PosixPath as x, type PrefixSwap as y, type ResolvedVideoSource as z };
