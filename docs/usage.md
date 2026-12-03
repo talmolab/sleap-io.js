@@ -37,6 +37,12 @@ const video = await loadVideo("path/to/video.mp4");
 const frame = await video.getFrame(0);  // Returns ImageData or raw bytes
 ```
 
+#### MP4/MOV edit lists
+
+A clip cut between keyframes with stream copy (for example `ffmpeg -ss 1.0 -i in.mp4 -t 9 -c copy out.mp4`) keeps leading samples back to the previous keyframe as decode references and hides them with an edit list (`elst`). `Mp4BoxVideoBackend`, `WorkerMp4BoxBackend`, and `MediaBunnyVideoBackend` (MP4/MOV only) keep those samples for decoding while excluding them from public frame indexing, so frame `0` is the first shown frame — matching ffmpeg and Python `sleap-io`.
+
+`video.backend?.hiddenLeadingFrames` reports how many leading frames were hidden (`0` or `undefined` when none). Older versions (`<= 0.5.17` and `0.6.0-alpha.0`–`0.6.0-alpha.2`) counted those hidden frames, so callers can subtract `hiddenLeadingFrames` to migrate labels saved by those versions.
+
 #### Norpix `.seq` files
 
 Norpix StreamPix `.seq` files (common in behavioral neuroscience) are supported
@@ -69,14 +75,14 @@ const video = await loadVideo(fileFromInput); // fileFromInput: File ending in .
 For server-side skeleton rendering (e.g., generating thumbnails):
 
 ```ts
-import { renderLabelsImage } from "@talmolab/sleap-io.js";
+import { loadSlp, renderImage, toPNG } from "@talmolab/sleap-io.js";
 
 const labels = await loadSlp("file.slp");
-const pngBuffer = await renderLabelsImage(labels, {
-  frameIdx: 0,
+const imageData = await renderImage(labels.labeledFrames[0], {
   width: 640,
   height: 480,
 });
+const pngBuffer = await toPNG(imageData);
 // pngBuffer is a Node.js Buffer containing PNG data
 ```
 
@@ -606,15 +612,6 @@ cannot be written (a string column of rank 2 or more, an enum other than a
 boolean), and members of a `metadata/` group the readers do not read (not a
 group with a 1-D `values` dataset of a supported kind). Unknown attributes
 are not listed: a save drops them, as Python sleap-io's does.
-
-**Points are written as stored.** sleap-io.js reads the points of a file
-before 3.0 as they are stored, and writes them so in either layout: a hidden
-point keeps its coordinates (the SLEAP GUI leaves the last position on a node
-it hides, and format 3.0 reads that as an occluded estimate), and a visible
-point without coordinates stays visible. This matches Python sleap-io 0.10's
-default when loading older files, which keeps points as stored and makes the
-clean-up opt-in (`load_slp(..., clean_legacy_points=True)` and
-`Labels.clean_legacy_points()`). sleap-io.js does not clean up.
 
 #### Opening a format 3.0 file
 
@@ -1210,31 +1207,38 @@ See [lite.md](./lite.md) for full documentation.
 | `h5.stream` | `"auto"` \| `"range"` \| `"download"` | `"auto"` | HDF5 streaming mode |
 | `h5.filenameHint` | `string` | `undefined` | Filename hint for embedded video paths |
 | `lazy` | `boolean` | `false` | Use lazy loading for on-demand frame materialization |
+| `repairPointSpans` | `boolean` | `false` | Recover shifted or legacy broken point spans when provably safe. See [Files with broken point spans](#files-with-broken-point-spans). |
 | `onProgress` | `(current, total, message?) => void` | `undefined` | Progress callback fired per load stage; ends with `(total, total, "Finalizing")`. Emitted by all reader paths (streaming/eager/lazy). See [Tracking load progress](#tracking-load-progress). |
 | `format3` | `"keep"` \| `"view"` \| `"edit"` \| `"ask"` | `"keep"` | What a later save may do with a format 3.0 file. See [Opening a format 3.0 file](#opening-a-format-30-file). |
+| `cleanLegacyPoints` | `boolean` | `true` | Clean stale hidden coordinates and coordinate-less visible points in files older than format 3.0. See [Hidden points in files older than format 3.0](#hidden-points-in-files-older-than-format-30). |
+| `legacyHidden` | `"absent"` \| `"unlabeled"` | `"absent"` | How hidden points in files older than format 3.0 are read (cannot be `"unlabeled"` with `cleanLegacyPoints: false`). |
 
 ### `saveSlp(labels, filename, options?)`
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `embed` | `boolean` \| `string` | `false` | Embed video frames (see [Saving with Embedded Frames](#saving-with-embedded-frames)) |
+| `embed` | `boolean` \| `string` \| `[Video, number][]` | `false` | Embed video frames (see [Saving with Embedded Frames](#saving-with-embedded-frames)) |
+| `imageFormat` | `"png"` \| `"jpg"` \| `"jpeg"` | `undefined` | Image format for embedded frames (see [Image format](#image-format)) |
+| `imageQuality` | `number \| null` | `undefined` | JPEG quality (0–100) or PNG compression level (0–9); requires `imageFormat` |
 | `slpVersion` | `"auto"` \| `"v2"` \| `"v3"` | `"auto"` | The layout to write. See [Which layout a save writes](#which-layout-a-save-writes). |
 | `unlabeledAs` | `"error"` \| `"absent"` | `"error"` | How the 2.x layout saves points marked as not labelled |
+| `savedToSource` | `boolean` | `false` | Set `true` when overwriting the file `labels` were read from so remembered layout/`sourceFormatId` and in-place catalog/link state are updated after write succeeds. Leave unset for copies, drafts, and exports. |
 
-### `loadVideo(source)`
+### `loadVideo(source, options?)`
 
 Supports:
 
 - File paths (Node.js)
 - URLs (browser, with CORS)
-- `ArrayBuffer` (both)
+- `File` (browser)
 
-Returns a video backend with:
+Returns a `Video` wrapping a backend with:
 
-- `getFrame(index, signal?)` - Get frame as `ImageBitmap`, `ImageData`, or raw bytes. Accepts an optional `AbortSignal` to cancel in-flight decodes.
+- `getFrame(index, opts?)` - Get frame as `ImageBitmap`, `ImageData`, or raw bytes. `opts` (`GetFrameOptions`) accepts `{ signal?, prefetch?, scrub?, pinned? }`.
 - `getFrameTimes()` - Get array of frame timestamps
 - `fps` - Frames per second (getter and setter)
 - `shape` - `[frames, height, width, channels]` (getter and setter)
+- `backend?.hiddenLeadingFrames` - On MP4/MOV backends, the count of leading frames hidden by an edit list (`0` or `undefined` when none)
 
 ## Error Handling
 

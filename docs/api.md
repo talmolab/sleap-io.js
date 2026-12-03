@@ -124,8 +124,29 @@ const bytes: Uint8Array = await saveSlpToBytes(labels, { embed: false });
 ```
 
 - `labels`: `Labels` object to serialize.
-- `options`: the same `embed`, `embedAllVideos`, `onProgress`, `restoreOriginalVideos`, `imageFormat`, `imageQuality`, `slpVersion` and `savedToSource` options as `saveSlp` (when writing the returned bytes to the source file yourself, prefer calling `markSavedToSource(labels, { layout? })` after the write succeeds rather than setting `savedToSource: true`).
+- `options`: the same `embed`, `embedAllVideos`, `onProgress`, `restoreOriginalVideos`, `imageFormat`, `imageQuality`, `unlabeledAs`, `slpVersion`, `preview`, and `savedToSource` options as `saveSlp` (when writing the returned bytes to the source file yourself, prefer calling `markSavedToSource(labels, { layout? })` after the write succeeds rather than setting `savedToSource: true`).
 - Returns `Promise<Uint8Array>`.
+
+### `markSavedToSource(labels, options?)`
+Record that a full save of `labels` was written to the file they were read from (the file a later `"auto"` or in-place save targets).
+
+```ts
+import {
+  saveSlpToBytes,
+  markSavedToSource,
+  type MarkSavedToSourceOptions,
+} from "@talmolab/sleap-io.js";
+
+const bytes = await saveSlpToBytes(labels, { slpVersion: "v3" });
+await writeFileBytes(sourcePath, bytes);
+markSavedToSource(labels, { layout: "v3" });
+```
+
+- `labels`: `Labels` object whose source file was just overwritten.
+- `options` (`MarkSavedToSourceOptions`, exported from both entry points):
+  - `options.layout`: concrete SLP layout written (`"v2" | "v3"`, i.e. `SlpLayout`). When omitted, resolved with `resolveSlpVersion(labels, "auto", { warn: false })`. Pass this when the save used an explicit `slpVersion` that may differ from `"auto"`. Throws a `TypeError` for any other value before mutating anything.
+- Atomically updates both the remembered layout state (`sourceFormatId`, the layout kept by future `slpVersion: "auto"` saves, and clearing the raw-legacy exemption on `"v3"`) and the category catalog + instance links snapshot used by `checkInPlaceWritable`.
+- Leave unmarked for copies, autosave drafts, and exports so `labels` are not mutated. See [Category catalog](#category-catalog) for the full consumer contract and lazy-label caveats.
 
 ### `loadVideo(source, options)`
 Open a `Video` with an appropriate backend.
@@ -143,7 +164,7 @@ const video = await loadVideo(fileInput.files[0]);
 - `source`: `string` (path or URL) or `File` (browser).
 - `options.dataset`: dataset path for embedded HDF5 sources.
 - `options.openBackend` (default `true`): set `false` for deferred open.
-- `options.backend`: explicit backend type (`"mp4box"`, `"mediabunny"`, `"media"`, `"hdf5"`).
+- `options.backend`: explicit backend type (`"mp4box"`, `"mediabunny"`, `"media"`, `"avi"`). HDF5/SLP, Norpix `.seq`, and image-sequence inputs select their dedicated backend automatically.
 
 ## Video Backends
 
@@ -160,7 +181,7 @@ video.fps = 30;
 ```
 
 - `shape` and `fps` have both getters and setters.
-- `getFrame(index, signal?)` accepts an optional `AbortSignal` to cancel in-flight decodes.
+- `getFrame(index, opts?)` accepts optional `GetFrameOptions` (`{ signal?, prefetch?, scrub?, pinned? }`) — pass `{ signal }` to cancel in-flight decodes.
 - `getFrameTimes()` returns `null` if the backend does not implement it.
 
 #### Virtual crops
@@ -218,7 +239,33 @@ Notes:
 - Requires WebCodecs (`VideoDecoder`, `EncodedVideoChunk`).
 - Uses a `Range: bytes=0-0` probe to detect range support (no longer requires HEAD).
 - Provides precise frame timestamps via `getFrameTimes()`.
-- `getFrame()` uses an async queue internally to prevent race conditions, and accepts an optional `AbortSignal`.
+- `getFrame()` uses an async queue internally to prevent race conditions, and accepts optional `GetFrameOptions` (including `signal`, `prefetch`, `scrub`, `pinned`).
+- Honors MP4/MOV edit lists (`elst`) and exposes `hiddenLeadingFrames` (see below).
+
+### MP4/MOV edit lists and `hiddenLeadingFrames`
+Clips cut between keyframes with stream copy (e.g., `ffmpeg -ss 1.0 -i in.mp4 -t 9 -c copy out.mp4`) keep leading samples back to the previous keyframe as decode references and mark them hidden in an `elst` edit list. `Mp4BoxVideoBackend`, `WorkerMp4BoxBackend`, and `MediaBunnyVideoBackend` (MP4/MOV containers only) keep those samples for decoding while excluding them from public frame indexing, so frame `0` is the first shown frame — matching ffmpeg and Python `sleap-io`:
+
+- `shape[0]`, `getFrame()`, `getFrameTimes()`, `decodeAhead()`, and `nearestKeyframe()` all use public (shown) frame indices.
+- `VideoBackend.hiddenLeadingFrames` (`number | undefined`, `0` or unset when nothing is hidden) reports how many leading frames the edit list hid. It is also included on `Mp4ParseResult` and forwarded by `CropVideoBackend` and `GrayscaleVideoBackend`.
+- Older versions (`sleap-io.js <= 0.5.17` and `0.6.0-alpha.0`–`0.6.0-alpha.2`) counted hidden leading frames, so callers can subtract `backend.hiddenLeadingFrames` to migrate old label frame indices.
+
+Two low-level edit-list helpers and the `EditListEntry` interface are exported from both the Node and browser entry points:
+
+```ts
+import {
+  editListStartTime,
+  countHiddenLeadingSamples,
+  type EditListEntry,
+} from "@talmolab/sleap-io.js";
+
+const entries: EditListEntry[] = [{ segment_duration: 9000, media_time: 1024 }];
+const startTime = editListStartTime(entries); // 1024 (or null if no media-mapping edit)
+const hidden = countHiddenLeadingSamples([0, 512, 1024, 1536], startTime); // 2
+```
+
+- `EditListEntry`: `{ segment_duration: number; media_time: number }` (`segment_duration === 0` is ignored; `media_time === -1` denotes an empty gap edit).
+- `editListStartTime(entries)`: returns the `media_time` of the first edit entry that maps media, or `null` when there is no edit list or only empty edits.
+- `countHiddenLeadingSamples(sortedTimes, startTime)`: returns how many presentation-ordered samples start before `startTime` (returns `0` if `startTime === null` or if every sample would be hidden).
 
 ### `Hdf5VideoBackend`
 Used for `.slp`, `.h5`, or `.hdf5` sources (embedded frames).
@@ -250,7 +297,7 @@ Key types:
 - `BoundingBox`, `UserBoundingBox`, `PredictedBoundingBox` (detection/tracking)
 - `Centroid`, `UserCentroid`, `PredictedCentroid` (point detections/tracking)
 - `LabelImage`, `UserLabelImage`, `PredictedLabelImage` (dense instance segmentation)
-- `Point` has fields `{ xy, visible, complete, score? }` where `score` is an optional confidence value.
+- `Point` has fields `{ xy, visible, complete, labeled?, score?, name? }` where `labeled` (SLP format 3.0; absent means `true`) distinguishes unlabelled from hidden points and `score` is an optional confidence value.
 - `LabeledFrame.isNegative` (`boolean`, default `false`): marks negative-annotated frames.
 - `SuggestionFrame.group` (`string`, default `"default"`): the suggestion group name.
 
