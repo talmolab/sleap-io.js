@@ -118,6 +118,8 @@ video.close();
 const backend = new Mp4BoxVideoBackend(file); // File or Blob
 ```
 
+Since 0.6.0-alpha.3, MP4/MOV backends skip leading frames hidden by a container edit list (for example clips cut with `ffmpeg -ss ... -c copy`) so frame 0 matches ffmpeg and Python sleap-io; `backend.hiddenLeadingFrames` reports how many leading frames were skipped so callers can migrate labels saved by earlier versions (`<= 0.5.17` or `0.6.0-alpha.0`–`0.6.0-alpha.2`).
+
 ### Lite mode (Workers-compatible)
 
 For environments that don't support WebAssembly compilation (e.g., Cloudflare Workers), use the `/lite` entry point:
@@ -197,4 +199,4 @@ After that, GitHub Releases trigger the publish workflow automatically.
 ## Links
 
 - Python sleap-io: https://github.com/talmolab/sleap-io
-- Docs: https://io.sleap.ai
+- Docs: https://iojs.sleap.ai

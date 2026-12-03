@@ -29,7 +29,7 @@ await saveSlp(labels, "/tmp/session-roundtrip.slp", { embed: false });
 - [Virtual cropping](cropping.md): lazy, non-destructive on-read crops of videos that round-trip through SLP.
 - Browser-compatible SLP writing via `saveSlpToBytes()`.
 - Streaming inputs (URL, `File`, `FileSystemFileHandle`, `Blob`).
-- Data model types (`Labels`, `LabeledFrame`, `Instance`, `Skeleton`, `Video`, `ROI`, `SegmentationMask`, `BoundingBox`, `Centroid`, `LabelImage`, `Identity`, `Instance3D`).
+- Data model types (`Labels`, `LabeledFrame`, `Instance`, `Skeleton`, `Video`, `ROI`, `SegmentationMask`, `BoundingBox`, `Centroid`, `LabelImage`, `Identity`, `Category`, `Instance3D`).
 - TrackMate CSV import (`readTrackMateCsv`, `loadTrackMate`).
 - Video backends accept `string`, `File`, or `Blob` sources.
 - Browser-safe: Node.js-only code is fully isolated from the browser bundle.
