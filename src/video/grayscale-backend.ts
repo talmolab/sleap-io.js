@@ -17,7 +17,15 @@
 // Browser-safe: this module never statically imports a Node-only decoder (it
 // delegates any such need to `image-decode.ts`'s `toReadableFrame`).
 
-import type { VideoBackend, VideoFrame, GetFrameOptions } from "./backend.js";
+import type {
+  VideoBackend,
+  VideoFrame,
+  GetFrameOptions,
+  GetRawFrameOptions,
+  PixelDtype,
+  RawPixelFrame,
+} from "./backend.js";
+import { selectRawChannel } from "./raw-frame.js";
 import { grayscaleFrame, detectGrayscale } from "../transform/frame.js";
 import { toReadableFrame } from "./image-decode.js";
 import { CropVideoBackend } from "./crop-backend.js";
@@ -85,6 +93,18 @@ export class GrayscaleVideoBackend implements VideoBackend {
   grayscale: boolean | null;
 
   /**
+   * Native-unit frame read, present only when the inner backend has one.
+   * With `grayscale === true` a multi-channel frame keeps its first channel
+   * (Python's `img[..., [0]]`, values untouched); otherwise the inner raw
+   * frame is returned as is (while `grayscale` is still unresolved, `null`,
+   * that matches the inner's own shape).
+   */
+  getRawFrame?: (
+    frameIndex: number,
+    opts?: GetRawFrameOptions,
+  ) => Promise<RawPixelFrame | null>;
+
+  /**
    * Private-by-convention constructor: prefer {@link GrayscaleVideoBackend.wrap},
    * which enforces the "inner is never a GrayscaleVideoBackend" invariant.
    */
@@ -92,6 +112,18 @@ export class GrayscaleVideoBackend implements VideoBackend {
     this.inner = inner;
     this.grayscale = grayscale;
     this.filename = inner.filename;
+    if (typeof inner.getRawFrame === "function") {
+      this.getRawFrame = async (frameIndex, opts) => {
+        const raw = await inner.getRawFrame!(frameIndex, opts);
+        if (!raw || this.grayscale !== true) return raw;
+        return selectRawChannel(raw, 0);
+      };
+    }
+  }
+
+  /** Inner backend's native sample type (delegated; channel selection keeps it). */
+  get dtype(): PixelDtype | undefined {
+    return this.inner.dtype;
   }
 
   /**

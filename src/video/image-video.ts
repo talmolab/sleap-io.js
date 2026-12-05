@@ -8,18 +8,46 @@
 // (`image-source.ts`) — the browser sandbox can't read disk paths, and even on
 // desktop the reader is environment-specific (Tauri `plugin-fs`, Node `fs`).
 // Decoding reuses the shared `decodeEncoded` (`image-decode.ts`), which works in
-// both a browser (`createImageBitmap`) and Node (`skia-canvas`). PNG/JPEG/BMP/…
-// are supported; TIFF is NOT (no web decoder) — a TIFF source throws at decode.
+// both a browser (`createImageBitmap`) and Node (`skia-canvas`) for
+// PNG/JPEG/BMP/…, and the built-in TIFF reader for TIFF files (which also gives
+// native-depth pixels via `getRawFrame` and a stable `displayRange` for 16-bit
+// / float sequences).
+//
+// Instead of paths + a reader, `files` (`File[]`/`Blob[]`, e.g. a dropped list
+// in a browser) can be given; frame i is then read from `files[i]`.
 
-import { VideoBackend, VideoFrame, GetFrameOptions } from "./backend.js";
+import type {
+  GetFrameOptions,
+  GetRawFrameOptions,
+  PixelDtype,
+  RawPixelFrame,
+  VideoBackend,
+  VideoFrame,
+} from "./backend.js";
 import { decodeEncoded } from "./image-decode.js";
 import { getImageBytesReader, type ImageBytesReader } from "./image-source.js";
 import { LruCache } from "./lru-cache.js";
 import { detectGrayscale } from "../transform/frame.js";
+import { isTiffBytes } from "./tiff/tiff-file.js";
+import { decodeTiffImage } from "./tiff/decode-image.js";
+import {
+  type DisplayRange,
+  imageDataToRawFrame,
+  makeImageData,
+  rawToRgba,
+} from "./raw-frame.js";
 
 export interface ImageVideoOptions {
-  /** Image paths, one per frame. */
-  filename: string[];
+  /**
+   * Image paths, one per frame (used as names when `files` is given; defaults
+   * to the `File` names, or `image_<i>` for a nameless `Blob`).
+   */
+  filename?: string[];
+  /**
+   * The image files themselves, one per frame (`File[]` / `Blob[]`). When
+   * given, frame i is read from `files[i]` and no reader is needed.
+   */
+  files?: Blob[];
   /** Byte reader; defaults to the globally-injected reader (`image-source`). */
   reader?: ImageBytesReader;
   /**
@@ -38,6 +66,11 @@ export interface ImageVideoOptions {
   prefetchAhead?: number;
   /** Frames to read behind the direction of travel (default 2). */
   prefetchBehind?: number;
+  /**
+   * Display range for TIFF frames deeper than 8 bits (see
+   * {@link ImageVideoBackend.displayRange}).
+   */
+  displayRange?: DisplayRange;
 }
 
 /**
@@ -75,7 +108,14 @@ const DEFAULT_PREFETCH_BEHIND = 2;
 export class ImageVideoBackend implements VideoBackend {
   filename: string[];
   shape: [number, number, number, number];
-  private reader: ImageBytesReader;
+  private reader: ImageBytesReader | null;
+  private files: Blob[] | null;
+  private _dtype: PixelDtype | undefined;
+  private explicitRange: DisplayRange | null = null;
+  private autoRange: DisplayRange | null = null;
+  private autoRangePromise: Promise<DisplayRange> | null = null;
+  /** Bumped by the `displayRange` setter (frames decoded before are stale). */
+  private rangeGen = 0;
   // Two-tier cache: a large tier of raw encoded bytes (kills the network read on
   // revisit/prefetch) and a small tier of decoded frames (kills the re-decode).
   private bytesCache: LruCache<number, Uint8Array>;
@@ -99,7 +139,8 @@ export class ImageVideoBackend implements VideoBackend {
 
   private constructor(
     filename: string[],
-    reader: ImageBytesReader,
+    reader: ImageBytesReader | null,
+    files: Blob[] | null,
     shape: [number, number, number, number],
     cfg: {
       bytesCacheBytes: number;
@@ -111,6 +152,7 @@ export class ImageVideoBackend implements VideoBackend {
   ) {
     this.filename = filename;
     this.reader = reader;
+    this.files = files;
     this.shape = shape;
     this.bytesCache = new LruCache(cfg.bytesCacheBytes, (b) => b.byteLength);
     this.decodedCache = new LruCache(
@@ -128,34 +170,42 @@ export class ImageVideoBackend implements VideoBackend {
    * (`read_test_frame` -> `_read_frame(0)`; index 0, not "first available").
    */
   static async create(opts: ImageVideoOptions): Promise<ImageVideoBackend> {
-    const reader = opts.reader ?? getImageBytesReader();
-    if (!reader) {
+    const files = opts.files ?? null;
+    const reader = files ? null : (opts.reader ?? getImageBytesReader());
+    if (!files && !reader) {
       throw new Error(
         "ImageVideoBackend requires an image-bytes reader, but none is " +
           "injected. On desktop/Node a default is registered; in the browser " +
-          "supply one via setImageBytesReader().",
+          "pass the files (`files: File[]`) or supply a reader via " +
+          "setImageBytesReader().",
       );
     }
-    const frames = opts.filename.length;
+    const filename =
+      opts.filename ??
+      (files ?? []).map((f, i) => (f as File).name || `image_${i}`);
+    if (files && files.length !== filename.length) {
+      throw new Error(
+        `ImageVideoBackend got ${files.length} files but ${filename.length} filenames.`,
+      );
+    }
+    const frames = filename.length;
     let height = 0;
     let width = 0;
     let channels = 0;
     let seedBytes: Uint8Array | undefined;
-    let seedFrame: ImageData | undefined;
 
     if (opts.shape) {
       [, height, width, channels] = opts.shape;
     } else if (frames > 0) {
-      seedBytes = await reader(opts.filename[0]);
-      seedFrame = await decodeEncoded(seedBytes);
-      height = seedFrame.height;
-      width = seedFrame.width;
-      channels = detectGrayscale(seedFrame) ? 1 : 3;
+      seedBytes = files
+        ? new Uint8Array(await files[0].arrayBuffer())
+        : await reader!(filename[0]);
     }
 
     const be = new ImageVideoBackend(
-      opts.filename,
+      filename,
       reader,
+      files,
       [frames, height, width, channels],
       {
         bytesCacheBytes: opts.bytesCacheBytes ?? DEFAULT_BYTES_CACHE,
@@ -166,10 +216,120 @@ export class ImageVideoBackend implements VideoBackend {
         prefetchBehind: opts.prefetchBehind ?? DEFAULT_PREFETCH_BEHIND,
       },
     );
+    if (opts.displayRange) be.explicitRange = [...opts.displayRange];
     // Seed the cache with frame 0 (decoded up front when no shape was given).
-    if (seedBytes) be.bytesCache.set(0, seedBytes);
-    if (seedFrame) be.decodedCache.set(0, seedFrame);
+    if (seedBytes) {
+      be.bytesCache.set(0, seedBytes);
+      const seedFrame = await be.decodeFrame(0, seedBytes);
+      be.decodedCache.set(0, seedFrame);
+      be.shape = [
+        frames,
+        seedFrame.height,
+        seedFrame.width,
+        detectGrayscale(seedFrame) ? 1 : 3,
+      ];
+    }
     return be;
+  }
+
+  /**
+   * Native sample type: `"uint8"` for PNG/JPEG/BMP, or the TIFF's own type
+   * (e.g. `"uint16"`). Known once a frame has been read (frame 0 is read at
+   * construction unless a `shape` was given).
+   */
+  get dtype(): PixelDtype | undefined {
+    return this._dtype;
+  }
+
+  /**
+   * Display range for TIFF frames deeper than 8 bits: `[min, max]` mapped to
+   * 0..255, the same for every frame (no flicker). Defaults to frame 0's
+   * min/max; assign a range to override, or `null` to go back to the
+   * default. 8-bit images are shown as stored unless a range is set.
+   */
+  get displayRange(): DisplayRange | null {
+    if (this.explicitRange) return [...this.explicitRange];
+    if (this._dtype === "uint8") return [0, 255];
+    return this.autoRange ? [...this.autoRange] : null;
+  }
+
+  set displayRange(range: DisplayRange | null) {
+    this.explicitRange = range ? [range[0], range[1]] : null;
+    this.rangeGen++;
+    this.decodedCache.clear();
+  }
+
+  /** Decode frame bytes: TIFF via the built-in reader, else `decodeEncoded`. */
+  private async decodeFrame(
+    frameIndex: number,
+    bytes: Uint8Array,
+  ): Promise<ImageData> {
+    if (!isTiffBytes(bytes)) {
+      this._dtype ??= "uint8";
+      const img = await decodeEncoded(bytes);
+      if (this.explicitRange) {
+        const raw = imageDataToRawFrame(img, 4);
+        const rgba = rawToRgba(raw, this.explicitRange, { rgb: true });
+        return makeImageData(rgba, img.width, img.height);
+      }
+      return img;
+    }
+    const { raw, hints } = await decodeTiffImage(bytes);
+    this._dtype ??= raw.dtype;
+    let range = this.explicitRange;
+    if (!range) {
+      if (raw.dtype === "uint8") range = [0, 255];
+      else range = await this.tiffAutoRange(frameIndex, raw);
+    }
+    return makeImageData(rawToRgba(raw, range, hints), raw.width, raw.height);
+  }
+
+  /** Frame 0's min/max (computed once) for deep TIFF sequences. */
+  private tiffAutoRange(
+    frameIndex: number,
+    raw: RawPixelFrame,
+  ): Promise<DisplayRange> {
+    if (this.autoRange) return Promise.resolve(this.autoRange);
+    if (!this.autoRangePromise) {
+      this.autoRangePromise = (async () => {
+        const r0 =
+          frameIndex === 0
+            ? raw
+            : (await decodeTiffImage(await this.startRead(0))).raw;
+        const range: DisplayRange = Number.isNaN(r0.min)
+          ? [0, 1]
+          : [r0.min, r0.max > r0.min ? r0.max : r0.min + 1];
+        this.autoRange = range;
+        return range;
+      })();
+      this.autoRangePromise.catch(() => {
+        this.autoRangePromise = null;
+      });
+    }
+    return this.autoRangePromise;
+  }
+
+  /**
+   * Frame `frameIndex` in native units: a TIFF's own samples (e.g. uint16),
+   * or 8-bit pixels for PNG/JPEG/BMP (1 channel when the video is
+   * grayscale, else RGB). `null` past the last frame or when aborted.
+   */
+  async getRawFrame(
+    frameIndex: number,
+    opts?: GetRawFrameOptions,
+  ): Promise<RawPixelFrame | null> {
+    if (frameIndex < 0 || frameIndex >= this.filename.length) return null;
+    if (opts?.signal?.aborted) return null;
+    const bytes = await this.startRead(frameIndex);
+    if (opts?.signal?.aborted) return null;
+    if (isTiffBytes(bytes)) {
+      const { raw } = await decodeTiffImage(bytes);
+      this._dtype ??= raw.dtype;
+      return raw;
+    }
+    this._dtype ??= "uint8";
+    const img = await decodeEncoded(bytes);
+    return imageDataToRawFrame(img, this.shape[3] === 1 ? 1 : 3);
   }
 
   async getFrame(
@@ -184,8 +344,15 @@ export class ImageVideoBackend implements VideoBackend {
     const decoded = this.decodedCache.get(frameIndex);
     if (decoded) return decoded;
     const bytes = await this.startRead(frameIndex);
-    const frame = await decodeEncoded(bytes);
-    this.decodedCache.set(frameIndex, frame);
+    let frame: ImageData | null = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const gen = this.rangeGen;
+      frame = await this.decodeFrame(frameIndex, bytes);
+      // `displayRange` was assigned while decoding: decode with the new one.
+      if (gen !== this.rangeGen) continue;
+      this.decodedCache.set(frameIndex, frame);
+      return frame;
+    }
     return frame;
   }
 
@@ -211,7 +378,9 @@ export class ImageVideoBackend implements VideoBackend {
     if (existing) return existing;
     const p = (async () => {
       try {
-        const bytes = await this.reader(this.filename[frameIndex]);
+        const bytes = this.files
+          ? new Uint8Array(await this.files[frameIndex].arrayBuffer())
+          : await this.reader!(this.filename[frameIndex]);
         this.bytesCache.set(frameIndex, bytes);
         return bytes;
       } finally {

@@ -2,7 +2,12 @@ import type {
   VideoBackend,
   VideoFrame,
   GetFrameOptions,
+  GetRawFrameOptions,
+  PixelDtype,
+  RawPixelFrame,
 } from "../video/backend.js";
+import { toReadableFrame } from "../video/image-decode.js";
+import { imageDataToRawFrame, makeRawFrame } from "../video/raw-frame.js";
 import { CropVideoBackend } from "../video/crop-backend.js";
 import { GrayscaleVideoBackend } from "../video/grayscale-backend.js";
 import {
@@ -249,6 +254,69 @@ export class Video {
   ): Promise<VideoFrame | null> {
     if (!this.backend) return null;
     return this.backend.getFrame(frameIndex, opts);
+  }
+
+  /**
+   * Native sample type of this video's pixels: the backend's `dtype` (e.g.
+   * `"uint16"` for a 16-bit TIFF stack), `"uint8"` for backends that only
+   * produce 8-bit frames, or `null` without an open backend — or while it is
+   * not known yet (an image sequence opened with a stored `shape` learns its
+   * type from the first frame it reads).
+   */
+  get dtype(): PixelDtype | null {
+    const backend = this.backend;
+    if (!backend) return null;
+    if (backend.dtype) return backend.dtype;
+    return typeof backend.getRawFrame === "function" ? null : "uint8";
+  }
+
+  /**
+   * One frame's pixels in native units (not rescaled to 8 bits),
+   * channel-interleaved, with min/max — for contrast adjustment or analysis.
+   * Uses the backend's `getRawFrame` when it has one (TIFF stacks, image
+   * sequences, and crop/grayscale wrappers of them); for any other backend
+   * the 8-bit frame from {@link getFrame} is returned as `uint8` with
+   * `shape[3]` channels (1 or 3). `null` without a backend, past the last
+   * frame, or when aborted.
+   */
+  async getRawFrame(
+    frameIndex: number,
+    opts?: GetRawFrameOptions,
+  ): Promise<RawPixelFrame | null> {
+    const backend = this.backend;
+    if (!backend) return null;
+    if (typeof backend.getRawFrame === "function") {
+      return backend.getRawFrame(frameIndex, opts);
+    }
+    const frame = await backend.getFrame(frameIndex, {
+      signal: opts?.signal,
+      prefetch: opts?.prefetch,
+    });
+    if (frame == null || opts?.signal?.aborted) return null;
+    const readable = await toReadableFrame(
+      frame,
+      backend.shape,
+      backend.embeddedChannelOrder,
+    );
+    const channels = backend.shape?.[3] === 1 ? 1 : 3;
+    if (!("channels" in readable) || readable.channels === undefined) {
+      return imageDataToRawFrame(readable, channels);
+    }
+    const data =
+      readable.data instanceof Uint8Array
+        ? readable.data
+        : new Uint8Array(
+            readable.data.buffer,
+            readable.data.byteOffset,
+            readable.data.byteLength,
+          );
+    return makeRawFrame(
+      data,
+      readable.width,
+      readable.height,
+      readable.channels,
+      "uint8",
+    );
   }
 
   /**

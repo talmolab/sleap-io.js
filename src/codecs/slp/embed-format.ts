@@ -164,11 +164,32 @@ export function verbatimEncodedBytes(
   return bytes;
 }
 
+/**
+ * Throw for a typed array whose elements are wider than one byte (or a
+ * `DataView`): a frame handed to the embedder as such holds pixel VALUES
+ * (e.g. 16-bit), not encoded image bytes, and reading it as bytes would
+ * store garbage. Backends give embeddable frames as 8-bit `ImageData` /
+ * `ImageBitmap` or as byte buffers.
+ */
+export function assertByteFrame(frame: ArrayBufferView): void {
+  const per = (frame as { BYTES_PER_ELEMENT?: number }).BYTES_PER_ELEMENT;
+  if (per !== 1) {
+    const kind = (frame as object).constructor?.name ?? "typed array";
+    throw new Error(
+      `Cannot embed a frame given as a ${kind}: frames to embed must be ` +
+        "8-bit (ImageData, ImageBitmap, or a byte buffer of encoded image " +
+        "data). Wider pixel arrays (e.g. from getRawFrame) must be mapped to " +
+        "8 bits first (getFrame does this).",
+    );
+  }
+}
+
 /** View a frame as bytes when it is a byte buffer; null for pixel objects. */
 export function frameBytes(frame: unknown): Uint8Array | null {
   if (frame instanceof Uint8Array) return frame;
   if (frame instanceof ArrayBuffer) return new Uint8Array(frame);
   if (ArrayBuffer.isView(frame)) {
+    assertByteFrame(frame);
     const view = frame as ArrayBufferView;
     return new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
   }

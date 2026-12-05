@@ -161,10 +161,13 @@ video.close();
 const video = await loadVideo(fileInput.files[0]);
 ```
 
-- `source`: `string` (path or URL) or `File` (browser).
+- `source` (`VideoSource`): `string` (path or URL), `File`/`Blob` (browser), `string[]` or `File[]`/`Blob[]` (an image sequence, one image per frame; in-memory files need no `setImageBytesReader`), or a `RangeSource` (name it with `options.filename`; without a name TIFF/MP4/SEQ are sniffed from the first bytes).
 - `options.dataset`: dataset path for embedded HDF5 sources.
 - `options.openBackend` (default `true`): set `false` for deferred open.
-- `options.backend`: explicit backend type (`"mp4box"`, `"mediabunny"`, `"media"`, `"avi"`). HDF5/SLP, Norpix `.seq`, and image-sequence inputs select their dedicated backend automatically.
+- `options.backend`: explicit backend type (`"mp4box"`, `"mediabunny"`, `"media"`, `"avi"`). HDF5/SLP, Norpix `.seq`, TIFF and image-sequence inputs select their dedicated backend automatically.
+- `options.filename`: name (and extension) of a source that carries none.
+- `options.tiffFormat`: TIFF frame layout to use instead of detecting it.
+- `options.shape`, `options.fps`, `options.displayRange`, `options.grayscale`, `options.headers`: forwarded to the backend (see `CreateVideoBackendOptions`).
 
 ## Video Backends
 
@@ -183,6 +186,8 @@ video.fps = 30;
 - `shape` and `fps` have both getters and setters.
 - `getFrame(index, opts?)` accepts optional `GetFrameOptions` (`{ signal?, prefetch?, scrub?, pinned? }`) — pass `{ signal }` to cancel in-flight decodes.
 - `getFrameTimes()` returns `null` if the backend does not implement it.
+- `dtype` (`PixelDtype | null`): the backend's native sample type (`"uint16"` for a 16-bit TIFF), `"uint8"` for 8-bit-only backends, `null` without a backend.
+- `getRawFrame(index, opts?)` → `RawPixelFrame | null`: `{ data, width, height, channels, dtype, min, max }` in native units, channel-interleaved (HWC). Uses the backend's `getRawFrame` (TIFF stacks, image sequences, and crop/grayscale wrappers of them); otherwise the 8-bit frame as `uint8`.
 
 #### Virtual crops
 
@@ -266,6 +271,40 @@ const hidden = countHiddenLeadingSamples([0, 512, 1024, 1536], startTime); // 2
 - `EditListEntry`: `{ segment_duration: number; media_time: number }` (`segment_duration === 0` is ignored; `media_time === -1` denotes an empty gap edit).
 - `editListStartTime(entries)`: returns the `media_time` of the first edit entry that maps media, or `null` when there is no edit list or only empty edits.
 - `countHiddenLeadingSamples(sortedTimes, startTime)`: returns how many presentation-ordered samples start before `startTime` (returns `0` if `startTime === null` or if every sample would be hidden).
+
+### `TiffVideoBackend`
+TIFF stacks as video (port of Python `TiffVideo`), decoded lazily by a built-in
+reader (no extra dependency). Selected automatically for `.tif`/`.tiff`.
+
+```ts
+const backend = await TiffVideoBackend.create(source, {
+  filename: "stack.tif",   // name for a RangeSource / nameless Blob
+  format: "THW",           // skip layout detection (e.g. from a saved .slp)
+  shape: [n, h, w, 1],     // trusted frame count when the page count is unknown
+  displayRange: [0, 4095], // initial display window
+  cacheBytes: 256 << 20,   // decoded-frame LRU budget
+  prefetchAhead: 1,        // frames decoded ahead in the direction of travel
+});
+```
+
+- `source`: local path (Node, or any runtime with `setFileByteSourceFactory`), `http(s)`/`gs://` URL, `File`/`Blob`, `RangeSource`, or `ByteSource`.
+- `shape` `[T, H, W, C]` (`C` is 1 or 3), `fps` (ImageJ/OME metadata or the option), `format` (`TiffLayout`), `dtype` (`PixelDtype`), `rawChannels`, `series` (`TiffSeriesInfo`: `kind`, `shape`, `axes`, `sizeT`, `sizeZ`, `sizeC`, `order`, `samples`, `fps`), `keepOpen`.
+- `getFrame(i, opts?)`: 8-bit RGBA `ImageData`; non-uint8 data is mapped with `displayRange` (auto: min/max of the first, middle and last frames, estimated once). MinIsWhite is shown inverted. `opts.signal` aborts (resolves `null`); `opts.prefetch: false` / `opts.scrub` skip read-ahead.
+- `getRawFrame(i, opts?)`: native values (`RawPixelFrame`); palette images are expanded to 8-bit RGB.
+- `displayRange` (get/set, `null` = automatic), `getDisplayRange()`, `computeAutoDisplayRange()`.
+- `planeIndex(t, z?, c?)` / `planeCoords(i)`: hyperstack plane ↔ frame index.
+- `close()` releases the byte source.
+- Errors: `UnsupportedTiffError` (`feature`, `value`; extends `UnsupportedVideoFormatError`) for unsupported compression/photometric/bit depth; `TiffFormatError` for corrupt files.
+- Saved in `.slp` as Python's `{"type": "TiffVideo", "shape", "filename", "grayscale", "keep_open", "format", "fps"}`.
+- Decoding runs on the calling thread (no worker).
+
+Lower-level exports: `TiffFile` (lazy page/IFD access), `isTiffBytes`,
+`ByteSource` adapters (`BlobByteSource`, `RangeByteSource`, `UrlByteSource`,
+`MemoryByteSource`, `openByteSource`, `setFileByteSourceFactory`), and raw-frame
+helpers (`rawToRgba`, `pixelMinMax`, `cropRawFrame`, `selectRawChannel`).
+
+### `ImageVideoBackend`
+Image sequences (one image per frame). `ImageVideoBackend.create({ filename, files?, reader?, shape?, displayRange? })`: pass `files` (`File[]`/`Blob[]`) to read frames from in-memory files without a global reader. TIFF images decode with the built-in reader; for deeper-than-8-bit TIFFs `getRawFrame()` returns native values and `displayRange` (default: frame 0's min/max) keeps the display stable across frames.
 
 ### `Hdf5VideoBackend`
 Used for `.slp`, `.h5`, or `.hdf5` sources (embedded frames).
