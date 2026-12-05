@@ -19,6 +19,8 @@ import {
 } from "./preview.js";
 import type { Video } from "../../model/video.js";
 import { CropVideoBackend } from "../../video/crop-backend.js";
+import { TiffVideoBackend } from "../../video/tiff-video.js";
+import type { VideoBackend } from "../../video/backend.js";
 import { GrayscaleVideoBackend } from "../../video/grayscale-backend.js";
 import {
   decodeEncoded,
@@ -110,6 +112,7 @@ import {
 import { hadNanTrackingScore } from "../../model/stored-nan.js";
 import {
   checkEmbedImageFormat,
+  assertByteFrame,
   embedQuality,
   encodeFrameAs,
   imageFileBytes,
@@ -4138,11 +4141,27 @@ function writeVideos(file: any, videos: Video[]): void {
   file.create_dataset({ name: "videos_json", data: payload });
 }
 
+/** The `TiffVideoBackend` under any crop/grayscale wrappers, or null. */
+function tiffBackendOf(
+  backend: VideoBackend | null | undefined,
+): TiffVideoBackend | null {
+  let cur = backend;
+  while (cur) {
+    if (cur instanceof TiffVideoBackend) return cur;
+    if (
+      cur instanceof CropVideoBackend ||
+      cur instanceof GrayscaleVideoBackend
+    ) {
+      cur = cur.inner;
+    } else {
+      return null;
+    }
+  }
+  return null;
+}
+
 function serializeVideo(video: Video): Record<string, unknown> {
-  const backend = { ...(video.backendMetadata ?? {}) } as Record<
-    string,
-    unknown
-  >;
+  let backend = { ...(video.backendMetadata ?? {}) } as Record<string, unknown>;
   // ImageVideo (image sequence): the canonical SLP format stores the full
   // ordered list under `filenames` (plural) and only the FIRST image under the
   // scalar `filename` (Python `video_to_dict`, and sleap-io.js's own reader in
@@ -4212,6 +4231,33 @@ function serializeVideo(video: Video): Record<string, unknown> {
   delete backend.crop;
   delete backend.crop_fill;
   delete backend.source_shape;
+
+  // TIFF stack: write Python's TiffVideo entry (slp.py `video_to_dict`) so
+  // Python reopens it as a TiffVideo with the same frame layout (`format`).
+  const tiff = tiffBackendOf(liveBackend);
+  if (tiff) {
+    const {
+      type: _type,
+      shape,
+      filename,
+      grayscale: _grayscale,
+      keep_open: _keepOpen,
+      format: _format,
+      fps,
+      dataset: _dataset,
+      ...rest
+    } = backend;
+    backend = {
+      type: "TiffVideo",
+      shape: shape ?? null,
+      filename,
+      grayscale: video.grayscale,
+      keep_open: tiff.keepOpen,
+      format: tiff.format,
+      fps: fps ?? null,
+      ...rest,
+    };
+  }
 
   const entry: Record<string, unknown> = {
     filename: video.filename,
@@ -7872,11 +7918,16 @@ async function collectEncodedFrames(
 
 /**
  * Convert a video frame to Uint8Array bytes for embedding.
+ *
+ * Only byte buffers qualify (encoded image bytes or 8-bit pixels). A typed
+ * array of wider samples (e.g. a `Uint16Array` of 16-bit pixels) is refused
+ * rather than reinterpreted as bytes, which would store garbage.
  */
 function frameToBytes(frame: unknown): Uint8Array | null {
   if (frame instanceof Uint8Array) return frame;
   if (frame instanceof ArrayBuffer) return new Uint8Array(frame);
   if (ArrayBuffer.isView(frame)) {
+    assertByteFrame(frame);
     const view = frame as ArrayBufferView;
     return new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
   }

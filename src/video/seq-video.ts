@@ -16,7 +16,19 @@
 // statically import `node:fs`. File access on Node is provided through an
 // injected byte-source factory (see `seq-node.ts`); browsers use a `Blob`.
 
-import { VideoBackend, VideoFrame } from "./backend.js";
+import {
+  type RangeSource,
+  type VideoBackend,
+  type VideoFrame,
+  isRangeSource,
+} from "./backend.js";
+import {
+  BlobByteSource,
+  type ByteSource,
+  type FileByteSourceFactory,
+  RangeByteSource,
+  createFileByteSource,
+} from "./byte-source.js";
 
 /** Numeric image-format code → codec name (Python `_IMAGE_FORMAT_CODES`). */
 const IMAGE_FORMAT_CODES: Record<number, string> = {
@@ -43,63 +55,32 @@ const HEADER_SIZE = 1024;
 const MAGIC = 0xfeed;
 
 // =============================================================================
-// Byte source abstraction
+// Byte source abstraction (shared with the TIFF backend; see byte-source.ts)
 // =============================================================================
 
+export { BlobByteSource, type ByteSource, type FileByteSourceFactory };
+
+/** `.seq`-only override of the shared file-path byte source factory. */
+let seqFactoryOverride: FileByteSourceFactory | null = null;
+
 /**
- * Random-access reader over the bytes of a `.seq` file. Implementations: a
- * `Blob` (browser) and an injected `node:fs`-backed source (Node, registered by
- * `seq-node.ts`).
+ * Register a file-path byte source factory for `.seq` files only (kept for
+ * backwards compatibility). Paths otherwise use the shared factory from
+ * `setFileByteSourceFactory` (`byte-source.ts`, registered by the Node entry
+ * point), which the TIFF backend uses too. `null` removes the `.seq`
+ * override, so `.seq` paths fall back to the shared factory; it never
+ * unregisters the shared one (TIFF path opens keep working).
  */
-export interface ByteSource {
-  /** Total size of the source in bytes. */
-  size(): Promise<number>;
-  /** Read `length` bytes starting at `offset` (clamped to EOF). */
-  read(offset: number, length: number): Promise<Uint8Array>;
-  /** Release any underlying handle. */
-  close(): void;
-}
-
-/** `Blob`/`File`-backed byte source (browser-safe). */
-export class BlobByteSource implements ByteSource {
-  private blob: Blob;
-  constructor(blob: Blob) {
-    this.blob = blob;
-  }
-  async size(): Promise<number> {
-    return this.blob.size;
-  }
-  async read(offset: number, length: number): Promise<Uint8Array> {
-    const end = Math.min(offset + length, this.blob.size);
-    if (end <= offset) return new Uint8Array(0);
-    const buf = await this.blob.slice(offset, end).arrayBuffer();
-    return new Uint8Array(buf);
-  }
-  close(): void {
-    // Nothing to release for a Blob.
-  }
-}
-
-/** Factory for a file-path byte source; registered by the Node entry point. */
-export type FileByteSourceFactory = (path: string) => ByteSource;
-
-let fileByteSourceFactory: FileByteSourceFactory | null = null;
-
-/** Register the Node `node:fs`-backed byte source factory (see `seq-node.ts`). */
 export function setSeqFileByteSourceFactory(
   factory: FileByteSourceFactory | null,
 ): void {
-  fileByteSourceFactory = factory;
+  seqFactoryOverride = factory;
 }
 
-function createFileByteSource(path: string): ByteSource {
-  if (!fileByteSourceFactory) {
-    throw new Error(
-      "Reading .seq files from a path requires the Node entry point " +
-        "(`@talmolab/sleap-io.js`). In the browser, pass a File/Blob instead.",
-    );
-  }
-  return fileByteSourceFactory(path);
+function createSeqFileByteSource(path: string): ByteSource {
+  return seqFactoryOverride
+    ? seqFactoryOverride(path)
+    : createFileByteSource(path);
 }
 
 // =============================================================================
@@ -438,15 +419,26 @@ export class SeqVideoBackend implements VideoBackend {
     this.shape = [index.numFrames, header.height, header.width, channels];
   }
 
-  /** Open a `.seq` file from a path (Node) or a `File`/`Blob` (browser). */
-  static async create(source: string | File | Blob): Promise<SeqVideoBackend> {
+  /**
+   * Open a `.seq` file from a path (Node), a `File`/`Blob` (browser), or a
+   * {@link RangeSource} (lazy ranged reads; `filename` names it).
+   */
+  static async create(
+    source: string | File | Blob | RangeSource,
+    options?: { filename?: string },
+  ): Promise<SeqVideoBackend> {
     const isBlob = typeof Blob !== "undefined" && source instanceof Blob;
-    const filename = isBlob
-      ? ((source as File).name ?? "")
-      : (source as string);
-    const byteSource = isBlob
-      ? new BlobByteSource(source as Blob)
-      : createFileByteSource(source as string);
+    const asRange = isRangeSource(source);
+    const filename = asRange
+      ? (options?.filename ?? "")
+      : isBlob
+        ? ((source as File).name ?? "")
+        : (source as string);
+    const byteSource: ByteSource = asRange
+      ? new RangeByteSource(source)
+      : isBlob
+        ? new BlobByteSource(source as Blob)
+        : createSeqFileByteSource(source as string);
 
     try {
       const header = SeqHeader.fromBytes(await byteSource.read(0, HEADER_SIZE));

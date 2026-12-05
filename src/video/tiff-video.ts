@@ -1,0 +1,697 @@
+// src/video/tiff-video.ts
+//
+// `TiffVideoBackend` — TIFF stacks as video, read lazily with the in-house
+// TIFF reader (`tiff/`). Port of Python sleap-io's `TiffVideo`
+// (`sleap_io/io/video_reading.py`): the same frame layouts (`multi_page`,
+// `HWT`, `THW`, `THWC`, `CHWT`) and detection fallbacks, so `.slp` files
+// round-trip with Python, plus what a viewer needs for scientific stacks:
+//
+//   - `getFrame` returns 8-bit RGBA `ImageData` (rendering, crop, grayscale and
+//     SLP embedding work unchanged). Deeper data is mapped with ONE display
+//     range for the whole video (no per-frame flicker): auto-estimated once
+//     from a few sampled frames, or set via `displayRange`.
+//   - `getRawFrame` returns native-unit pixels (`dtype`) with min/max.
+//   - `series` describes ImageJ/OME hyperstack axes (T/Z/C) of flattened
+//     planes.
+//
+// Browser-reachable: no Node-only imports (paths go through the registered
+// file byte source, see `byte-source-node.ts`).
+
+import type {
+  GetFrameOptions,
+  GetRawFrameOptions,
+  PixelDtype,
+  PixelTypedArray,
+  RangeSource,
+  RawPixelFrame,
+  VideoBackend,
+  VideoFrame,
+} from "./backend.js";
+import { type ByteSource, openByteSource } from "./byte-source.js";
+import { LruCache } from "./lru-cache.js";
+import {
+  type DisplayRange,
+  allocPixels,
+  makeImageData,
+  makeRawFrame,
+  rawToRgba,
+} from "./raw-frame.js";
+import { TiffFile, type TiffPage } from "./tiff/tiff-file.js";
+import { decodedPageToRaw, displayHints } from "./tiff/decode-image.js";
+import {
+  type TiffLayout,
+  type TiffSeriesInfo,
+  detectLayout,
+  detectSeries,
+} from "./tiff/series.js";
+import { TiffFormatError } from "./errors.js";
+import { isUrl, resolveUrl } from "../io/remote.js";
+
+export type { TiffLayout, TiffSeriesInfo } from "./tiff/series.js";
+
+/** Options for {@link TiffVideoBackend.create}. */
+export interface TiffVideoOptions {
+  /**
+   * Display name / `filename` (defaults to the path, URL, or `File.name`;
+   * required to name a {@link RangeSource}).
+   */
+  filename?: string;
+  /**
+   * Frame layout to use instead of detecting it (e.g. the `format` stored in
+   * a `.slp`). Detection still reads page 0 and the series metadata.
+   */
+  format?: TiffLayout;
+  /**
+   * `[frames, height, width, channels]` from saved metadata. Its frame count
+   * is trusted for files whose page count would otherwise need an IFD walk.
+   */
+  shape?: [number, number, number, number];
+  /** Frames per second (overrides metadata). */
+  fps?: number;
+  /** Extra HTTP headers for a URL source. */
+  headers?: Record<string, string>;
+  /** Initial display range (see {@link TiffVideoBackend.displayRange}). */
+  displayRange?: DisplayRange;
+  /** Byte budget of the decoded-frame cache (default 256 MB). */
+  cacheBytes?: number;
+  /** Frames to decode ahead of a `getFrame` in the direction of travel (default 1; 0 disables). */
+  prefetchAhead?: number;
+}
+
+/** Inputs {@link TiffVideoBackend.create} accepts. */
+export type TiffSource = string | File | Blob | RangeSource | ByteSource;
+
+const DEFAULT_CACHE_BYTES = 256 * 1024 * 1024;
+const RGBA_CACHE_BYTES = 64 * 1024 * 1024;
+
+/** How a frame is assembled from pages. */
+type FrameSource =
+  | { kind: "page" } // frame i = page pageStart + i
+  | { kind: "slab"; elems: number } // contiguous run of the flattened series
+  | { kind: "gather" }; // strided (HWT / CHWT): needs the whole series
+
+/**
+ * Video backend for TIFF stacks (multi-page, ImageJ/OME hyperstacks,
+ * tifffile shaped arrays, single images). Construct with
+ * {@link TiffVideoBackend.create}.
+ */
+export class TiffVideoBackend implements VideoBackend {
+  filename: string;
+  dataset: string | null = null;
+  /** `[frames, height, width, channels]`; channels is 1 (gray) or 3 (color). */
+  shape: [number, number, number, number];
+  fps?: number;
+  /** Frame layout (Python `TiffVideo.format`). */
+  readonly format: TiffLayout;
+  /** Native sample type of {@link getRawFrame}. */
+  readonly dtype: PixelDtype;
+  /** The first image series and its plane axes. */
+  readonly series: TiffSeriesInfo;
+  /** Serialized like Python's `keep_open` (the source stays open). */
+  readonly keepOpen = true;
+  /** Values per pixel in {@link getRawFrame} (e.g. 4 for RGBA). */
+  readonly rawChannels: number;
+  /**
+   * Promise of the most recent read-ahead (resolves when it finishes or is
+   * superseded). For coordination/tests; callers normally ignore it.
+   */
+  lastPrefetch: Promise<void> = Promise.resolve();
+
+  private file: TiffFile;
+  private page0: TiffPage;
+  private frameSource: FrameSource;
+  private frameDims: { height: number; width: number; channels: number };
+  private rgb: boolean;
+  private invert: boolean;
+  private rawCache: LruCache<number, RawPixelFrame>;
+  private rgbaCache: LruCache<number, ImageData>;
+  private inflight = new Map<number, Promise<RawPixelFrame | null>>();
+  private fullArray: Promise<PixelTypedArray | null> | null = null;
+  private fullArrayBudget: number;
+  private explicitRange: DisplayRange | null;
+  private autoRange: DisplayRange | null = null;
+  private autoRangePromise: Promise<DisplayRange> | null = null;
+  /** Bumped by the `displayRange` setter (frames mapped before are stale). */
+  private rangeGen = 0;
+  private prefetchAhead: number;
+  private prefetchGen = 0;
+  private lastIndex: number | null = null;
+  private closed = false;
+
+  private constructor(init: {
+    filename: string;
+    file: TiffFile;
+    page0: TiffPage;
+    series: TiffSeriesInfo;
+    format: TiffLayout;
+    frames: number;
+    frameDims: { height: number; width: number; channels: number };
+    frameSource: FrameSource;
+    rgb: boolean;
+    invert: boolean;
+    fps?: number;
+    options: TiffVideoOptions;
+  }) {
+    this.filename = init.filename;
+    this.file = init.file;
+    this.page0 = init.page0;
+    this.series = init.series;
+    this.format = init.format;
+    this.frameDims = init.frameDims;
+    this.frameSource = init.frameSource;
+    this.rgb = init.rgb;
+    this.invert = init.invert;
+    this.fps = init.fps;
+    this.dtype = init.page0.photometric === 3 ? "uint8" : init.page0.dtype;
+    this.rawChannels = init.frameDims.channels;
+    this.shape = [
+      init.frames,
+      init.frameDims.height,
+      init.frameDims.width,
+      init.rgb ? 3 : 1,
+    ];
+    const budget = init.options.cacheBytes ?? DEFAULT_CACHE_BYTES;
+    this.rawCache = new LruCache(budget, (f) => f.data.byteLength);
+    this.rgbaCache = new LruCache(
+      Math.min(RGBA_CACHE_BYTES, budget),
+      (f) => f.data.byteLength,
+    );
+    this.fullArrayBudget = Math.max(budget, 512 * 1024 * 1024);
+    this.explicitRange = init.options.displayRange
+      ? [...init.options.displayRange]
+      : null;
+    this.prefetchAhead = Math.max(0, init.options.prefetchAhead ?? 1);
+  }
+
+  /**
+   * Open a TIFF as a video: reads the header, page 0 and the series metadata
+   * (and walks the IFD chain only when the page count is not known any other
+   * way). Pixel data is read on demand.
+   *
+   * @param source A local path (Node, or any runtime with a registered file
+   *   byte source), an `http(s)`/`gs://` URL (range requests), a `File`/`Blob`,
+   *   a {@link RangeSource}, or a `ByteSource`.
+   * @throws TiffFormatError / UnsupportedTiffError for invalid or unsupported
+   *   files (the source is closed).
+   */
+  static async create(
+    source: TiffSource,
+    options: TiffVideoOptions = {},
+  ): Promise<TiffVideoBackend> {
+    let filename = options.filename ?? "";
+    let input: TiffSource = source;
+    let url = false;
+    if (typeof source === "string") {
+      filename = options.filename ?? source;
+      if (isUrl(source)) {
+        url = true;
+        input = resolveUrl(source).url;
+      }
+    } else if (typeof Blob !== "undefined" && source instanceof Blob) {
+      filename = options.filename ?? (source as File).name ?? "";
+    }
+    const bytes = await openByteSource(input as never, {
+      headers: options.headers,
+      isUrl: url,
+    });
+    let file: TiffFile | null = null;
+    try {
+      file = await TiffFile.open(bytes, { name: filename || "TIFF" });
+      return await TiffVideoBackend.build(file, filename, options);
+    } catch (err) {
+      if (file) file.close();
+      else bytes.close();
+      throw err;
+    }
+  }
+
+  private static async build(
+    file: TiffFile,
+    filename: string,
+    options: TiffVideoOptions,
+  ): Promise<TiffVideoBackend> {
+    // The saved frame count is a page count only when each frame is a page
+    // (HWT / CHWT frames run along the last axis, so their count says nothing
+    // about the pages: let series detection count those).
+    const pagePerFrame =
+      options.format === "multi_page" ||
+      options.format === "THW" ||
+      options.format === "THWC";
+    const trustedFrames =
+      pagePerFrame && options.shape && options.shape[0] > 0
+        ? options.shape[0]
+        : undefined;
+    const series = await detectSeries(file, {
+      knownPageCount: trustedFrames,
+    });
+    const format = options.format ?? detectLayout(series);
+    const page0 = await file.page(series.pageStart, true);
+    if (!page0) {
+      throw new TiffFormatError(
+        `"${filename}" has no page ${series.pageStart} (first series plane).`,
+      );
+    }
+    const S = page0.samplesPerPixel;
+    const pageChannels = page0.photometric === 3 ? 3 : S;
+    const pageElems = page0.width * page0.height * S;
+    const shape = series.shape;
+
+    let frames: number;
+    let dims: { height: number; width: number; channels: number };
+    let frameSource: FrameSource;
+    switch (format) {
+      case "multi_page": {
+        // Frames are the leading run of pages shaped like page 0 (a trailing
+        // thumbnail or reduced-resolution page is not a frame). Counting the
+        // run costs what counting the pages does (stride prediction or the
+        // walk); a trusted saved count is used as is, and a read of a page
+        // past a mismatch then throws (see `assemble`).
+        frames = series.multiSeries
+          ? (trustedFrames ??
+            (series.pageStart === 0
+              ? await file.uniformRunLength()
+              : (await file.pageCount()) - series.pageStart))
+          : series.pageCount;
+        dims = {
+          height: page0.height,
+          width: page0.width,
+          channels: pageChannels,
+        };
+        frameSource = { kind: "page" };
+        break;
+      }
+      case "THW":
+      case "THWC": {
+        // Frame = the trailing (H, W) — plus C for THWC, or the samples of
+        // RGB pages — of the series array; every leading axis is time.
+        const rank = shape.length;
+        let trail: number[];
+        if (rank <= 2) trail = [page0.height, page0.width, S];
+        else if (rank >= 4 && (format === "THWC" || S > 1)) {
+          trail = shape.slice(-3);
+        } else trail = [shape[rank - 2], shape[rank - 1], 1];
+        const [h, w, c] = trail;
+        const elems = h * w * c;
+        frames =
+          rank <= 2
+            ? 1
+            : Math.max(1, Math.floor((series.pageCount * pageElems) / elems));
+        if (elems === pageElems && h === page0.height && w === page0.width) {
+          dims = { height: h, width: w, channels: pageChannels };
+          frameSource = { kind: "page" };
+        } else {
+          dims = { height: h, width: w, channels: c };
+          frameSource = { kind: "slab", elems };
+        }
+        break;
+      }
+      case "HWT":
+      case "CHWT": {
+        const want = format === "HWT" ? 3 : 4;
+        if (shape.length !== want) {
+          throw new TiffFormatError(
+            `"${filename}": format "${format}" needs a rank-${want} array, ` +
+              `but the TIFF series has shape [${shape.join(", ")}].`,
+          );
+        }
+        if (format === "HWT") {
+          dims = { height: shape[0], width: shape[1], channels: 1 };
+          frames = shape[2];
+        } else {
+          dims = { height: shape[1], width: shape[2], channels: shape[0] };
+          frames = shape[3];
+        }
+        frameSource = { kind: "gather" };
+        break;
+      }
+      default:
+        throw new TiffFormatError(`Unknown TIFF video format "${format}".`);
+    }
+    // Plane axes must account for every frame; otherwise it is a plain stack.
+    if (series.sizeT * series.sizeZ * series.sizeC !== frames) {
+      series.sizeT = frames;
+      series.sizeZ = 1;
+      series.sizeC = 1;
+      series.order = "TZC";
+    }
+    const pagePhotometric = page0.photometric;
+    const hints = displayHints(page0, {
+      channels: dims.channels,
+    } as RawPixelFrame);
+    const rgb =
+      dims.channels === 3 || (frameSource.kind === "page" && hints.rgb);
+    return new TiffVideoBackend({
+      filename,
+      file,
+      page0,
+      series,
+      format,
+      frames,
+      frameDims: dims,
+      frameSource,
+      rgb,
+      invert: frameSource.kind === "page" && pagePhotometric === 0,
+      fps: options.fps ?? series.fps,
+      options,
+    });
+  }
+
+  /** Number of frames. */
+  get numFrames(): number {
+    return this.shape[0];
+  }
+
+  /**
+   * The intensity window `[min, max]` that {@link getFrame} maps to 0..255.
+   * An explicitly set range wins; uint8 data defaults to `[0, 255]` (pixels
+   * unchanged); deeper data uses an automatic range estimated ONCE from a few
+   * sampled frames (first, middle, last) on the first read, so frames do not
+   * flicker. `null` until that estimate exists (see
+   * {@link getDisplayRange}). Assign `null` to go back to the automatic range.
+   */
+  get displayRange(): DisplayRange | null {
+    if (this.explicitRange) return [...this.explicitRange];
+    if (this.dtype === "uint8") return [0, 255];
+    return this.autoRange ? [...this.autoRange] : null;
+  }
+
+  set displayRange(range: DisplayRange | null) {
+    if (range && !(Number.isFinite(range[0]) && Number.isFinite(range[1]))) {
+      throw new Error("displayRange must be two finite numbers [min, max].");
+    }
+    this.explicitRange = range ? [range[0], range[1]] : null;
+    this.rangeGen++;
+    this.rgbaCache.clear();
+  }
+
+  /** The display range in effect, computing the automatic one if needed. */
+  async getDisplayRange(): Promise<DisplayRange> {
+    const current = this.displayRange;
+    if (current) return current;
+    return [...(await this.computeAutoDisplayRange())];
+  }
+
+  /**
+   * Estimate (once) the automatic display range: the min/max of finite values
+   * over the first, middle and last frames. When those frames hold no finite
+   * value (or could not be read) the result is `[0, 1]` and is NOT kept, so
+   * it is estimated again next time.
+   */
+  computeAutoDisplayRange(): Promise<DisplayRange> {
+    if (this.autoRange) return Promise.resolve(this.autoRange);
+    if (!this.autoRangePromise) {
+      const p = (async (): Promise<DisplayRange> => {
+        const n = this.numFrames;
+        const picks = [...new Set([0, Math.floor((n - 1) / 2), n - 1])].filter(
+          (i) => i >= 0 && i < n,
+        );
+        let lo = Infinity;
+        let hi = -Infinity;
+        for (const i of picks) {
+          const raw = await this.readRaw(i);
+          if (!raw || Number.isNaN(raw.min)) continue;
+          lo = Math.min(lo, raw.min);
+          hi = Math.max(hi, raw.max);
+        }
+        // No samples: a placeholder, not an estimate (never cached).
+        if (!Number.isFinite(lo)) return [0, 1];
+        const range: DisplayRange = hi > lo ? [lo, hi] : [lo, lo + 1];
+        if (!this.closed) this.autoRange = range;
+        return range;
+      })();
+      this.autoRangePromise = p;
+      const settle = () => {
+        if (this.autoRangePromise === p && !this.autoRange) {
+          this.autoRangePromise = null;
+        }
+      };
+      p.then(settle, settle);
+    }
+    return this.autoRangePromise;
+  }
+
+  /**
+   * Frame index of plane `(t, z, c)` of a hyperstack (see {@link series}).
+   */
+  planeIndex(t: number, z = 0, c = 0): number {
+    const sizes: Record<string, number> = {
+      T: this.series.sizeT,
+      Z: this.series.sizeZ,
+      C: this.series.sizeC,
+    };
+    const coords: Record<string, number> = { T: t, Z: z, C: c };
+    let idx = 0;
+    for (const a of this.series.order) idx = idx * sizes[a] + coords[a];
+    return idx;
+  }
+
+  /** `(t, z, c)` of frame `frameIndex` (inverse of {@link planeIndex}). */
+  planeCoords(frameIndex: number): { t: number; z: number; c: number } {
+    const sizes: Record<string, number> = {
+      T: this.series.sizeT,
+      Z: this.series.sizeZ,
+      C: this.series.sizeC,
+    };
+    const out: Record<string, number> = { T: 0, Z: 0, C: 0 };
+    let rest = frameIndex;
+    for (let i = this.series.order.length - 1; i >= 0; i--) {
+      const a = this.series.order[i];
+      out[a] = rest % sizes[a];
+      rest = Math.floor(rest / sizes[a]);
+    }
+    return { t: out.T, z: out.Z, c: out.C };
+  }
+
+  async getFrame(
+    frameIndex: number,
+    opts?: GetFrameOptions,
+  ): Promise<VideoFrame | null> {
+    if (frameIndex < 0 || frameIndex >= this.numFrames || this.closed) {
+      return null;
+    }
+    if (opts?.signal?.aborted) return null;
+    if (opts?.prefetch !== false && !opts?.scrub)
+      this.triggerPrefetch(frameIndex);
+    const cached = this.rgbaCache.get(frameIndex);
+    if (cached) return cached;
+    // The decode is shared with other callers of this frame, so it ignores
+    // this caller's signal; the signal is checked once it settles.
+    const raw = await this.readRaw(frameIndex);
+    if (!raw || opts?.signal?.aborted || this.closed) return null;
+    let img: ImageData | null = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const gen = this.rangeGen;
+      const range = await this.getDisplayRange();
+      const rgba = rawToRgba(raw, range, {
+        rgb: this.rgb,
+        invert: this.invert,
+      });
+      img = await makeImageData(rgba, raw.width, raw.height);
+      if (this.closed || opts?.signal?.aborted) return null;
+      // `displayRange` was assigned while mapping: map again with the new one.
+      if (gen !== this.rangeGen) continue;
+      // Cache only frames mapped with a settled range (not the placeholder
+      // used before an automatic range exists).
+      if (this.displayRange) this.rgbaCache.set(frameIndex, img);
+      return img;
+    }
+    return img;
+  }
+
+  async getRawFrame(
+    frameIndex: number,
+    opts?: GetRawFrameOptions,
+  ): Promise<RawPixelFrame | null> {
+    if (frameIndex < 0 || frameIndex >= this.numFrames || this.closed) {
+      return null;
+    }
+    if (opts?.signal?.aborted) return null;
+    if (opts?.prefetch === true) this.triggerPrefetch(frameIndex);
+    // Shared decode: the signal is checked once it settles (see getFrame).
+    const raw = await this.readRaw(frameIndex);
+    if (opts?.signal?.aborted || this.closed) return null;
+    return raw;
+  }
+
+  /** Cheap liveness probe: resolves page 0's tags (no pixel decode). */
+  async probeFirstFrame(): Promise<boolean> {
+    try {
+      return (await this.file.page(this.series.pageStart)) !== null;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Release the source. Reads still in flight resolve `null` (like the
+   * worker MP4 backend's pending reads) and cache nothing; later reads return
+   * `null`.
+   */
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.prefetchGen++;
+    this.rawCache.clear();
+    this.rgbaCache.clear();
+    this.inflight.clear();
+    this.fullArray = null;
+    this.file.close();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Frame assembly
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Read (or reuse) frame `i` in native units. The decode is shared by every
+   * caller of frame `i` (demand reads, prefetch, the auto display range), so
+   * it takes no abort signal: callers check their own once it settles.
+   * Resolves `null` when the backend is closed before it finishes.
+   */
+  private readRaw(i: number): Promise<RawPixelFrame | null> {
+    if (this.closed) return Promise.resolve(null);
+    const cached = this.rawCache.get(i);
+    if (cached) return Promise.resolve(cached);
+    const existing = this.inflight.get(i);
+    if (existing) return existing;
+    const p = (async () => {
+      try {
+        const raw = await this.assemble(i);
+        if (this.closed) return null;
+        if (raw) this.rawCache.set(i, raw);
+        return raw;
+      } catch (err) {
+        // Reads cut off by close() (the source rejects) are not errors.
+        if (this.closed) return null;
+        throw err;
+      } finally {
+        this.inflight.delete(i);
+      }
+    })();
+    this.inflight.set(i, p);
+    return p;
+  }
+
+  private async assemble(i: number): Promise<RawPixelFrame | null> {
+    const { height, width, channels } = this.frameDims;
+    const src = this.frameSource;
+    if (src.kind === "page") {
+      const index = this.series.pageStart + i;
+      const tp = await this.file.page(index);
+      if (!tp) return null;
+      const p0 = this.page0;
+      if (
+        tp.width !== p0.width ||
+        tp.height !== p0.height ||
+        tp.samplesPerPixel !== p0.samplesPerPixel ||
+        tp.dtype !== p0.dtype
+      ) {
+        throw new TiffFormatError(
+          `"${this.filename}" page ${index} (${tp.width} x ${tp.height}, ` +
+            `${tp.samplesPerPixel} x ${tp.dtype}) differs from page ` +
+            `${p0.index} (${p0.width} x ${p0.height}, ${p0.samplesPerPixel} x ` +
+            `${p0.dtype}), so it is not frame ${i} of this video (a ` +
+            "thumbnail or another image series?).",
+        );
+      }
+      const page = await this.file.decodePage(tp);
+      if (!page) return null;
+      return decodedPageToRaw(page, p0);
+    }
+    if (src.kind === "slab") {
+      const pageElems =
+        this.page0.width * this.page0.height * this.page0.samplesPerPixel;
+      const start = i * src.elems;
+      const end = start + src.elems;
+      const out = allocPixels(this.page0.dtype, src.elems);
+      for (let p = Math.floor(start / pageElems); p * pageElems < end; p++) {
+        const page = await this.file.readPage(this.series.pageStart + p);
+        if (!page) return null;
+        const pStart = p * pageElems;
+        const from = Math.max(start, pStart);
+        const to = Math.min(end, pStart + pageElems);
+        out.set(
+          page.data.subarray(from - pStart, to - pStart) as never,
+          from - start,
+        );
+      }
+      return makeRawFrame(out, width, height, channels, this.page0.dtype);
+    }
+    // gather: HWT / CHWT
+    const full = await this.getFullArray();
+    if (!full) return null;
+    const T = this.numFrames;
+    const out = allocPixels(this.page0.dtype, height * width * channels);
+    if (this.format === "HWT") {
+      for (let p = 0, s = i; p < height * width; p++, s += T) out[p] = full[s];
+    } else {
+      const plane = height * width;
+      for (let c = 0; c < channels; c++) {
+        for (let p = 0; p < plane; p++) {
+          out[p * channels + c] = full[(c * plane + p) * T + i];
+        }
+      }
+    }
+    return makeRawFrame(out, width, height, channels, this.page0.dtype);
+  }
+
+  /** Decode the whole series once (HWT/CHWT); kept when within budget. */
+  private getFullArray(): Promise<PixelTypedArray | null> {
+    if (this.fullArray) return this.fullArray;
+    const p = (async () => {
+      const pageElems =
+        this.page0.width * this.page0.height * this.page0.samplesPerPixel;
+      const n = this.series.pageCount;
+      const out = allocPixels(this.page0.dtype, n * pageElems);
+      for (let k = 0; k < n; k++) {
+        const page = await this.file.readPage(this.series.pageStart + k);
+        if (!page) {
+          throw new TiffFormatError(
+            `"${this.filename}" ends before page ${this.series.pageStart + k}.`,
+          );
+        }
+        out.set(page.data as never, k * pageElems);
+      }
+      return out;
+    })();
+    this.fullArray = p;
+    p.then(
+      (arr) => {
+        if (!arr || arr.byteLength > this.fullArrayBudget)
+          this.fullArray = null;
+      },
+      () => {
+        this.fullArray = null;
+      },
+    );
+    return p;
+  }
+
+  /** Decode the next frame(s) in the direction of travel (fire-and-forget). */
+  private triggerPrefetch(frameIndex: number): void {
+    const dir =
+      this.lastIndex === null || frameIndex >= this.lastIndex ? 1 : -1;
+    this.lastIndex = frameIndex;
+    if (this.prefetchAhead === 0 || this.frameSource.kind === "gather") return;
+    const gen = ++this.prefetchGen;
+    const targets: number[] = [];
+    for (let k = 1; k <= this.prefetchAhead; k++) {
+      const t = frameIndex + dir * k;
+      if (t >= 0 && t < this.numFrames && !this.rawCache.has(t))
+        targets.push(t);
+    }
+    if (targets.length === 0) return;
+    this.lastPrefetch = (async () => {
+      // Let the demand read go first.
+      await new Promise((r) => setTimeout(r, 0));
+      for (const t of targets) {
+        if (gen !== this.prefetchGen || this.closed) return;
+        try {
+          await this.readRaw(t);
+        } catch {
+          // A demand read of this frame will surface the error.
+        }
+      }
+    })();
+  }
+}

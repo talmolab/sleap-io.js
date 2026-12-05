@@ -70,6 +70,73 @@ In the browser, pass a `File`/`Blob` instead of a path:
 const video = await loadVideo(fileFromInput); // fileFromInput: File ending in .seq
 ```
 
+#### TIFF stacks
+
+A `.tif`/`.tiff` opens as a `TiffVideoBackend` (Python sleap-io's
+`TiffVideo`): every page — or every plane of an ImageJ/OME hyperstack — is a
+frame, and a single-page file is a 1-frame video. A built-in decoder reads it
+lazily: only the header, the image directories and the strips/tiles of the
+frames you ask for are read, from a path (Node), an `http(s)` URL (range
+requests), a `File`/`Blob` (browser), or a `RangeSource` (e.g. a desktop app's
+native range reader).
+
+```ts
+import { loadVideo, TiffVideoBackend } from "@talmolab/sleap-io.js";
+
+const video = await loadVideo(fileFromInput);          // File ending in .tif
+// or: await loadVideo(rangeSource, { filename: "/data/stack.tif" })
+
+video.shape;  // [frames, height, width, channels]; channels is 1 or 3
+video.dtype;  // "uint8" | "uint16" | "int16" | "uint32" | "int32" | "int8" | "float32" | "float64"
+
+// 8-bit RGBA for display, mapped with ONE display range for the whole video
+// (no per-frame flicker): auto-estimated once from the first, middle and last
+// frames, or set explicitly. uint8 data is shown as stored.
+const img = await video.getFrame(10);
+const tiff = video.backend as TiffVideoBackend;
+tiff.displayRange;                  // [min, max] (null until estimated)
+await tiff.getDisplayRange();       // estimate now if needed
+tiff.displayRange = [120, 4000];    // custom contrast; null = automatic again
+
+// Native values, channel-interleaved (HWC), with min/max:
+const raw = await video.getRawFrame(10);
+raw.data;   // Uint16Array for a 16-bit stack
+raw.min; raw.max; raw.channels;
+
+// ImageJ / OME hyperstacks: frames are planes in file order.
+tiff.series;                        // { sizeT, sizeZ, sizeC, order: "TZC", kind, axes, ... }
+const k = tiff.planeIndex(t, z, c); // frame index of plane (t, z, c)
+tiff.fps;                           // from ImageJ finterval/fps or OME TimeIncrement
+```
+
+Supported: classic TIFF and BigTIFF in either byte order; strips and tiles;
+chunky and planar samples; uncompressed, LZW, Deflate/zlib and PackBits with
+horizontal (2) or floating-point (3) prediction; 8/16/32-bit unsigned and signed
+integer and 32/64-bit float samples (16-bit float is widened to float32);
+grayscale (MinIsBlack/MinIsWhite), RGB with optional extra (alpha) samples, and
+palette color. Anything else — JPEG-in-TIFF, CCITT fax, JPEG 2000, Zstandard,
+CMYK/YCbCr, 1/4/12-bit samples — throws `UnsupportedTiffError` (also an
+`UnsupportedVideoFormatError`) naming the feature, never garbage pixels.
+
+The frame layout (`format`) follows Python: `multi_page` (each page a frame),
+`THW`/`THWC` (time first), `HWT`/`CHWT` (time last; the whole array is decoded
+once and cached). Metadata decides first — ImageJ `images/channels/slices/frames`,
+OME-XML `SizeT/SizeZ/SizeC`, tifffile's `{"shape": [...]}` (with its `axes` when
+written) — then Python's heuristics, so `.slp` files round-trip identically. Like
+Python, a tifffile array without axes is classified by its shape alone: a
+non-square `(T, H, W)` array reads as `HWT`. Pass `tiffFormat: "THW"` to
+`loadVideo`/`createVideoBackend` (or `format` to `TiffVideoBackend.create`) to
+override. A TIFF without any metadata reads one page per frame (`THW`), where
+Python would apply the same shape heuristic.
+
+A list of image files is an image sequence (`ImageVideoBackend`); TIFF files in
+it decode too, and in a browser you can pass the `File` objects directly, with
+no `setImageBytesReader`:
+
+```ts
+const video = await loadVideo(Array.from(input.files)); // File[] of PNG/JPEG/TIFF
+```
+
 ### Server-Side Rendering
 
 For server-side skeleton rendering (e.g., generating thumbnails):

@@ -20,7 +20,8 @@ JavaScript/TypeScript utilities for reading and writing SLEAP `.slp` files with 
 - Ultralytics YOLO dataset reader/writer (pose, detection, segmentation; Node.js).
 - JABS (Jackson Lab) pose-file reader (predicted poses + static-object ROIs; Node.js).
 - 3D pose data structures with cross-library interop (Python sleap-io, luc3d).
-- Video backends accept `string`, `File`, or `Blob` sources.
+- Video backends accept `string` (path or URL), `File`, `Blob`, or `RangeSource` sources; image sequences accept a list of paths or of `File`s.
+- TIFF stacks as video (multi-page, ImageJ/OME hyperstacks, tifffile arrays; 8/16/32-bit and float; uncompressed, LZW, Deflate, PackBits), read lazily with a built-in decoder, with native-depth frames via `getRawFrame()`.
 - Browser-safe: Node.js-only dependencies (`skia-canvas`, `child_process`) are dynamically imported, so bundlers can tree-shake them.
 - Dictionary and numpy codecs for interchange.
 - SLEAP Analysis CSV export (`labelsToCsv` / `saveLabelsCsv`), with optional full-video-span padding.
@@ -117,6 +118,28 @@ video.close();
 // Mp4BoxVideoBackend also accepts File or Blob (browser)
 const backend = new Mp4BoxVideoBackend(file); // File or Blob
 ```
+
+#### TIFF stacks
+
+```ts
+import { loadVideo, TiffVideoBackend } from "@talmolab/sleap-io.js";
+
+// A path (Node), URL, File/Blob (browser) or RangeSource; read lazily.
+const video = await loadVideo("/data/stack.tif");
+video.shape;                              // [frames, height, width, 1 | 3]
+video.dtype;                              // e.g. "uint16"
+const img = await video.getFrame(0);      // 8-bit RGBA ImageData
+const raw = await video.getRawFrame(0);   // { data: Uint16Array, min, max, ... }
+
+const tiff = video.backend as TiffVideoBackend;
+tiff.format;                              // "multi_page" | "THW" | "THWC" | "HWT" | "CHWT"
+tiff.displayRange = [100, 3000];          // the window getFrame maps to 0..255
+```
+
+Uncompressed, LZW, Deflate and PackBits TIFFs with 8/16/32-bit integer or
+32/64-bit float samples (grayscale, RGB, palette) are decoded; anything else
+(e.g. JPEG-in-TIFF) throws `UnsupportedTiffError`. See
+[docs/usage.md](docs/usage.md#tiff-stacks).
 
 Since 0.6.0-alpha.3, MP4/MOV backends skip leading frames hidden by a container edit list (for example clips cut with `ffmpeg -ss ... -c copy`) so frame 0 matches ffmpeg and Python sleap-io; `backend.hiddenLeadingFrames` reports how many leading frames were skipped so callers can migrate labels saved by earlier versions (`<= 0.5.17` or `0.6.0-alpha.0`–`0.6.0-alpha.2`).
 

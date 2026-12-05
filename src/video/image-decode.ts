@@ -24,6 +24,8 @@
 import type { VideoFrame } from "./backend.js";
 import type { RawFrame } from "../transform/frame.js";
 import { encodePngPixels } from "./png-encode.js";
+import { isTiffBytes } from "./tiff/tiff-file.js";
+import { decodeTiffToImageData } from "./tiff/decode-image.js";
 
 /** Whether a stored channel order is BGR (case-insensitive). */
 export function isBgrOrder(channelOrder: string | null | undefined): boolean {
@@ -306,7 +308,7 @@ export async function toReadableFrame(
     frame instanceof ArrayBuffer
       ? new Uint8Array(frame)
       : (frame as Uint8Array);
-  if (isEncodedBytes(bytes)) {
+  if (isEncodedBytes(bytes) || isTiffBytes(bytes)) {
     return decodeEncoded(bytes, channelOrder);
   }
   if (!rawShape) {
@@ -320,7 +322,13 @@ export async function toReadableFrame(
 }
 
 /**
- * Decode encoded (PNG/JPEG/…) image bytes to RGBA `ImageData` (browser / skia).
+ * Decode encoded (PNG/JPEG/BMP/TIFF…) image bytes to RGBA `ImageData`.
+ *
+ * TIFF bytes (classic or BigTIFF) are decoded with the built-in TIFF
+ * reader (page 0; samples deeper than 8 bits are mapped with the image's own
+ * min/max — use `TiffVideoBackend` / `ImageVideoBackend.displayRange` for a
+ * stable range across frames). Everything else goes through
+ * `createImageBitmap` (browser) or `skia-canvas` (Node).
  *
  * @param channelOrder Stored channel order of the bytes. "BGR" swaps red and
  *   blue after decoding a 3-channel image so the result is RGB
@@ -330,6 +338,7 @@ export async function decodeEncoded(
   bytes: Uint8Array,
   channelOrder?: string,
 ): Promise<ImageData> {
+  if (isTiffBytes(bytes)) return decodeTiffToImageData(bytes);
   const img = await decodeEncodedPixels(bytes);
   if (needsRedBlueSwap(bytes, channelOrder)) swapRedBlue(img.data, 4);
   return img;

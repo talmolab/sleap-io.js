@@ -20,7 +20,14 @@ import {
   checkFormat3Option,
   type Format3Option,
 } from "../codecs/slp/format3.js";
-import { createVideoBackend, type VideoBackendType } from "../video/factory.js";
+import {
+  createVideoBackend,
+  type VideoBackendType,
+  type VideoSource,
+} from "../video/factory.js";
+import { isRangeSource } from "../video/backend.js";
+import type { TiffLayout } from "../video/tiff/series.js";
+import type { DisplayRange } from "../video/raw-frame.js";
 import {
   type OpenH5Options,
   type SlpSource,
@@ -556,28 +563,65 @@ export async function saveSlpSet(
   await Promise.all(promises);
 }
 
+/** Options for {@link loadVideo}. */
+export interface LoadVideoOptions {
+  /** HDF5 dataset path for embedded videos. */
+  dataset?: string;
+  /** Whether to open the backend (default: true). */
+  openBackend?: boolean;
+  /** Explicit backend selection (MP4/WebM/AVI sources). */
+  backend?: VideoBackendType;
+  /**
+   * Name of a source that carries none (a {@link RangeSource}, or a nameless
+   * `Blob`); its extension picks the backend and it becomes the
+   * `Video.filename`.
+   */
+  filename?: string;
+  /** TIFF frame layout to use instead of detecting it. */
+  tiffFormat?: TiffLayout;
+  /** `[frames, height, width, channels]` from saved metadata, if known. */
+  shape?: [number, number, number, number];
+  /** Frames per second, when the file does not record it. */
+  fps?: number;
+  /** Initial display range for sources deeper than 8 bits (TIFF). */
+  displayRange?: DisplayRange;
+  /** Force (`true`/`false`) or autodetect (`null`) grayscale. */
+  grayscale?: boolean | null;
+  /** Extra HTTP headers for URL sources. */
+  headers?: Record<string, string>;
+}
+
 /**
  * Load a video file and create a Video object with an active backend.
  *
- * @param source - Path to video file, or a browser File object
- * @param options - Video loading options
- * @param options.dataset - HDF5 dataset path for embedded videos
- * @param options.openBackend - Whether to open the backend (default: true)
- * @param options.backend - Explicit backend selection
+ * @param source - A path or URL, a browser `File`/`Blob`, a list of image
+ *   paths or image `File`s (an image sequence), or a `RangeSource` (set
+ *   `options.filename`). A `.tif`/`.tiff` opens as a `TiffVideoBackend`.
+ * @param options - Video loading options ({@link LoadVideoOptions}).
  * @returns Video object with backend
  */
 export async function loadVideo(
-  source: string | File,
-  options?: {
-    dataset?: string;
-    openBackend?: boolean;
-    backend?: VideoBackendType;
-  },
+  source: VideoSource,
+  options?: LoadVideoOptions,
 ): Promise<Video> {
-  const filename = typeof source === "string" ? source : source.name;
+  let filename: string | string[];
+  if (typeof source === "string") filename = source;
+  else if (Array.isArray(source)) {
+    filename = (source as (string | Blob)[]).map((s, i) =>
+      typeof s === "string" ? s : (s as File).name || `image_${i}`,
+    );
+  } else if (isRangeSource(source)) filename = options?.filename ?? "";
+  else filename = options?.filename ?? (source as File).name ?? "";
   const backend = await createVideoBackend(source, {
     dataset: options?.dataset,
     backend: options?.backend,
+    filename: options?.filename,
+    tiffFormat: options?.tiffFormat,
+    shape: options?.shape,
+    fps: options?.fps,
+    displayRange: options?.displayRange,
+    grayscale: options?.grayscale,
+    headers: options?.headers,
   });
   return new Video({
     filename,

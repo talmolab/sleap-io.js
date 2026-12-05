@@ -109,6 +109,7 @@ import {
   UnsupportedVideoFormatError,
   isImageSource,
 } from "../../video/factory.js";
+import { type TiffLayout, isTiffLayout } from "../../video/tiff/series.js";
 import {
   resolveVideoSource,
   posixDirname,
@@ -1234,7 +1235,22 @@ async function readVideos(
     // embedded videos — the dataset itself only holds a subset (e.g. labeled
     // frames), but downstream consumers (seekbar, re-embed) need the source
     // range. Falls back to JSON shape[0] when absent.
-    let format = backendMeta.format as string | undefined;
+    // `backend.format` means two different things: the embedded image format
+    // (png/jpg) of an HDF5 video, and the frame layout of a Python `TiffVideo`
+    // (multi_page/HWT/THW/THWC/CHWT). A TiffVideo entry, or any external
+    // .tif/.tiff source, gets it as the TIFF layout instead.
+    const isTiffEntry =
+      backendMeta.type === "TiffVideo" ||
+      (!embedded &&
+        typeof filename === "string" &&
+        /\.tiff?$/i.test(filename.split(/[?#]/)[0] ?? ""));
+    const tiffFormat =
+      isTiffEntry && isTiffLayout(backendMeta.format)
+        ? (backendMeta.format as TiffLayout)
+        : undefined;
+    let format = isTiffEntry
+      ? undefined
+      : (backendMeta.format as string | undefined);
     let channelOrderFromAttrs: string | undefined;
     let frameCountFromAttrs: number | undefined;
     let heightFromAttrs: number | undefined;
@@ -1350,6 +1366,7 @@ async function readVideos(
             frameNumbers,
             frameSizes: readFrameSizes(file, datasetPath),
             format,
+            tiffFormat,
             channelOrder,
             shape,
             fps: backendMeta.fps,

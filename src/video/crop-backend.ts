@@ -14,7 +14,15 @@
 // `OffscreenCanvas` when available (browser) else a lazy dynamic
 // `import("skia-canvas")` (Node), exactly like `seq-video.ts`.
 
-import type { VideoBackend, VideoFrame, GetFrameOptions } from "./backend.js";
+import type {
+  VideoBackend,
+  VideoFrame,
+  GetFrameOptions,
+  GetRawFrameOptions,
+  PixelDtype,
+  RawPixelFrame,
+} from "./backend.js";
+import { cropRawFrame } from "./raw-frame.js";
 import { cropFrame, type Fill } from "../transform/frame.js";
 import {
   cropPoints,
@@ -88,6 +96,16 @@ export class CropVideoBackend implements VideoBackend {
   readonly ownsInner: boolean;
 
   /**
+   * Native-unit frame read, present only when the inner backend has one: the
+   * inner raw frame cropped/padded exactly like {@link getFrame} (same clamp
+   * arithmetic; out-of-bounds pixels take `fill` in native units).
+   */
+  getRawFrame?: (
+    frameIndex: number,
+    opts?: GetRawFrameOptions,
+  ) => Promise<RawPixelFrame | null>;
+
+  /**
    * Private-by-convention constructor: prefer {@link CropVideoBackend.wrap},
    * which enforces the flatten law and the "inner is never a crop" invariant.
    */
@@ -107,6 +125,17 @@ export class CropVideoBackend implements VideoBackend {
     this.fill = Array.isArray(fill) ? fill.map((v) => Math.trunc(v)) : fill;
     this.ownsInner = ownsInner;
     this.filename = inner.filename;
+    if (typeof inner.getRawFrame === "function") {
+      this.getRawFrame = async (frameIndex, opts) => {
+        const raw = await inner.getRawFrame!(frameIndex, opts);
+        return raw ? cropRawFrame(raw, this.crop, this.fill) : null;
+      };
+    }
+  }
+
+  /** Inner backend's native sample type (delegated; a crop is spatial). */
+  get dtype(): PixelDtype | undefined {
+    return this.inner.dtype;
   }
 
   /**

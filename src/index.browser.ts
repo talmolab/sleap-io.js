@@ -67,13 +67,59 @@ export {
   SeqVideoBackend,
   SeqHeader,
   SeqIndex,
-  BlobByteSource,
-  type ByteSource,
 } from "./video/seq-video.js";
 export {
-  createVideoBackend,
+  BlobByteSource,
+  RangeByteSource,
+  UrlByteSource,
+  MemoryByteSource,
+  openByteSource,
+  setFileByteSourceFactory,
+  hasFileByteSourceFactory,
+  createFileByteSource,
+  type ByteSource,
+  type ByteSourceInput,
+  type FileByteSourceFactory,
+} from "./video/byte-source.js";
+export {
+  TiffVideoBackend,
+  type TiffVideoOptions,
+  type TiffSource,
+} from "./video/tiff-video.js";
+export {
+  TIFF_LAYOUTS,
+  isTiffLayout,
+  detectRank3Format,
+  detectRank4Format,
+  type TiffLayout,
+  type TiffSeriesInfo,
+} from "./video/tiff/series.js";
+export {
+  TiffFile,
+  isTiffBytes,
+  type TiffPage,
+  type DecodedPage,
+} from "./video/tiff/tiff-file.js";
+export {
   UnsupportedVideoFormatError,
+  UnsupportedTiffError,
+  TiffFormatError,
+  type UnsupportedTiffFeature,
+} from "./video/errors.js";
+export {
+  rawToRgba,
+  pixelMinMax,
+  cropRawFrame,
+  selectRawChannel,
+  type DisplayRange,
+  type RawToRgbaOptions,
+} from "./video/raw-frame.js";
+export {
+  createVideoBackend,
+  IMAGE_EXTENSIONS,
+  TIFF_EXTENSIONS,
   type VideoBackendType,
+  type VideoSource,
   type CreateVideoBackendOptions,
 } from "./video/factory.js";
 // CropRect is re-exported transitively via ./transform/index.js (single source).
