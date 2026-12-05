@@ -664,7 +664,8 @@ describe("TiffVideoBackend: sources and laziness", () => {
     // The contiguous IFD table is read in a few large windows, not 3000 reads.
     expect(src.reads).toBeLessThan(40);
     be.close();
-  });
+    // Building the 3000-page fixture is slow under coverage on Windows CI.
+  }, 30_000);
 
   it("evenly spaced IFDs (one per page) are counted by prediction", async () => {
     const n = 2000;
@@ -678,7 +679,7 @@ describe("TiffVideoBackend: sources and laziness", () => {
     expect(src.reads).toBeLessThan(60);
     expect(src.bytesRead).toBeLessThan(file.length * 0.05);
     be.close();
-  });
+  }, 30_000);
 
   it("a stride prediction that fails a check falls back to walking", async () => {
     // Pages 0-3 evenly spaced, the rest a different size: prediction must not
