@@ -13745,7 +13745,8 @@ async function detectSeries(file, options = {}) {
       let axes = shaped.axes && shaped.axes.length === shaped.shape.length ? shaped.axes.toUpperCase() : "Q".repeat(shaped.shape.length);
       const r = shape.length;
       const planar = p0.planarConfig === 2 && S > 1 && r >= 3 && shape[r - 3] === S && shape[r - 2] === H && shape[r - 1] === W;
-      const planesFirst = planar && r === 3 && (rank3Given || !/^S/.test(axes));
+      const colors = /^S/.test(axes) && (S === 3 || S === 4);
+      const planesFirst = planar && r === 3 && (rank3Given || !colors);
       if (planar && !planesFirst) {
         shape = [...shape.slice(0, r - 3), H, W, S];
         axes = `${axes.slice(0, r - 3)}${axes.slice(r - 2)}${axes[r - 3]}`;
@@ -13875,7 +13876,7 @@ function detectLayout(series, page) {
   }
   const axes = series.axes;
   const m = axes.match(/^([A-Z]*?)YX(S?)$/);
-  if (m && !/Q/.test(m[1])) {
+  if (m && !/[QS]/.test(m[1])) {
     const leading = m[1].length;
     if (leading === 0) {
       const array = m[2] && page.planarConfig !== 2;

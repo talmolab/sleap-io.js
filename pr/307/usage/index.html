@@ -885,6 +885,9 @@ which gives <code>null</code>.</p>
 <p>tifffile saves an 8- or 16-bit <code>(3, H, W)</code> or <code>(4, H, W)</code> array as one page of 3 or
 4 color planes. It is read by its shape like any other, so each plane is a gray
 frame (<code>THW</code>), unless the file has axes that say <code>S</code> (samples).</p>
+<p>Where the axes or the lack of any metadata leave it to the samples of a page,
+samples that are colors (RGB, with or without alpha) are one image, and any other
+samples are frames.</p>
 <p>The layout cannot always be told from these, so some arrays read as another one
 than was meant:</p>
 <ul>
