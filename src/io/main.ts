@@ -587,8 +587,9 @@ export interface LoadVideoOptions {
   /** Initial display range for sources deeper than 8 bits (TIFF). */
   displayRange?: DisplayRange;
   /**
-   * Frame order of a `File[]` image sequence: sorted by file name with numbers
-   * compared as numbers (`"natural"`, the default), or as given (`"given"`).
+   * Frame order of a `File[]` image sequence: by file name as Python sleap-io
+   * orders a folder (`"name"`, the default), by file name with numbers compared
+   * as numbers (`"natural"`), or as given (`"given"`).
    */
   fileOrder?: ImageFileOrder;
   /** Force (`true`/`false`) or autodetect (`null`) grayscale. */

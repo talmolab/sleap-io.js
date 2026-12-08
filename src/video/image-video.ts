@@ -47,11 +47,17 @@ import {
 export const IMAGE_EXTENSIONS = ["png", "jpg", "jpeg", "tif", "tiff", "bmp"];
 
 /**
- * Order of the frames of a `File[]` image sequence: by file name with numbers
- * compared as numbers (`"natural"`: `img2.png` before `img10.png`), or as
- * given (`"given"`).
+ * Order of the frames of a `File[]` image sequence:
+ *
+ * - `"name"` (default): by file name, character by character, as Python
+ *   sleap-io orders the images of a folder (`img1`, `img10`, `img2`). Labels
+ *   refer to frames by index, so a folder labeled there must come in the same
+ *   order here.
+ * - `"natural"`: by file name with numbers compared as numbers (`img1`,
+ *   `img2`, `img10`).
+ * - `"given"`: the order of the list.
  */
-export type ImageFileOrder = "natural" | "given";
+export type ImageFileOrder = "name" | "natural" | "given";
 
 /** `"en"` so that the order does not depend on the user's locale. */
 const naturalOrder = new Intl.Collator("en", {
@@ -63,15 +69,13 @@ const naturalOrder = new Intl.Collator("en", {
  * The image files among `files`, as the frames of an image sequence. A browser
  * hands over picked or dropped files in arbitrary order, along with any others
  * in the folder, so files without an image extension ({@link IMAGE_EXTENSIONS})
- * and hidden files are dropped, and the rest sorted by name (by path within the
- * picked folder, when there is one). A list with nameless `Blob`s is returned
- * as it is: there is nothing to go by.
- *
- * @throws If there are files but none is an image.
+ * and hidden files are dropped, and the rest sorted (by path within the picked
+ * folder, when there is one). A list in which no file has an image extension,
+ * or with nameless `Blob`s, is returned as it is: there is nothing to go by.
  */
 export function selectImageFiles(
   files: Blob[],
-  order: ImageFileOrder = "natural",
+  order: ImageFileOrder = "name",
 ): Blob[] {
   const named = files as File[];
   if (!named.every((f) => f.name)) return [...files];
@@ -83,18 +87,13 @@ export function selectImageFiles(
       IMAGE_EXTENSIONS.includes(name.slice(dot + 1).toLowerCase())
     );
   });
-  if (files.length > 0 && images.length === 0) {
-    throw new Error(
-      `None of the ${files.length} files is an image ` +
-        `(${IMAGE_EXTENSIONS.map((e) => `.${e}`).join(", ")}).`,
-    );
-  }
+  if (images.length === 0) return [...files];
   if (order === "given") return images;
   return images
     .map((file) => ({ file, key: file.webkitRelativePath || file.name }))
     .sort(
       (a, b) =>
-        naturalOrder.compare(a.key, b.key) ||
+        (order === "natural" ? naturalOrder.compare(a.key, b.key) : 0) ||
         (a.key < b.key ? -1 : a.key > b.key ? 1 : 0),
     )
     .map(({ file }) => file);
@@ -113,7 +112,7 @@ export interface ImageVideoOptions {
    * `files[i]`, as given.
    */
   files?: Blob[];
-  /** Order of `files` given without `filename` (default `"natural"`). */
+  /** Order of `files` given without `filename` (default `"name"`). */
   fileOrder?: ImageFileOrder;
   /** Byte reader; defaults to the globally-injected reader (`image-source`). */
   reader?: ImageBytesReader;

@@ -161,13 +161,13 @@ video.close();
 const video = await loadVideo(fileInput.files[0]);
 ```
 
-- `source` (`VideoSource`): `string` (path or URL), `File`/`Blob` (browser), `string[]` or `File[]`/`Blob[]` (an image sequence, one image per frame; in-memory files need no `setImageBytesReader`; named `File`s are filtered to images and sorted by name, see `options.fileOrder`), or a `RangeSource` (name it with `options.filename`; without a name TIFF/MP4/SEQ are sniffed from the first bytes).
+- `source` (`VideoSource`): `string` (path or URL), `File`/`Blob` (browser), `string[]` or `File[]`/`Blob[]` (an image sequence, one image per frame; in-memory files need no `setImageBytesReader`; named `File`s are filtered to images and sorted, see `options.fileOrder`), or a `RangeSource` (name it with `options.filename`; without a name TIFF/MP4/SEQ are sniffed from the first bytes).
 - `options.dataset`: dataset path for embedded HDF5 sources.
 - `options.openBackend` (default `true`): set `false` for deferred open.
 - `options.backend`: explicit backend type (`"mp4box"`, `"mediabunny"`, `"media"`, `"avi"`). HDF5/SLP, Norpix `.seq`, TIFF and image-sequence inputs select their dedicated backend automatically.
 - `options.filename`: name (and extension) of a source that carries none.
 - `options.tiffFormat`: TIFF frame layout to use instead of detecting it.
-- `options.fileOrder`: frame order of a `File[]` image sequence: `"natural"` (default) sorts by file name with numbers compared as numbers; `"given"` keeps the order of the list. Files without an image extension and hidden files are left out either way.
+- `options.fileOrder`: frame order of a `File[]` image sequence: `"name"` (default) sorts by file name in plain character order, as Python sleap-io does, so labels made there on the same folder match (`img1`, `img10`, `img2`); `"natural"` compares numbers as numbers (`img1`, `img2`, `img10`); `"given"` keeps the order of the list. Files without an image extension and hidden files are left out, unless no file has one, when the list is used as given.
 - `options.shape`, `options.fps`, `options.displayRange`, `options.grayscale`, `options.headers`: forwarded to the backend (see `CreateVideoBackendOptions`).
 
 ## Video Backends
@@ -305,7 +305,7 @@ Lower-level exports: `TiffFile` (lazy page/IFD access), `isTiffBytes`,
 helpers (`rawToRgba`, `pixelMinMax`, `cropRawFrame`, `selectRawChannel`).
 
 ### `ImageVideoBackend`
-Image sequences (one image per frame). `ImageVideoBackend.create({ filename?, files?, fileOrder?, reader?, shape?, displayRange? })`: pass `files` (`File[]`/`Blob[]`) to read frames from in-memory files without a global reader; without `filename` they are filtered to images and sorted by name (`fileOrder: "given"` keeps their order), with it `files[i]` is frame `i`. TIFF images decode with the built-in reader; for deeper-than-8-bit TIFFs `getRawFrame()` returns native values and `displayRange` (default: min/max of the first frame that can be read and is not blank) keeps the display stable across frames.
+Image sequences (one image per frame). `ImageVideoBackend.create({ filename?, files?, fileOrder?, reader?, shape?, displayRange? })`: pass `files` (`File[]`/`Blob[]`) to read frames from in-memory files without a global reader; without `filename` they are filtered to images and sorted by name as Python sleap-io does (see `options.fileOrder` of `loadVideo`), with it `files[i]` is frame `i`. TIFF images decode with the built-in reader; for deeper-than-8-bit TIFFs `getRawFrame()` returns native values and `displayRange` (default: min/max of the first frame that can be read and is not blank) keeps the display stable across frames.
 
 ### `Hdf5VideoBackend`
 Used for `.slp`, `.h5`, or `.hdf5` sources (embedded frames).

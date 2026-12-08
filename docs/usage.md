@@ -123,7 +123,9 @@ The frame layout (`format`) follows Python: `multi_page` (each page a frame),
 once and cached). Metadata decides first — ImageJ `images/channels/slices/frames`,
 OME-XML `SizeT/SizeZ/SizeC`, tifffile's `{"shape": [...]}` (with its `axes` when
 written) — then Python's heuristics. A description that claims more frames than
-the file has pages is cut down to the pages that are there. Like Python, a tifffile array without axes is classified by its shape alone: a
+the file has pages is cut down to the pages that are there: at open, or, when
+counting them would take a read for each page (many compressed stacks), once a
+frame past the end is read, which gives `null`. Like Python, a tifffile array without axes is classified by its shape alone: a
 non-square `(T, H, W)` array reads as `HWT`. Pass `tiffFormat: "THW"` to
 `loadVideo`/`createVideoBackend` (or `format` to `TiffVideoBackend.create`) to
 override. A TIFF without any metadata reads one page per frame (`THW`), where
@@ -157,15 +159,20 @@ no `setImageBytesReader`:
 const video = await loadVideo(Array.from(input.files)); // File[] of PNG/JPEG/TIFF
 video.filename;                                         // the frames, in order
 
-// Keep the order of the list instead:
+// img1, img2, ..., img10 instead of img1, img10, img2, ...:
+await loadVideo(files, { fileOrder: "natural" });
+// The order of the list:
 await loadVideo(files, { fileOrder: "given" });
 ```
 
 A file picker gives files in arbitrary order along with anything else in the
 folder, so files without an image extension (`.png`, `.jpg`, `.jpeg`, `.tif`,
-`.tiff`, `.bmp`) and hidden files are left out, and the rest are sorted by name
-with numbers compared as numbers (`img2.png` before `img10.png`). A list of
-paths, or of `Blob`s without names, is used as given.
+`.tiff`, `.bmp`) and hidden files are left out (unless no file has one), and the
+rest are sorted by name. Labels refer to frames by index, so the default order
+is the one Python sleap-io gives the images of a folder: plain character order,
+in which `img10.png` comes before `img2.png`. Labels made in Python on such a
+folder then land on the right images. A list of paths, or of `Blob`s without
+names, is used as given.
 
 ### Server-Side Rendering
 

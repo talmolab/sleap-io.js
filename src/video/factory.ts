@@ -126,9 +126,9 @@ export interface CreateVideoBackendOptions {
    */
   displayRange?: DisplayRange;
   /**
-   * Frame order of a `File[]` image sequence: sorted by file name
-   * (`"natural"`, the default) or as given (`"given"`). Either way, files that
-   * are not images are left out.
+   * Frame order of a `File[]` image sequence (default `"name"`, as Python
+   * sleap-io orders a folder; see {@link ImageFileOrder}). Files that are not
+   * images are left out.
    */
   fileOrder?: ImageFileOrder;
   channelOrder?: string;
