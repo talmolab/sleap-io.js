@@ -109,7 +109,11 @@ type FrameSource =
 export class TiffVideoBackend implements VideoBackend {
   filename: string;
   dataset: string | null = null;
-  /** `[frames, height, width, channels]`; channels is 1 (gray) or 3 (color). */
+  /**
+   * `[frames, height, width, channels]`; channels is 1 (gray) or 3 (color).
+   * A frame count that came from metadata and was too costly to check at open
+   * is corrected when a read runs past the last page.
+   */
   shape: [number, number, number, number];
   fps?: number;
   /** Frame layout (Python `TiffVideo.format`). */
@@ -254,6 +258,7 @@ export class TiffVideoBackend implements VideoBackend {
         : undefined;
     const series = await detectSeries(file, {
       knownPageCount: trustedFrames,
+      format: options.format,
     });
     const format = options.format ?? detectLayout(series);
     const page0 = await file.page(series.pageStart, true);
@@ -643,7 +648,7 @@ export class TiffVideoBackend implements VideoBackend {
     if (src.kind === "page") {
       const index = this.series.pageStart + i;
       const tp = await this.file.page(index);
-      if (!tp) return null;
+      if (!tp) return this.endOfFile();
       const p0 = this.page0;
       if (
         tp.width !== p0.width ||
@@ -671,7 +676,7 @@ export class TiffVideoBackend implements VideoBackend {
       const out = allocPixels(this.page0.dtype, src.elems);
       for (let p = Math.floor(start / pageElems); p * pageElems < end; p++) {
         const page = await this.file.readPage(this.series.pageStart + p);
-        if (!page) return null;
+        if (!page) return this.endOfFile();
         const pStart = p * pageElems;
         const from = Math.max(start, pStart);
         const to = Math.min(end, pStart + pageElems);
@@ -698,6 +703,31 @@ export class TiffVideoBackend implements VideoBackend {
       }
     }
     return this.arrayFrame(out);
+  }
+
+  /**
+   * A page that the metadata (or a saved shape) counts is not in the file:
+   * shorten the video to the frames that are. Frames past the end read `null`.
+   */
+  private async endOfFile(): Promise<null> {
+    const { series, frameSource } = this;
+    // Cheap: the failed lookup has walked to the last page.
+    const pages = (await this.file.pageCount()) - series.pageStart;
+    const pageElems =
+      this.page0.width * this.page0.height * this.page0.samplesPerPixel;
+    const frames =
+      frameSource.kind === "slab"
+        ? Math.floor((pages * pageElems) / frameSource.elems)
+        : pages;
+    if (frames < this.shape[0]) {
+      this.shape[0] = frames;
+      series.pageCount = pages;
+      series.sizeT = frames;
+      series.sizeZ = 1;
+      series.sizeC = 1;
+      series.order = "TZC";
+    }
+    return null;
   }
 
   /** A frame cut out of the series array (slab / gather) as a raw frame. */

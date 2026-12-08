@@ -471,4 +471,83 @@ describe("frame counts claimed by metadata", () => {
     );
     be.close();
   });
+
+  /** A stack whose IFDs are far apart and unevenly spaced: one read each. */
+  const spread = (n: number, description: string) => {
+    let seed = 1;
+    const pages = fill(n, (t) => ({
+      width: 80,
+      height: 80,
+      dtype: "uint8" as const,
+      compression: 8,
+      // Noise, but for a run of zeros that gets longer with t.
+      data: fill(6400, (i) => {
+        seed = (seed * 1103515245 + 12345) % 2147483648;
+        return i < t * 5 ? 0 : seed >> 16;
+      }).map((v) => v & 0xff),
+    }));
+    return makeTiff([{ ...pages[0], description }, ...pages.slice(1)]);
+  };
+  const counted = async (
+    bytes: Uint8Array,
+    opts: Parameters<typeof TiffVideoBackend.create>[1] = {},
+  ) => {
+    const src = {
+      size: bytes.length,
+      reads: 0,
+      readRange: async (offset: number, length: number) => {
+        src.reads++;
+        return bytes.slice(offset, offset + length);
+      },
+    };
+    const be = await TiffVideoBackend.create(src, {
+      filename: "x.tif",
+      prefetchAhead: 0,
+      ...opts,
+    });
+    return { be, src };
+  };
+  const sources: [string, (n: number) => string][] = [
+    ["ImageJ", (n) => ij(n)],
+    [
+      "OME",
+      (n) =>
+        ome(`SizeC="2" SizeZ="1" SizeT="${n / 2}"`).replace(
+          'SizeX="6" SizeY="4"',
+          'SizeX="80" SizeY="80"',
+        ),
+    ],
+    ["tifffile shape", (n) => JSON.stringify({ shape: [n, 80, 80] })],
+  ];
+  for (const [name, describeStack] of sources) {
+    it(`${name}: a compressed stack opens without a read per page`, async () => {
+      const bytes = spread(100, describeStack(100));
+      const { be, src } = await counted(bytes);
+      expect(be.shape).toEqual([100, 80, 80, 1]);
+      expect(await be.getFrame(0)).not.toBeNull();
+      expect(src.reads).toBeLessThan(30);
+      be.close();
+    });
+
+    it(`${name}: a count not checked at open is corrected by a read past the end`, async () => {
+      const { be, src } = await counted(spread(60, describeStack(1000)));
+      expect(be.shape[0]).toBe(1000); // not worth 60 reads to find out
+      expect(src.reads).toBeLessThan(30);
+      expect(await be.getFrame(59)).not.toBeNull();
+      expect(await be.getFrame(500)).toBeNull();
+      expect(be.shape).toEqual([60, 80, 80, 1]);
+      expect(be.numFrames).toBe(60);
+      const { sizeT, sizeZ, sizeC, pageCount } = be.series;
+      expect([sizeT, sizeZ, sizeC, pageCount]).toEqual([60, 1, 1, 60]);
+      expect(await be.getFrame(59)).not.toBeNull();
+      be.close();
+    });
+  }
+
+  it("frames that need every page (HWT) are counted exactly at open", async () => {
+    const bytes = spread(60, JSON.stringify({ shape: [1000, 80, 80] }));
+    const { be } = await counted(bytes, { format: "HWT" });
+    expect(be.shape).toEqual([80, 60, 80, 1]);
+    be.close();
+  });
 });

@@ -322,6 +322,8 @@ export class TiffFile {
   private page0Signature: string | null = null;
   private window: { start: number; bytes: Uint8Array } | null = null;
   private chunk = 4096;
+  /** Reads of the source made for IFDs (see pageCountWithin). */
+  private ifdReads = 0;
   private pageCache = new Map<number, TiffPage>();
   private descRead = new Set<number>();
 
@@ -408,6 +410,7 @@ export class TiffFile {
       return w.bytes.subarray(offset - w.start, offset - w.start + length);
     }
     const len = Math.min(Math.max(length, this.chunk), this.size - offset);
+    this.ifdReads++;
     const bytes = await this.source.read(offset, len);
     this.window = { start: offset, bytes };
     if (bytes.length < length) {
@@ -695,9 +698,20 @@ export class TiffFile {
    * otherwise walks the IFD chain (with adaptive windowed reads).
    */
   async pageCount(): Promise<number> {
+    return (await this.pageCountWithin(Infinity))!;
+  }
+
+  /**
+   * {@link pageCount} if it can be found in about `maxReads` reads of the
+   * source, else null. (Reads, not IFDs: a compact IFD table of thousands of
+   * pages takes a few, IFDs spread among the image data one each.)
+   */
+  async pageCountWithin(maxReads: number): Promise<number | null> {
     if (this.virtual) return this.virtual.count;
     if (this.predicted) return this.predicted.count;
+    const firstRead = this.ifdReads;
     while (!this.chainEnded) {
+      if (this.ifdReads - firstRead >= maxReads) return null;
       if (!(await this.walkStep())) break;
       if (this.ifdOffsets.length === 4 && (await this.tryPredict())) {
         return this.predicted!.count;
@@ -716,7 +730,12 @@ export class TiffFile {
    * page 0's dimensions, so all pages count.
    */
   async uniformRunLength(): Promise<number> {
-    const n = await this.pageCount();
+    return (await this.uniformRunWithin(Infinity))!;
+  }
+
+  /** {@link uniformRunLength} within `maxReads` (see {@link pageCountWithin}). */
+  async uniformRunWithin(maxReads: number): Promise<number | null> {
+    const n = await this.pageCountWithin(maxReads);
     if (this.predicted || this.virtual) return n;
     return this.firstMismatch ?? n;
   }

@@ -102,13 +102,15 @@ export interface DetectSeriesOptions {
    * `.slp` shape), so the IFD chain is not walked to count pages.
    */
   knownPageCount?: number;
+  /** Frame layout that will be used, when it is not to be detected. */
+  format?: TiffLayout;
 }
 
 /**
  * Detect the first image series of `file`. Metadata wins (OME-XML, then
- * ImageJ, then tifffile shaped JSON), but never past the pages the file has: an
- * OME/ImageJ series short of pages is read as a plain stack of those it has,
- * and a shaped array short of pages is ignored. A file without metadata is one
+ * ImageJ, then tifffile shaped JSON), checked against the pages the file has
+ * where that takes few reads: an OME/ImageJ series short of pages is read as a
+ * plain stack of those it has, and a shaped array short of pages is ignored. A file without metadata is one
  * series of the leading pages that share page 0's dimensions.
  *
  * Side effect: for contiguous uncompressed series (ImageJ stacks, tifffile
@@ -127,8 +129,20 @@ export async function detectSeries(
   const tailAxes = S > 1 ? "YXS" : "YX";
   const pageElems = H * W * S;
   const desc = p0.description;
-  const available = (start: number, want: number): Promise<number> =>
-    availablePages(file, p0, start, want, options.knownPageCount);
+  const available = (
+    start: number,
+    want: number,
+    format = options.format,
+  ): Promise<number> =>
+    availablePages(
+      file,
+      p0,
+      start,
+      want,
+      options.knownPageCount,
+      // Every frame of these reads every page, so count them all.
+      format === "HWT" || format === "CHWT",
+    );
   /** Axes of `n` pages that do not fill the ones the metadata describes. */
   const plainStack = (n: number) => ({
     shape: n > 1 ? [n, ...tail] : tail,
@@ -208,12 +222,7 @@ export async function detectSeries(
   if (shaped) {
     const total = prod(shaped.shape);
     const count = total / pageElems;
-    // An array larger than the file's pages is not what the file holds.
-    if (
-      Number.isSafeInteger(count) &&
-      count >= 1 &&
-      (await available(0, count)) === count
-    ) {
+    if (Number.isSafeInteger(count) && count >= 1) {
       let shape = [...shaped.shape];
       let axes =
         shaped.axes && shaped.axes.length === shaped.shape.length
@@ -235,7 +244,7 @@ export async function detectSeries(
       }
       // A one-page series followed by more pages: Python sees several series.
       const multiSeries = count === 1 && (await file.hasPage(1));
-      return {
+      const series: TiffSeriesInfo = {
         kind: "shaped",
         shape,
         axes,
@@ -245,6 +254,9 @@ export async function detectSeries(
         ...axisSizes(axes, shape),
         samples: S,
       };
+      const format = options.format ?? detectLayout(series);
+      // An array larger than the file's pages is not what the file holds.
+      if ((await available(0, count, format)) === count) return series;
     }
   }
 
@@ -301,9 +313,18 @@ function axisSizes(
 }
 
 /**
+ * Reads of the source to spend at open on checking a page count that metadata
+ * gives. Enough to walk a compact IFD table; a file with its IFDs spread among
+ * compressed pages would take one read (an HTTP request, for a URL) per page.
+ */
+const MAX_COUNT_READS = 16;
+
+/**
  * How many of the `want` pages that metadata promises from page `start` on the
- * file really has: metadata can be wrong, or describe a file that was cut
- * short or split over several.
+ * file has: metadata can be wrong, or describe a file that was cut short or
+ * split over several. When finding out would take many reads, `want` is
+ * returned unchecked unless `exact` is set (the video is then shortened when a
+ * read runs past the last page).
  *
  * @param known Page count to trust without checking (a saved `.slp` shape).
  */
@@ -313,6 +334,7 @@ async function availablePages(
   start: number,
   want: number,
   known: number | undefined,
+  exact: boolean,
 ): Promise<number> {
   if (start === 0) {
     if (want <= 1) return want;
@@ -320,11 +342,13 @@ async function availablePages(
     if (contiguous > 0) return contiguous;
   }
   if (known !== undefined && want <= known) return want;
+  const maxReads = exact ? Infinity : MAX_COUNT_READS;
   const have =
     start === 0
-      ? await file.uniformRunLength()
-      : (await file.pageCount()) - start;
-  return Math.max(0, Math.min(want, have));
+      ? await file.uniformRunWithin(maxReads)
+      : await file.pageCountWithin(maxReads);
+  if (have === null) return want;
+  return Math.max(0, Math.min(want, have - start));
 }
 
 /**
