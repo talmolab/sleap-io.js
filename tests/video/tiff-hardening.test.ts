@@ -153,6 +153,48 @@ describe("size limits checked from the header", () => {
   });
 });
 
+describe("bogus strip tags", () => {
+  for (const compression of [1, 8, 32773]) {
+    it(`a small page does not read the rest of the file (compression ${compression})`, async () => {
+      const page = makeTiff(
+        stack(1, 2, 2, "uint8", (_t, y, x) => 10 + y * 2 + x, { compression }),
+      );
+      // A count that spans 4 MB of other data in the file.
+      const bytes = new Uint8Array(4 << 20);
+      bytes.set(page);
+      const file = setTag(bytes, 279, 3 << 20);
+      let longest = 0;
+      const be = await TiffVideoBackend.create(
+        {
+          size: file.length,
+          readRange: async (offset: number, length: number) => {
+            longest = Math.max(longest, length);
+            return file.slice(offset, offset + length);
+          },
+        },
+        { filename: "x.tif", prefetchAhead: 0 },
+      );
+      const data = (await be.getRawFrame(0).catch(() => null))?.data;
+      if (compression === 1) {
+        expect(Array.from(data!)).toEqual([10, 11, 12, 13]);
+      }
+      expect(longest).toBeLessThan(100_000);
+      be.close();
+    });
+  }
+
+  for (const value of [Number.NaN, 2.5]) {
+    it(`RowsPerStrip ${value} is a TiffFormatError`, async () => {
+      const bytes = makeTiff(stack(1, 8, 8, "uint8", () => 1)).slice();
+      const p = entryAt(bytes, 278);
+      const dv = new DataView(bytes.buffer);
+      dv.setUint16(p + 2, 11, true); // FLOAT
+      dv.setFloat32(p + 8, value, true);
+      await expect(open(bytes)).rejects.toThrow(TiffFormatError);
+    });
+  }
+});
+
 describe("getRawFrame ownership", () => {
   it("each call returns its own copy; changing it changes nothing else", async () => {
     const be = await open(

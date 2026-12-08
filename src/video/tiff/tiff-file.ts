@@ -906,6 +906,11 @@ export class TiffFile {
     const fillOrder = await this.number(ifd, TAG.FillOrder, 1);
     const tiled = ifd.entries.has(TAG.TileWidth);
     let rowsPerStrip = await this.number(ifd, TAG.RowsPerStrip, height);
+    if (!Number.isInteger(rowsPerStrip)) {
+      throw new TiffFormatError(
+        `"${this.name}" page ${index} has ${rowsPerStrip} rows per strip.`,
+      );
+    }
     if (rowsPerStrip <= 0 || rowsPerStrip > height) rowsPerStrip = height;
     const tileWidth = tiled ? await this.number(ifd, TAG.TileWidth, 0) : 0;
     const tileLength = tiled ? await this.number(ifd, TAG.TileLength, 0) : 0;
@@ -1170,7 +1175,8 @@ export class TiffFile {
     }
     // Refuse strips/tiles that cannot hold the pixels they claim before
     // reading them or allocating those pixels.
-    const counts = this.dataRanges(page, total, (ci) => {
+    const fullChunk = chunkH * chunkW * spc * bytesPer;
+    const counts = this.dataRanges(page, total, fullChunk, (ci) => {
       const row = Math.floor((ci % perPlane) / across);
       const rows = page.tiled ? chunkH : Math.min(chunkH, H - row * chunkH);
       return rows * chunkW * spc * bytesPer;
@@ -1193,12 +1199,7 @@ export class TiffFile {
         const src = chunks[ci];
         // A strip/tile without data ("sparse") is zeros, as `out` already is.
         if (src.length === 0) continue;
-        const raw = decompress(
-          page.compression,
-          src,
-          expected,
-          chunkH * cols * spc * bytesPer,
-        );
+        const raw = decompress(page.compression, src, expected, fullChunk);
         let vals: PixelTypedArray | Uint16Array;
         if (page.predictor === 3) {
           if (page.sampleFormat !== 3) {
@@ -1251,10 +1252,14 @@ export class TiffFile {
    * Bytes to read for each of a page's `total` strips/tiles (0 for one stored
    * without data), after checking that they lie inside the file and can hold
    * the `expected(i)` bytes of pixels they should.
+   *
+   * @param fullChunk Pixel bytes of a whole strip/tile (the last strip of a
+   *   page may be shorter, but hold a whole one).
    */
   private dataRanges(
     page: TiffPage,
     total: number,
+    fullChunk: number,
     expected: (i: number) => number,
   ): number[] {
     const counts: number[] = new Array(total);
@@ -1266,8 +1271,12 @@ export class TiffFile {
         counts[i] = 0;
         continue;
       }
-      // Never read more than the pixels need, whatever the count says.
-      if (page.compression === 1) count = Math.min(count, want);
+      // Never read more than the pixels need, whatever the count says. No
+      // codec takes twice the bytes it decodes to, give or take a header.
+      count = Math.min(
+        count,
+        page.compression === 1 ? want : 2 * fullChunk + 65536,
+      );
       if (!(count > 0 && at >= 0 && at + count <= this.size)) {
         throw new TiffFormatError(
           `"${this.name}" is truncated or corrupt: page ${page.index}'s ` +
