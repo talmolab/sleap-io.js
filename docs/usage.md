@@ -135,7 +135,7 @@ A tifffile array without axes is classified by its shape and first page:
 | `(d1, d2, d3)` with `d1 == d2` | `HWT` (also for a stack with as many frames as rows; see below) |
 | `(d1, d2, d3)` with `d2 == d3` | `THW` |
 | any other `(d1, d2, d3)` | `HWT` if the first page is `d1` x `d2` (it holds the frames as samples); else `THW`, so a non-square stack with one frame per page reads as such |
-| `(1 or 3, d2, d3, d4)` | `CHWT`, unless each page is a `d2` x `d3` gray, RGB or RGBA frame with `d4` samples: then `THWC` |
+| `(1 or 3, d2, d3, d4)` | `CHWT`, unless each page is `d2` x `d3` with `d4` samples: then `THWC` |
 | any other `(d1, d2, d3, d4)` | `THWC` |
 
 The layout cannot always be told from these, so some arrays read as another one
@@ -149,10 +149,10 @@ than was meant:
 - A non-square `(H, W, T)` array reads as `THW`. tifffile saves one by default as
   `H` pages of `W` x `T`, just like a stack of `H` frames, so in practice this
   holds for every such file. Pass `tiffFormat: "HWT"`.
-- A `(C, H, W, T)` array of 1 or 3 channels, saved as pages with the 1, 3 or 4
-  time points as gray, RGB or RGBA samples, e.g. `(3, H, W, 3)`, reads as `THWC`
-  (it used to be `CHWT`): it looks just like a short color stack. Pass
-  `tiffFormat: "CHWT"`.
+- A `(C, H, W, T)` array of 1 or 3 channels, saved as pages with the time points
+  as samples, reads as `THWC` (it used to be `CHWT`): it looks just like a stack
+  of 1 or 3 color frames. tifffile saves 3 or 4 time points that way by default,
+  as RGB or RGBA pages, e.g. `(3, H, W, 3)`. Pass `tiffFormat: "CHWT"`.
 
 Pass `tiffFormat` to `loadVideo`/`createVideoBackend` (or `format` to
 `TiffVideoBackend.create`). A layout given that way, or stored in a `.slp` file,

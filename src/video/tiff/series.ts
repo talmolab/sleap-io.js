@@ -114,8 +114,8 @@ export function detectRank3Format(
 
 /**
  * Layout of a rank-4 array without axes, as Python sleap-io decides it: 1 or 3
- * come first as channels (`CHWT`), unless each `page` is a whole gray, RGB or
- * RGBA frame, so that they count frames instead.
+ * come first as channels (`CHWT`), unless each `page` holds the other three
+ * axes (as rows, columns and samples), so that they count frames instead.
  */
 export function detectRank4Format(
   shape: number[],
@@ -124,10 +124,7 @@ export function detectRank4Format(
   const [d1, d2, d3, d4] = shape;
   if (d1 !== 1 && d1 !== 3) return "THWC";
   const pageIsFrame =
-    d2 === page?.height &&
-    d3 === page.width &&
-    d4 === page.samplesPerPixel &&
-    (d4 === 1 || d4 === 3 || d4 === 4);
+    d2 === page?.height && d3 === page.width && d4 === page.samplesPerPixel;
   return pageIsFrame ? "THWC" : "CHWT";
 }
 

@@ -121,14 +121,6 @@ const cases: Case[] = [
     video: [7, 6, 8, 3],
     element: (t, y, x, c) => ((c * 6 + y) * 8 + x) * 7 + t,
   },
-  {
-    name: "channels first, time last as samples",
-    shape: [3, 6, 8, 5],
-    page: [6, 8, 5],
-    format: "CHWT",
-    video: [5, 6, 8, 3],
-    element: (t, y, x, c) => ((c * 6 + y) * 8 + x) * 5 + t,
-  },
 ];
 
 describe("layout of an array without axes", () => {
@@ -166,6 +158,19 @@ describe("layout of an array without axes", () => {
         rgba.map((x, i) => (i % 4 === 3 ? 255 : x)),
       );
     }
+    v.close();
+  });
+
+  it("three pages of any number of samples are three frames", async () => {
+    const v = await loadVideo(arrayFile([3, 6, 8, 5], [6, 8, 5]));
+    expect((v.backend as TiffVideoBackend).format).toBe("THWC");
+    // Five channels: shown as gray, all of them raw.
+    expect(v.shape as number[]).toEqual([3, 6, 8, 1]);
+    const raw = (await v.getRawFrame(2))!;
+    expect(raw.channels).toBe(5);
+    expect(Array.from(raw.data)).toEqual(
+      fill(6 * 8 * 5, (i) => value(2 * 6 * 8 * 5 + i)),
+    );
     v.close();
   });
 
@@ -212,7 +217,8 @@ describe("detectRank3Format / detectRank4Format with a page", () => {
     expect(detectRank3Format([32, 48, 3], page(48, 3))).toBe("single_frame");
     expect(detectRank4Format([3, 6, 8, 3], page(6, 8, 3))).toBe("THWC");
     expect(detectRank4Format([3, 6, 8, 1], page(6, 8, 1))).toBe("THWC");
-    expect(detectRank4Format([3, 6, 8, 7], page(6, 8, 7))).toBe("CHWT");
+    expect(detectRank4Format([3, 6, 8, 7], page(6, 8, 7))).toBe("THWC");
+    expect(detectRank4Format([3, 6, 8, 7], page(8, 7))).toBe("CHWT");
     expect(detectRank4Format([3, 6, 8, 3], page(8, 3))).toBe("CHWT");
     expect(detectRank4Format([3, 6, 8, 3])).toBe("CHWT");
   });
