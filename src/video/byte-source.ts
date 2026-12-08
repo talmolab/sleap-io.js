@@ -9,7 +9,7 @@
 //   - `RangeByteSource` — the `RangeSource` interface from `backend.ts` (e.g. a
 //     Tauri `read_range` command), so a multi-GB file never enters memory whole;
 //   - `UrlByteSource`   — HTTP range requests (falls back to one full download
-//     when the server ignores `Range`, as `Mp4BoxVideoBackend` does);
+//     when the server ignores `Range` or hides the file size);
 //   - a file path, through a factory registered by the Node entry point
 //     (`byte-source-node.ts`), so `node:fs` never enters the browser graph.
 //
@@ -97,17 +97,34 @@ export class RangeByteSource implements ByteSource {
   }
 }
 
+/** Parse `Content-Range: bytes <start>-<end>/<total>` (total `*` → null). */
+function parseContentRange(
+  value: string | null,
+): { start: number; end: number; total: number | null } | null {
+  const m = value?.match(/^\s*bytes\s+(\d+)-(\d+)\/(\d+|\*)\s*$/i);
+  if (!m) return null;
+  return {
+    start: Number(m[1]),
+    end: Number(m[2]),
+    total: m[3] === "*" ? null : Number(m[3]),
+  };
+}
+
 /**
  * Byte source over an HTTP(S) URL. {@link UrlByteSource.open} probes with
- * `Range: bytes=0-0`; a `206` with a `Content-Range` total enables ranged reads,
- * otherwise the whole body is downloaded once and served from memory.
+ * `Range: bytes=0-0`; a `206` whose `Content-Range` gives the file size enables
+ * ranged reads. Otherwise the whole file is downloaded once and served from
+ * memory: from the probe itself when the server ignored `Range` (`200`), or
+ * with a second request when it honored it but the size cannot be read (no
+ * `Content-Range`, e.g. a cross-origin server that does not list it in
+ * `Access-Control-Expose-Headers`).
  */
 export class UrlByteSource implements ByteSource {
   private constructor(
     private readonly url: string,
     private readonly headers: Record<string, string>,
     private readonly total: number,
-    private readonly blob: Blob | null,
+    private blob: Blob | null,
   ) {}
 
   /** Probe the server and build a source. Throws `RemoteIOError` on HTTP errors. */
@@ -118,30 +135,60 @@ export class UrlByteSource implements ByteSource {
     const probe = await fetchRetrying(url, {
       headers: { ...identityHeaders(headers), Range: "bytes=0-0" },
     });
-    const contentType = probe.headers.get("content-type")?.toLowerCase() ?? "";
+    UrlByteSource.checkResponse(probe, url);
+    if (probe.status === 206) {
+      const range = parseContentRange(probe.headers.get("Content-Range"));
+      // Drain the body so the connection can be reused.
+      await probe.arrayBuffer().catch(() => undefined);
+      if (range && range.start === 0 && range.total !== null) {
+        return new UrlByteSource(url, headers, range.total, null);
+      }
+      return UrlByteSource.download(url, headers);
+    }
+    // No range support: the probe's body is the whole file.
+    const blob = await probe.blob();
+    return new UrlByteSource(url, headers, blob.size, blob);
+  }
+
+  /** Download the whole file (no `Range`) and serve it from memory. */
+  private static async download(
+    url: string,
+    headers: Record<string, string>,
+  ): Promise<UrlByteSource> {
+    const response = await fetchRetrying(url, {
+      headers: identityHeaders(headers),
+    });
+    UrlByteSource.checkResponse(response, url);
+    if (response.status !== 200) {
+      throw new RemoteIOError({
+        message:
+          "the server answers with parts of the file but not its size " +
+          "(Content-Range is missing or, for a cross-origin server, not in " +
+          "Access-Control-Expose-Headers), and did not send the whole file",
+        url,
+        status: response.status,
+      });
+    }
+    const blob = await response.blob();
+    return new UrlByteSource(url, headers, blob.size, blob);
+  }
+
+  /** Throw for an HTTP error or an HTML page instead of the file. */
+  private static checkResponse(response: Response, url: string): void {
+    const contentType =
+      response.headers.get("content-type")?.toLowerCase() ?? "";
     if (contentType.startsWith("text/html")) {
       throw new Error(
         `Expected binary data for "${url}" but received ${contentType}.`,
       );
     }
-    if (probe.status === 206) {
-      const match = probe.headers.get("Content-Range")?.match(/\/(\d+)$/);
-      if (match) {
-        // Drain the 1-byte body so the connection can be reused.
-        await probe.arrayBuffer().catch(() => undefined);
-        return new UrlByteSource(url, headers, Number(match[1]), null);
-      }
-    }
-    if (!probe.ok) {
+    if (!response.ok) {
       throw new RemoteIOError({
-        message: statusToMessage(probe.status),
+        message: statusToMessage(response.status),
         url,
-        status: probe.status,
+        status: response.status,
       });
     }
-    // No range support: one full download.
-    const blob = await probe.blob();
-    return new UrlByteSource(url, headers, blob.size, blob);
   }
 
   async size(): Promise<number> {
@@ -151,28 +198,54 @@ export class UrlByteSource implements ByteSource {
   async read(offset: number, length: number): Promise<Uint8Array> {
     const end = Math.min(offset + length, this.total);
     if (end <= offset) return new Uint8Array(0);
-    if (this.blob) {
-      return new Uint8Array(await this.blob.slice(offset, end).arrayBuffer());
-    }
+    if (this.blob) return UrlByteSource.slice(this.blob, offset, end);
     const response = await fetchRetrying(this.url, {
       headers: {
         ...identityHeaders(this.headers),
         Range: `bytes=${offset}-${end - 1}`,
       },
     });
-    if (!response.ok) {
+    const fail = (message: string): never => {
       throw new RemoteIOError({
-        message: statusToMessage(response.status),
+        message,
         url: this.url,
         status: response.status,
       });
+    };
+    if (!response.ok) fail(statusToMessage(response.status));
+    const request = `bytes ${offset}-${end - 1} of ${this.total}`;
+    if (response.status === 206) {
+      // Never trust bytes that are not the ones asked for.
+      const header = response.headers.get("Content-Range");
+      const range = parseContentRange(header);
+      if (
+        range &&
+        (range.start !== offset ||
+          (range.total !== null && range.total !== this.total))
+      ) {
+        fail(`the server sent "${header}" for ${request}`);
+      }
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      if (bytes.length !== end - offset) {
+        fail(`the server sent ${bytes.length} bytes for ${request}`);
+      }
+      return bytes;
     }
-    const bytes = new Uint8Array(await response.arrayBuffer());
-    // A server that answers 200 to a ranged request sends the whole body.
-    if (response.status === 200 && bytes.length > end - offset) {
-      return bytes.slice(offset, end);
+    // The server stopped honoring `Range` and sent the whole file: keep it.
+    const blob = await response.blob();
+    if (blob.size !== this.total) {
+      fail(`the server sent ${blob.size} bytes for ${request}`);
     }
-    return bytes;
+    this.blob = blob;
+    return UrlByteSource.slice(blob, offset, end);
+  }
+
+  private static async slice(
+    blob: Blob,
+    start: number,
+    end: number,
+  ): Promise<Uint8Array> {
+    return new Uint8Array(await blob.slice(start, end).arrayBuffer());
   }
 
   close(): void {

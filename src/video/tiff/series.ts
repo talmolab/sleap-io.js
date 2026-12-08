@@ -3,10 +3,17 @@
 // How the pages of a TIFF form frames: series detection from metadata (OME-XML,
 // ImageJ, tifffile shaped JSON) or the page structure, and the frame layout
 // (`format`) with the same names and fallback heuristics as Python sleap-io's
-// `TiffVideo` (`multi_page`, `HWT`, `THW`, `THWC`, `CHWT`), so `.slp` files
-// round-trip with Python.
+// `TiffVideo` (`multi_page`, `HWT`, `THW`, `THWC`, `CHWT`), which a `.slp` file
+// stores.
 
-import type { TiffFile, TiffPage } from "./tiff-file.js";
+import {
+  MAX_ARRAY_BYTES,
+  MAX_PAGE_BYTES,
+  type TiffFile,
+  type TiffPage,
+  decodedSampleBytes,
+  pageDataBytes,
+} from "./tiff-file.js";
 import {
   parseImageJDescription,
   parseOmeDescription,
@@ -102,12 +109,16 @@ export interface DetectSeriesOptions {
    * `.slp` shape), so the IFD chain is not walked to count pages.
    */
   knownPageCount?: number;
+  /** Frame layout that will be used, when it is not to be detected. */
+  format?: TiffLayout;
 }
 
 /**
  * Detect the first image series of `file`. Metadata wins (OME-XML, then
- * ImageJ, then tifffile shaped JSON); a file without any is one series of the
- * leading pages that share page 0's dimensions.
+ * ImageJ, then tifffile shaped JSON), checked against the pages the file has
+ * where that takes few reads: an OME/ImageJ series short of pages is read as a
+ * plain stack of those it has, and a shaped array short of pages is ignored. A file without metadata is one
+ * series of the leading pages that share page 0's dimensions.
  *
  * Side effect: for contiguous uncompressed series (ImageJ stacks, tifffile
  * series) the file switches to computed page offsets, so later page reads do
@@ -125,6 +136,29 @@ export async function detectSeries(
   const tailAxes = S > 1 ? "YXS" : "YX";
   const pageElems = H * W * S;
   const desc = p0.description;
+  const available = (
+    start: number,
+    want: number,
+    format = options.format,
+  ): Promise<number> =>
+    availablePages(
+      file,
+      p0,
+      start,
+      want,
+      options.knownPageCount,
+      // Every frame of these reads every page, so count them all.
+      format === "HWT" || format === "CHWT",
+    );
+  /** Axes of `n` pages that do not fill the ones the metadata describes. */
+  const plainStack = (n: number) => ({
+    shape: n > 1 ? [n, ...tail] : tail,
+    axes: (n > 1 ? "T" : "") + tailAxes,
+    sizeT: n,
+    sizeZ: 1,
+    sizeC: 1,
+    order: "TZC",
+  });
 
   const ome = parseOmeDescription(desc);
   if (ome && ome.sizeX === W && ome.sizeY === H) {
@@ -139,15 +173,13 @@ export async function detectSeries(
     const order = ome.dimensionOrder.slice(2).split("").reverse().join("");
     const lead = order.split("").filter((a) => sizes[a] > 1);
     const planes = sizes.Z * sizes.C * sizes.T;
-    if (planes > 1 && ome.firstIfd === 0) {
-      await tryContiguous(file, p0, planes);
-    }
+    const pages = await available(ome.firstIfd, planes);
     return {
       kind: "ome",
       shape: [...lead.map((a) => sizes[a]), ...tail],
       axes: lead.join("") + tailAxes,
       pageStart: ome.firstIfd,
-      pageCount: planes,
+      pageCount: pages,
       multiSeries: ome.imageCount > 1,
       sizeT: sizes.T,
       sizeZ: sizes.Z,
@@ -155,6 +187,7 @@ export async function detectSeries(
       order,
       samples: S,
       fps: ome.fps,
+      ...(pages < planes ? plainStack(pages) : {}),
     };
   }
 
@@ -167,7 +200,7 @@ export async function detectSeries(
       slices = 1;
       channels = 1;
     }
-    if (images > 1) await tryContiguous(file, p0, images);
+    const pages = await available(0, images);
     const dims: [string, number][] = (
       [
         ["T", frames],
@@ -180,7 +213,7 @@ export async function detectSeries(
       shape: [...dims.map(([, n]) => n), ...tail],
       axes: dims.map(([a]) => a).join("") + tailAxes,
       pageStart: 0,
-      pageCount: images,
+      pageCount: pages,
       multiSeries: false,
       sizeT: frames,
       sizeZ: slices,
@@ -188,6 +221,7 @@ export async function detectSeries(
       order: "TZC",
       samples: S,
       fps: ij.fps,
+      ...(pages < images ? plainStack(pages) : {}),
     };
   }
 
@@ -195,7 +229,7 @@ export async function detectSeries(
   if (shaped) {
     const total = prod(shaped.shape);
     const count = total / pageElems;
-    if (Number.isInteger(count) && count >= 1) {
+    if (Number.isSafeInteger(count) && count >= 1) {
       let shape = [...shaped.shape];
       let axes =
         shaped.axes && shaped.axes.length === shaped.shape.length
@@ -215,10 +249,9 @@ export async function detectSeries(
         shape = [...shape.slice(0, r - 3), H, W, S];
         axes = `${axes.slice(0, r - 3)}${axes.slice(r - 2)}${axes[r - 3]}`;
       }
-      if (count > 1) await tryContiguous(file, p0, count);
       // A one-page series followed by more pages: Python sees several series.
       const multiSeries = count === 1 && (await file.hasPage(1));
-      return {
+      const series: TiffSeriesInfo = {
         kind: "shaped",
         shape,
         axes,
@@ -228,6 +261,9 @@ export async function detectSeries(
         ...axisSizes(axes, shape),
         samples: S,
       };
+      const format = options.format ?? detectLayout(series, p0);
+      // An array larger than the file's pages is not what the file holds.
+      if ((await available(0, count, format)) === count) return series;
     }
   }
 
@@ -284,23 +320,84 @@ function axisSizes(
 }
 
 /**
+ * Reads of the source to spend at open on checking a page count that metadata
+ * gives. Enough to walk a compact IFD table; a file with its IFDs spread among
+ * compressed pages would take one read (an HTTP request, for a URL) per page.
+ */
+const MAX_COUNT_READS = 16;
+
+/**
+ * How many of the `want` pages that metadata promises from page `start` on the
+ * file has: metadata can be wrong, or describe a file that was cut short or
+ * split over several. When finding out would take many reads, `want` is
+ * returned unchecked unless `exact` is set (the video is then shortened when a
+ * read runs past the last page).
+ *
+ * @param known Page count to trust without checking (a saved `.slp` shape).
+ */
+async function availablePages(
+  file: TiffFile,
+  p0: TiffPage,
+  start: number,
+  want: number,
+  known: number | undefined,
+  exact: boolean,
+): Promise<number> {
+  if (start === 0) {
+    if (want <= 1) return want;
+    const contiguous = await tryContiguous(file, p0, want);
+    if (contiguous > 0) return contiguous;
+  }
+  if (known !== undefined && want <= known) return want;
+  const maxReads = exact ? Infinity : MAX_COUNT_READS;
+  const have =
+    start === 0
+      ? await file.uniformRunWithin(maxReads)
+      : await file.pageCountWithin(maxReads);
+  if (have === null) return want;
+  return Math.max(0, Math.min(want, have - start));
+}
+
+/**
  * Switch `file` to computed page offsets when the series is one contiguous
- * uncompressed block. With more than one IFD present, page 1's data offset
- * must confirm the layout first.
+ * uncompressed block. With more than one IFD present, the IFDs of pages 1 and
+ * `count - 1` must confirm the layout; with only one (as ImageJ writes large
+ * stacks), the pages are those the file has room for, up to `count`.
+ *
+ * @returns The number of computed pages, or 0 when the series is not one.
  */
 async function tryContiguous(
   file: TiffFile,
   p0: TiffPage,
   count: number,
-): Promise<void> {
-  if (p0.compression !== 1 || p0.tiled) return;
+): Promise<number> {
+  if (p0.compression !== 1 || p0.tiled) return 0;
+  let pages = count;
   if (await file.hasPage(1)) {
     const p1 = await file.page(1);
-    const pageBytes =
-      p0.width * p0.height * p0.samplesPerPixel * (p0.bitsPerSample / 8);
-    if (!p1 || p1.offsets[0] !== p0.offsets[0] + pageBytes) return;
+    if (p1?.offsets[0] !== p0.offsets[0] + pageDataBytes(p0)) return 0;
+    if (!(await file.listsContiguousPages(count))) return 0;
+  } else {
+    pages = Math.min(count, await file.contiguousCapacity());
   }
-  await file.setContiguousPages(count);
+  return (await file.setContiguousPages(pages)) ? pages : 0;
+}
+
+/**
+ * Whether frames of a time-last `layout` can be read, which takes decoding the
+ * whole series array.
+ */
+function fitsWhole(
+  layout: "HWT" | "CHWT",
+  { shape }: TiffSeriesInfo,
+  page: TiffPage,
+): boolean {
+  const bytes = decodedSampleBytes(page);
+  const [c, h, w] = layout === "HWT" ? [1, ...shape] : shape;
+  return (
+    prod(shape) * bytes <= MAX_ARRAY_BYTES &&
+    h * w * Math.max(4, c * bytes) <= MAX_PAGE_BYTES
+  );
 }
 
 /**
@@ -312,9 +409,16 @@ async function tryContiguous(
  * a frame) rather than Python's rank-3 guess (which would read a non-square
  * page stack as `HWT`), and ImageJ/OME hyperstacks with Z slices or several
  * channels are `multi_page` (one plane per frame) where Python cannot read
- * them as video at all.
+ * them as video at all. An array that Python's guess makes `HWT` or `CHWT` but
+ * that is too large to decode whole is `THW`/`THWC` too: one page per frame is
+ * the only way to read it, and the likelier meaning of one that large.
+ *
+ * @param page The series' first page.
  */
-export function detectLayout(series: TiffSeriesInfo): TiffLayout {
+export function detectLayout(
+  series: TiffSeriesInfo,
+  page: TiffPage,
+): TiffLayout {
   if (series.multiSeries) return "multi_page";
   const { kind, shape, samples, pageCount } = series;
   const stackLayout = (): TiffLayout =>
@@ -338,10 +442,13 @@ export function detectLayout(series: TiffSeriesInfo): TiffLayout {
   switch (shape.length) {
     case 3: {
       const f = detectRank3Format(shape);
+      if (f === "HWT" && !fitsWhole(f, series, page)) return stackLayout();
       return f === "single_frame" ? "multi_page" : f;
     }
-    case 4:
-      return detectRank4Format(shape);
+    case 4: {
+      const f = detectRank4Format(shape);
+      return f === "CHWT" && !fitsWhole(f, series, page) ? stackLayout() : f;
+    }
     default:
       // Rank 2 is a single frame; rank >= 5 (Python cannot read it) is read
       // one page per frame.

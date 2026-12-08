@@ -14,7 +14,11 @@ import {
   isLibavDecoderConfigured,
 } from "./libav-h264-decoder.js";
 import { SeqVideoBackend } from "./seq-video.js";
-import { ImageVideoBackend } from "./image-video.js";
+import {
+  IMAGE_EXTENSIONS,
+  type ImageFileOrder,
+  ImageVideoBackend,
+} from "./image-video.js";
 import { TiffVideoBackend } from "./tiff-video.js";
 import { type TiffLayout, isTiffLayout } from "./tiff/series.js";
 import { isTiffBytes } from "./tiff/tiff-file.js";
@@ -53,15 +57,9 @@ const AVI_EXTENSIONS = ["avi", "wmv"];
  */
 const UNSUPPORTED_EXTENSIONS = ["mpeg", "mpg"];
 
-/**
- * Image-sequence frame extensions (parity with Python `ImageVideo.EXTS`): one
- * image per frame. PNG/JPEG/BMP decode in both a browser (`createImageBitmap`)
- * and Node (`skia-canvas`); TIFF decodes everywhere with the built-in TIFF
- * reader. A single `.tif`/`.tiff` source (not a list) opens as a
- * {@link TiffVideoBackend} instead (every page a frame, see
- * {@link TIFF_EXTENSIONS}).
- */
-export const IMAGE_EXTENSIONS = ["png", "jpg", "jpeg", "tif", "tiff", "bmp"];
+// A single `.tif`/`.tiff` source (not a list) opens as a TiffVideoBackend
+// instead of an image sequence (every page a frame, see TIFF_EXTENSIONS).
+export { IMAGE_EXTENSIONS, type ImageFileOrder } from "./image-video.js";
 
 /** Extensions a single source opens as a {@link TiffVideoBackend}. */
 export const TIFF_EXTENSIONS = ["tif", "tiff"];
@@ -127,6 +125,12 @@ export interface CreateVideoBackendOptions {
    * {@link TiffVideoBackend.displayRange}.
    */
   displayRange?: DisplayRange;
+  /**
+   * Frame order of a `File[]` image sequence (default `"name"`, as Python
+   * sleap-io orders a folder; see {@link ImageFileOrder}). Files that are not
+   * images are left out.
+   */
+  fileOrder?: ImageFileOrder;
   channelOrder?: string;
   shape?: [number, number, number, number];
   fps?: number;
@@ -227,6 +231,7 @@ async function createConcreteVideoBackend(
     ) {
       return ImageVideoBackend.create({
         files: source as Blob[],
+        fileOrder: options?.fileOrder,
         shape: options?.shape,
         displayRange: options?.displayRange,
       });

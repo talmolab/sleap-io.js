@@ -122,12 +122,35 @@ The frame layout (`format`) follows Python: `multi_page` (each page a frame),
 `THW`/`THWC` (time first), `HWT`/`CHWT` (time last; the whole array is decoded
 once and cached). Metadata decides first — ImageJ `images/channels/slices/frames`,
 OME-XML `SizeT/SizeZ/SizeC`, tifffile's `{"shape": [...]}` (with its `axes` when
-written) — then Python's heuristics, so `.slp` files round-trip identically. Like
-Python, a tifffile array without axes is classified by its shape alone: a
+written) — then Python's heuristics. A description that claims more frames than
+the file has pages is cut down to the pages that are there: at open, or, when
+counting them would take a read for each page (many compressed stacks), once a
+frame past the end is read, which gives `null`. Like Python, a tifffile array without axes is classified by its shape alone: a
 non-square `(T, H, W)` array reads as `HWT`. Pass `tiffFormat: "THW"` to
 `loadVideo`/`createVideoBackend` (or `format` to `TiffVideoBackend.create`) to
 override. A TIFF without any metadata reads one page per frame (`THW`), where
 Python would apply the same shape heuristic.
+
+A `.slp` file stores the layout and shape with the video, so a stack reopens with
+the ones it was saved with. The tests check this against Python sleap-io (when
+`uv` can install it) for 8-bit grayscale stacks only: an 8-page file
+(`multi_page`) and a single 128 x 128 x 8 array (`HWT`), each saved by one
+library and read by the other with the same layout, shape and pixel sum of one
+frame; and a 10-page file without metadata that Python saves as `HWT`, read here
+with the same shape and the same pixels in one frame. Color, 16-bit, float and
+compressed stacks and ImageJ/OME hyperstacks are tested in this library only, so
+check them if you move such labels between the two.
+
+Files that are not what they say fail with a `TiffFormatError` instead of wrong
+pixels or runaway memory: compressed data that expands past its strip, a page
+over 1 GiB (decoded, or as the RGBA image it is shown as), an array over 2 GiB
+opened as `HWT`/`CHWT` explicitly (when detected, it is read one page per frame
+instead), a palette image without a ColorMap. In a truncated file, the frames
+whose pixels are missing fail and the others still read.
+
+A URL whose server does not support range requests, or does not let the page
+read `Content-Range` (a cross-origin server must list it in
+`Access-Control-Expose-Headers`), is downloaded whole when it is opened.
 
 A list of image files is an image sequence (`ImageVideoBackend`); TIFF files in
 it decode too, and in a browser you can pass the `File` objects directly, with
@@ -135,7 +158,22 @@ no `setImageBytesReader`:
 
 ```ts
 const video = await loadVideo(Array.from(input.files)); // File[] of PNG/JPEG/TIFF
+video.filename;                                         // the frames, in order
+
+// img1, img2, ..., img10 instead of img1, img10, img2, ...:
+await loadVideo(files, { fileOrder: "natural" });
+// The order of the list:
+await loadVideo(files, { fileOrder: "given" });
 ```
+
+A file picker gives files in arbitrary order along with anything else in the
+folder, so files without an image extension (`.png`, `.jpg`, `.jpeg`, `.tif`,
+`.tiff`, `.bmp`) and hidden files are left out (unless no file has one), and the
+rest are sorted by name. Labels refer to frames by index, so the default order
+is the one Python sleap-io gives the images of a folder: plain character order,
+in which `img10.png` comes before `img2.png`. Labels made in Python on such a
+folder then land on the right images. A list of paths, or of `Blob`s without
+names, is used as given.
 
 ### Server-Side Rendering
 

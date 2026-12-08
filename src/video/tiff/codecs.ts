@@ -10,7 +10,7 @@
 //   - Predictor 2 (horizontal differencing) on 8/16/32/64-bit samples and
 //     predictor 3 (floating-point byte-plane differencing, libtiff `fpAcc`).
 
-import { inflate, inflateRaw } from "pako";
+import { Inflate } from "pako";
 import { TiffFormatError, UnsupportedTiffError } from "../errors.js";
 
 /**
@@ -115,33 +115,112 @@ export function decodeLzw(src: Uint8Array, expected: number): Uint8Array {
   return out;
 }
 
+/** Largest output buffer pako fills before handing it over (1 MiB). */
+const INFLATE_CHUNK = 1 << 20;
+
 /**
- * Decode one Deflate/zlib-compressed chunk (zlib wrapper expected; raw
- * deflate accepted as a fallback). Output is truncated or zero-padded to
- * `expected` bytes.
+ * Inflate `src` into `out`, stopping as soon as the stream produces more than
+ * `limit` bytes, so a small stream that expands to gigabytes never does: at
+ * most one output buffer past `limit` is ever held. Bytes between `out.length`
+ * and `limit` are dropped.
+ *
+ * @returns Bytes produced, and pako's error message (null when the data so
+ *   far is valid).
+ * @throws TiffFormatError when the stream exceeds `limit`.
  */
-export function decodeDeflate(src: Uint8Array, expected: number): Uint8Array {
-  let raw: Uint8Array;
-  try {
-    raw = inflate(src);
-  } catch {
-    try {
-      raw = inflateRaw(src);
-    } catch (err) {
+function inflateBounded(
+  src: Uint8Array,
+  out: Uint8Array,
+  limit: number,
+  raw: boolean,
+): { produced: number; ended: boolean; error: string | null } {
+  const inflator = new Inflate({
+    raw,
+    chunkSize: Math.max(1, Math.min(limit, INFLATE_CHUNK)),
+  });
+  let produced = 0;
+  let ended = false;
+  let error: string | null = null;
+  inflator.onData = (data) => {
+    const bytes = data as Uint8Array;
+    if (produced < out.length) {
+      out.set(bytes.subarray(0, out.length - produced), produced);
+    }
+    produced += bytes.length;
+    if (produced > limit) {
       throw new TiffFormatError(
-        `Corrupt Deflate data: ${(err as Error)?.message ?? err}`,
+        `Deflate data expands past the ${limit} bytes its strip or tile ` +
+          "holds: the file is corrupt.",
       );
     }
-  }
-  if (raw.length === expected) return raw;
+  };
+  inflator.onEnd = (status: number) => {
+    ended = true;
+    if (status !== 0) {
+      // pako keeps zlib's message on its (untyped) stream.
+      const msg = (inflator as unknown as { strm?: { msg?: string } }).strm
+        ?.msg;
+      error = msg || `zlib error ${status}`;
+    }
+  };
+  inflator.push(src);
+  return { produced, ended, error };
+}
+
+/**
+ * Decode one Deflate/zlib-compressed chunk (zlib wrapper expected; raw
+ * deflate accepted as a fallback). Inflation stops at `limit` bytes; a stream
+ * that ends early is zero-padded to `expected` bytes.
+ *
+ * @param limit Most bytes the stream may hold (default `expected`). Some
+ *   writers pad a page's short last strip to a full one; the excess is dropped.
+ * @throws TiffFormatError for corrupt or cut-off data, or past `limit`.
+ */
+export function decodeDeflate(
+  src: Uint8Array,
+  expected: number,
+  limit = expected,
+): Uint8Array {
   const out = new Uint8Array(expected);
-  out.set(raw.subarray(0, Math.min(expected, raw.length)));
+  let result = inflateBounded(src, out, limit, false);
+  if (result.error !== null) {
+    out.fill(0);
+    result = inflateBounded(src, out, limit, true);
+  }
+  if (result.error !== null) {
+    throw new TiffFormatError(`Corrupt Deflate data: ${result.error}`);
+  }
+  if (!result.ended && result.produced < expected) {
+    throw new TiffFormatError(
+      "Corrupt Deflate data: the compressed stream is cut off.",
+    );
+  }
   return out;
 }
 
 /**
- * Decompress one strip/tile.
+ * Upper bound on the decoded size of `n` bytes of `compression` data: no valid
+ * stream expands further. Lets the reader refuse a small file that claims a
+ * huge page before allocating it.
+ */
+export function maxDecodedBytes(compression: number, n: number): number {
+  switch (compression) {
+    case 8:
+    case 32946:
+      return n * 1032 + 1032; // 258 bytes from 2 bits
+    case 5:
+      return n * 2732 + 4096; // up to 4096 bytes from a 12-bit code
+    case 32773:
+      return n * 64 + 128; // 128 bytes from 2
+    default:
+      return n;
+  }
+}
+
+/**
+ * Decompress one strip/tile to exactly `expected` bytes.
  *
+ * @param limit See {@link decodeDeflate}; the other codecs stop at `expected`.
  * @throws UnsupportedTiffError for compression codes other than 1, 5, 8,
  *   32946 and 32773.
  */
@@ -149,6 +228,7 @@ export function decompress(
   compression: number,
   src: Uint8Array,
   expected: number,
+  limit = expected,
 ): Uint8Array {
   switch (compression) {
     case 1: {
@@ -161,7 +241,7 @@ export function decompress(
       return decodeLzw(src, expected);
     case 8:
     case 32946:
-      return decodeDeflate(src, expected);
+      return decodeDeflate(src, expected, limit);
     case 32773:
       return decodePackBits(src, expected);
     default:

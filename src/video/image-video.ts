@@ -14,7 +14,8 @@
 // / float sequences).
 //
 // Instead of paths + a reader, `files` (`File[]`/`Blob[]`, e.g. a dropped list
-// in a browser) can be given; frame i is then read from `files[i]`.
+// in a browser) can be given; the images among them, sorted by name, are then
+// the frames.
 
 import type {
   GetFrameOptions,
@@ -37,6 +38,67 @@ import {
   rawToRgba,
 } from "./raw-frame.js";
 
+/**
+ * Image-sequence frame extensions (parity with Python `ImageVideo.EXTS`): one
+ * image per frame. PNG/JPEG/BMP decode in both a browser (`createImageBitmap`)
+ * and Node (`skia-canvas`); TIFF decodes everywhere with the built-in TIFF
+ * reader.
+ */
+export const IMAGE_EXTENSIONS = ["png", "jpg", "jpeg", "tif", "tiff", "bmp"];
+
+/**
+ * Order of the frames of a `File[]` image sequence:
+ *
+ * - `"name"` (default): by file name, character by character, as Python
+ *   sleap-io orders the images of a folder (`img1`, `img10`, `img2`). Labels
+ *   refer to frames by index, so a folder labeled there must come in the same
+ *   order here.
+ * - `"natural"`: by file name with numbers compared as numbers (`img1`,
+ *   `img2`, `img10`).
+ * - `"given"`: the order of the list.
+ */
+export type ImageFileOrder = "name" | "natural" | "given";
+
+/** `"en"` so that the order does not depend on the user's locale. */
+const naturalOrder = new Intl.Collator("en", {
+  numeric: true,
+  sensitivity: "base",
+});
+
+/**
+ * The image files among `files`, as the frames of an image sequence. A browser
+ * hands over picked or dropped files in arbitrary order, along with any others
+ * in the folder, so files without an image extension ({@link IMAGE_EXTENSIONS})
+ * and hidden files are dropped, and the rest sorted (by path within the picked
+ * folder, when there is one). A list in which no file has an image extension,
+ * or with nameless `Blob`s, is returned as it is: there is nothing to go by.
+ */
+export function selectImageFiles(
+  files: Blob[],
+  order: ImageFileOrder = "name",
+): Blob[] {
+  const named = files as File[];
+  if (!named.every((f) => f.name)) return [...files];
+  const images = named.filter(({ name }) => {
+    const dot = name.lastIndexOf(".");
+    return (
+      dot > 0 &&
+      !name.startsWith(".") &&
+      IMAGE_EXTENSIONS.includes(name.slice(dot + 1).toLowerCase())
+    );
+  });
+  if (images.length === 0) return [...files];
+  if (order === "given") return images;
+  return images
+    .map((file) => ({ file, key: file.webkitRelativePath || file.name }))
+    .sort(
+      (a, b) =>
+        (order === "natural" ? naturalOrder.compare(a.key, b.key) : 0) ||
+        (a.key < b.key ? -1 : a.key > b.key ? 1 : 0),
+    )
+    .map(({ file }) => file);
+}
+
 export interface ImageVideoOptions {
   /**
    * Image paths, one per frame (used as names when `files` is given; defaults
@@ -44,10 +106,14 @@ export interface ImageVideoOptions {
    */
   filename?: string[];
   /**
-   * The image files themselves, one per frame (`File[]` / `Blob[]`). When
-   * given, frame i is read from `files[i]` and no reader is needed.
+   * The image files themselves (`File[]` / `Blob[]`), so that no reader is
+   * needed. Alone, they are filtered to images and sorted by name (see
+   * {@link selectImageFiles} and `fileOrder`); with `filename`, frame i is
+   * `files[i]`, as given.
    */
   files?: Blob[];
+  /** Order of `files` given without `filename` (default `"name"`). */
+  fileOrder?: ImageFileOrder;
   /** Byte reader; defaults to the globally-injected reader (`image-source`). */
   reader?: ImageBytesReader;
   /**
@@ -104,6 +170,8 @@ const DEFAULT_DECODED_CACHE = 64 * 1024 * 1024;
 const DEFAULT_PREFETCH_CONCURRENCY = 6;
 const DEFAULT_PREFETCH_AHEAD = 8;
 const DEFAULT_PREFETCH_BEHIND = 2;
+/** Leading frames searched for a readable one to base the display range on. */
+const AUTO_RANGE_FRAMES = 16;
 
 export class ImageVideoBackend implements VideoBackend {
   filename: string[];
@@ -170,7 +238,10 @@ export class ImageVideoBackend implements VideoBackend {
    * (`read_test_frame` -> `_read_frame(0)`; index 0, not "first available").
    */
   static async create(opts: ImageVideoOptions): Promise<ImageVideoBackend> {
-    const files = opts.files ?? null;
+    const files =
+      opts.files && !opts.filename
+        ? selectImageFiles(opts.files, opts.fileOrder)
+        : (opts.files ?? null);
     const reader = files ? null : (opts.reader ?? getImageBytesReader());
     if (!files && !reader) {
       throw new Error(
@@ -243,9 +314,9 @@ export class ImageVideoBackend implements VideoBackend {
 
   /**
    * Display range for TIFF frames deeper than 8 bits: `[min, max]` mapped to
-   * 0..255, the same for every frame (no flicker). Defaults to frame 0's
-   * min/max; assign a range to override, or `null` to go back to the
-   * default. 8-bit images are shown as stored unless a range is set.
+   * 0..255, the same for every frame (no flicker). Defaults to the min/max
+   * of the first frame that can be read and is not blank; assign a range to
+   * override, or `null` to go back to the default. 8-bit images are shown as stored unless a range is set.
    */
   get displayRange(): DisplayRange | null {
     if (this.explicitRange) return [...this.explicitRange];
@@ -284,29 +355,54 @@ export class ImageVideoBackend implements VideoBackend {
     return makeImageData(rawToRgba(raw, range, hints), raw.width, raw.height);
   }
 
-  /** Frame 0's min/max (computed once) for deep TIFF sequences. */
+  /** Display range of a deep TIFF sequence, estimated once. */
   private tiffAutoRange(
     frameIndex: number,
     raw: RawPixelFrame,
   ): Promise<DisplayRange> {
     if (this.autoRange) return Promise.resolve(this.autoRange);
-    if (!this.autoRangePromise) {
-      this.autoRangePromise = (async () => {
-        const r0 =
-          frameIndex === 0
-            ? raw
-            : (await decodeTiffImage(await this.startRead(0))).raw;
-        const range: DisplayRange = Number.isNaN(r0.min)
-          ? [0, 1]
-          : [r0.min, r0.max > r0.min ? r0.max : r0.min + 1];
+    this.autoRangePromise ??= this.estimateRange(frameIndex, raw).then(
+      (range) => {
         this.autoRange = range;
-        return range;
-      })();
-      this.autoRangePromise.catch(() => {
-        this.autoRangePromise = null;
-      });
-    }
+        // No frame had a value: a placeholder, estimated again next time.
+        if (!range) this.autoRangePromise = null;
+        return range ?? [0, 1];
+      },
+    );
     return this.autoRangePromise;
+  }
+
+  /**
+   * Min/max of the first deep TIFF frame that can be read and is not blank
+   * (one single value), else of the first blank one; null when no frame has a
+   * finite value. Looks at the leading frames, then at `frameIndex` (already
+   * decoded to `raw`).
+   */
+  private async estimateRange(
+    frameIndex: number,
+    raw: RawPixelFrame,
+  ): Promise<DisplayRange | null> {
+    const lead = Math.min(this.filename.length, AUTO_RANGE_FRAMES);
+    const candidates = Array.from({ length: lead }, (_, i) => i);
+    if (frameIndex >= lead) candidates.push(frameIndex);
+    let blank: DisplayRange | null = null;
+    for (const i of candidates) {
+      let frame = raw;
+      if (i !== frameIndex) {
+        try {
+          const bytes = await this.startRead(i);
+          if (!isTiffBytes(bytes)) continue;
+          frame = (await decodeTiffImage(bytes)).raw;
+        } catch {
+          continue; // Reading this frame itself will surface the error.
+        }
+      }
+      // 8-bit frames are shown as stored: their range says nothing here.
+      if (frame.dtype === "uint8" || Number.isNaN(frame.min)) continue;
+      if (frame.max > frame.min) return [frame.min, frame.max];
+      blank ??= [frame.min, frame.min + 1];
+    }
+    return blank;
   }
 
   /**

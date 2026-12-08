@@ -3,8 +3,8 @@
 // `TiffVideoBackend` — TIFF stacks as video, read lazily with the in-house
 // TIFF reader (`tiff/`). Port of Python sleap-io's `TiffVideo`
 // (`sleap_io/io/video_reading.py`): the same frame layouts (`multi_page`,
-// `HWT`, `THW`, `THWC`, `CHWT`) and detection fallbacks, so `.slp` files
-// round-trip with Python, plus what a viewer needs for scientific stacks:
+// `HWT`, `THW`, `THWC`, `CHWT`) and detection fallbacks, and the same entry in
+// `.slp` files, plus what a viewer needs for scientific stacks:
 //
 //   - `getFrame` returns 8-bit RGBA `ImageData` (rendering, crop, grayscale and
 //     SLP embedding work unchanged). Deeper data is mapped with ONE display
@@ -36,15 +36,25 @@ import {
   makeRawFrame,
   rawToRgba,
 } from "./raw-frame.js";
-import { TiffFile, type TiffPage } from "./tiff/tiff-file.js";
-import { decodedPageToRaw, displayHints } from "./tiff/decode-image.js";
+import {
+  MAX_ARRAY_BYTES,
+  MAX_PAGE_BYTES,
+  TiffFile,
+  type TiffPage,
+  decodedSampleBytes,
+} from "./tiff/tiff-file.js";
+import {
+  decodedPageToRaw,
+  displayHints,
+  expandPalette,
+} from "./tiff/decode-image.js";
 import {
   type TiffLayout,
   type TiffSeriesInfo,
   detectLayout,
   detectSeries,
 } from "./tiff/series.js";
-import { TiffFormatError } from "./errors.js";
+import { TiffFormatError, UnsupportedTiffError } from "./errors.js";
 import { isUrl, resolveUrl } from "../io/remote.js";
 
 export type { TiffLayout, TiffSeriesInfo } from "./tiff/series.js";
@@ -83,6 +93,8 @@ export type TiffSource = string | File | Blob | RangeSource | ByteSource;
 
 const DEFAULT_CACHE_BYTES = 256 * 1024 * 1024;
 const RGBA_CACHE_BYTES = 64 * 1024 * 1024;
+/** Leading frames searched for a readable one to base the display range on. */
+const AUTO_RANGE_FRAMES = 16;
 
 /** How a frame is assembled from pages. */
 type FrameSource =
@@ -98,7 +110,11 @@ type FrameSource =
 export class TiffVideoBackend implements VideoBackend {
   filename: string;
   dataset: string | null = null;
-  /** `[frames, height, width, channels]`; channels is 1 (gray) or 3 (color). */
+  /**
+   * `[frames, height, width, channels]`; channels is 1 (gray) or 3 (color).
+   * A frame count that came from metadata and was too costly to check at open
+   * is corrected when a read runs past the last page.
+   */
   shape: [number, number, number, number];
   fps?: number;
   /** Frame layout (Python `TiffVideo.format`). */
@@ -243,14 +259,15 @@ export class TiffVideoBackend implements VideoBackend {
         : undefined;
     const series = await detectSeries(file, {
       knownPageCount: trustedFrames,
+      format: options.format,
     });
-    const format = options.format ?? detectLayout(series);
     const page0 = await file.page(series.pageStart, true);
     if (!page0) {
       throw new TiffFormatError(
         `"${filename}" has no page ${series.pageStart} (first series plane).`,
       );
     }
+    const format = options.format ?? detectLayout(series, page0);
     const S = page0.samplesPerPixel;
     const pageChannels = page0.photometric === 3 ? 3 : S;
     const pageElems = page0.width * page0.height * S;
@@ -327,6 +344,38 @@ export class TiffVideoBackend implements VideoBackend {
       default:
         throw new TiffFormatError(`Unknown TIFF video format "${format}".`);
     }
+    // Frames cut out of the series array hold palette indices, which become
+    // RGB like those of a whole page (which `dims` already counts as 3).
+    if (frameSource.kind !== "page" && page0.photometric === 3) {
+      if (dims.channels !== 1) {
+        throw new UnsupportedTiffError(
+          "layout",
+          `palette color with ${dims.channels} channels (format "${format}")`,
+        );
+      }
+      dims = { ...dims, channels: 3 };
+    }
+    // Bound what one read allocates: a frame, or (HWT / CHWT) the whole array.
+    // (A detected layout is never HWT / CHWT past the limits; see detectLayout.)
+    const sampleBytes = decodedSampleBytes(page0);
+    const frameBytes =
+      dims.height * dims.width * Math.max(4, dims.channels * sampleBytes);
+    if (frameBytes > MAX_PAGE_BYTES) {
+      throw new TiffFormatError(
+        `"${filename}": a "${format}" frame is ${dims.height} x ` +
+          `${dims.width} x ${dims.channels}, over the reader's limit of ` +
+          `${MAX_PAGE_BYTES} bytes (corrupt file?).`,
+      );
+    }
+    const arrayBytes = series.pageCount * pageElems * sampleBytes;
+    if (frameSource.kind === "gather" && arrayBytes > MAX_ARRAY_BYTES) {
+      throw new TiffFormatError(
+        `"${filename}": reading frames as "${format}" decodes the ` +
+          `whole array (${arrayBytes} bytes), over the reader's limit of ` +
+          `${MAX_ARRAY_BYTES}. If each page is a frame, open it with ` +
+          'tiffFormat "THW".',
+      );
+    }
     // Plane axes must account for every frame; otherwise it is a plain stack.
     if (series.sizeT * series.sizeZ * series.sizeC !== frames) {
       series.sizeT = frames;
@@ -334,7 +383,6 @@ export class TiffVideoBackend implements VideoBackend {
       series.sizeC = 1;
       series.order = "TZC";
     }
-    const pagePhotometric = page0.photometric;
     const hints = displayHints(page0, {
       channels: dims.channels,
     } as RawPixelFrame);
@@ -350,7 +398,7 @@ export class TiffVideoBackend implements VideoBackend {
       frameDims: dims,
       frameSource,
       rgb,
-      invert: frameSource.kind === "page" && pagePhotometric === 0,
+      invert: page0.photometric === 0,
       fps: options.fps ?? series.fps,
       options,
     });
@@ -393,9 +441,10 @@ export class TiffVideoBackend implements VideoBackend {
 
   /**
    * Estimate (once) the automatic display range: the min/max of finite values
-   * over the first, middle and last frames. When those frames hold no finite
-   * value (or could not be read) the result is `[0, 1]` and is NOT kept, so
-   * it is estimated again next time.
+   * over the first, middle and last frames, skipping any that cannot be read;
+   * when none of them has a value, of the first leading frame that does.
+   * Failing that the result is `[0, 1]` and is NOT kept, so it is estimated
+   * again next time.
    */
   computeAutoDisplayRange(): Promise<DisplayRange> {
     if (this.autoRange) return Promise.resolve(this.autoRange);
@@ -407,11 +456,25 @@ export class TiffVideoBackend implements VideoBackend {
         );
         let lo = Infinity;
         let hi = -Infinity;
-        for (const i of picks) {
-          const raw = await this.readRaw(i);
-          if (!raw || Number.isNaN(raw.min)) continue;
+        const sample = async (i: number): Promise<void> => {
+          let raw: RawPixelFrame | null;
+          try {
+            raw = await this.readRaw(i);
+          } catch (err) {
+            // One bad frame must not stop the others from being shown. (HWT /
+            // CHWT frames all come from the same array: none can be read.)
+            if (this.frameSource.kind === "gather") throw err;
+            return;
+          }
+          if (!raw || Number.isNaN(raw.min)) return;
           lo = Math.min(lo, raw.min);
           hi = Math.max(hi, raw.max);
+        };
+        for (const i of picks) await sample(i);
+        // None of those: the first frame that has values.
+        for (let i = 0; i < Math.min(n, AUTO_RANGE_FRAMES); i++) {
+          if (Number.isFinite(lo)) break;
+          if (!picks.includes(i)) await sample(i);
         }
         // No samples: a placeholder, not an estimate (never cached).
         if (!Number.isFinite(lo)) return [0, 1];
@@ -498,6 +561,11 @@ export class TiffVideoBackend implements VideoBackend {
     return img;
   }
 
+  /**
+   * Frame `frameIndex` in native units (palette images as 8-bit RGB). `null`
+   * past the last frame or when aborted. The returned pixels are a copy that
+   * the caller owns and may modify.
+   */
   async getRawFrame(
     frameIndex: number,
     opts?: GetRawFrameOptions,
@@ -509,8 +577,10 @@ export class TiffVideoBackend implements VideoBackend {
     if (opts?.prefetch === true) this.triggerPrefetch(frameIndex);
     // Shared decode: the signal is checked once it settles (see getFrame).
     const raw = await this.readRaw(frameIndex);
-    if (opts?.signal?.aborted || this.closed) return null;
-    return raw;
+    if (!raw || opts?.signal?.aborted || this.closed) return null;
+    // A copy: the decoded frame stays in the cache, shared with getFrame, the
+    // automatic display range and other callers.
+    return { ...raw, data: raw.data.slice() };
   }
 
   /** Cheap liveness probe: resolves page 0's tags (no pixel decode). */
@@ -573,12 +643,14 @@ export class TiffVideoBackend implements VideoBackend {
   }
 
   private async assemble(i: number): Promise<RawPixelFrame | null> {
-    const { height, width, channels } = this.frameDims;
+    const { height, width } = this.frameDims;
+    // Values per pixel as stored (a palette image stores one index).
+    const channels = this.page0.photometric === 3 ? 1 : this.frameDims.channels;
     const src = this.frameSource;
     if (src.kind === "page") {
       const index = this.series.pageStart + i;
       const tp = await this.file.page(index);
-      if (!tp) return null;
+      if (!tp) return this.endOfFile();
       const p0 = this.page0;
       if (
         tp.width !== p0.width ||
@@ -606,7 +678,7 @@ export class TiffVideoBackend implements VideoBackend {
       const out = allocPixels(this.page0.dtype, src.elems);
       for (let p = Math.floor(start / pageElems); p * pageElems < end; p++) {
         const page = await this.file.readPage(this.series.pageStart + p);
-        if (!page) return null;
+        if (!page) return this.endOfFile();
         const pStart = p * pageElems;
         const from = Math.max(start, pStart);
         const to = Math.min(end, pStart + pageElems);
@@ -615,7 +687,7 @@ export class TiffVideoBackend implements VideoBackend {
           from - start,
         );
       }
-      return makeRawFrame(out, width, height, channels, this.page0.dtype);
+      return this.arrayFrame(out);
     }
     // gather: HWT / CHWT
     const full = await this.getFullArray();
@@ -632,7 +704,49 @@ export class TiffVideoBackend implements VideoBackend {
         }
       }
     }
-    return makeRawFrame(out, width, height, channels, this.page0.dtype);
+    return this.arrayFrame(out);
+  }
+
+  /**
+   * A page that the metadata (or a saved shape) counts is not in the file:
+   * shorten the video to the frames that are. Frames past the end read `null`.
+   */
+  private async endOfFile(): Promise<null> {
+    const { series, frameSource } = this;
+    // Cheap: the failed lookup has walked to the last page.
+    const pages = (await this.file.pageCount()) - series.pageStart;
+    const pageElems =
+      this.page0.width * this.page0.height * this.page0.samplesPerPixel;
+    const frames =
+      frameSource.kind === "slab"
+        ? Math.floor((pages * pageElems) / frameSource.elems)
+        : pages;
+    if (frames < this.shape[0]) {
+      this.shape[0] = frames;
+      series.pageCount = pages;
+      series.sizeT = frames;
+      series.sizeZ = 1;
+      series.sizeC = 1;
+      series.order = "TZC";
+    }
+    return null;
+  }
+
+  /** A frame cut out of the series array (slab / gather) as a raw frame. */
+  private arrayFrame(data: PixelTypedArray): RawPixelFrame {
+    const { height, width, channels } = this.frameDims;
+    const { colormap, photometric, bitsPerSample, dtype } = this.page0;
+    if (photometric === 3 && colormap) {
+      const rgb = expandPalette(
+        data,
+        width * height,
+        1,
+        colormap,
+        bitsPerSample,
+      );
+      return makeRawFrame(rgb, width, height, 3, "uint8");
+    }
+    return makeRawFrame(data, width, height, channels, dtype);
   }
 
   /** Decode the whole series once (HWT/CHWT); kept when within budget. */

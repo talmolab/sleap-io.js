@@ -28,6 +28,7 @@ import {
 import { isRangeSource } from "../video/backend.js";
 import type { TiffLayout } from "../video/tiff/series.js";
 import type { DisplayRange } from "../video/raw-frame.js";
+import type { ImageFileOrder } from "../video/image-video.js";
 import {
   type OpenH5Options,
   type SlpSource,
@@ -585,6 +586,12 @@ export interface LoadVideoOptions {
   fps?: number;
   /** Initial display range for sources deeper than 8 bits (TIFF). */
   displayRange?: DisplayRange;
+  /**
+   * Frame order of a `File[]` image sequence: by file name as Python sleap-io
+   * orders a folder (`"name"`, the default), by file name with numbers compared
+   * as numbers (`"natural"`), or as given (`"given"`).
+   */
+  fileOrder?: ImageFileOrder;
   /** Force (`true`/`false`) or autodetect (`null`) grayscale. */
   grayscale?: boolean | null;
   /** Extra HTTP headers for URL sources. */
@@ -595,8 +602,9 @@ export interface LoadVideoOptions {
  * Load a video file and create a Video object with an active backend.
  *
  * @param source - A path or URL, a browser `File`/`Blob`, a list of image
- *   paths or image `File`s (an image sequence), or a `RangeSource` (set
- *   `options.filename`). A `.tif`/`.tiff` opens as a `TiffVideoBackend`.
+ *   paths or image `File`s (an image sequence; files that are not images are
+ *   left out and the rest sorted by name, see `options.fileOrder`), or a
+ *   `RangeSource` (set `options.filename`). A `.tif`/`.tiff` opens as a `TiffVideoBackend`.
  * @param options - Video loading options ({@link LoadVideoOptions}).
  * @returns Video object with backend
  */
@@ -606,11 +614,8 @@ export async function loadVideo(
 ): Promise<Video> {
   let filename: string | string[];
   if (typeof source === "string") filename = source;
-  else if (Array.isArray(source)) {
-    filename = (source as (string | Blob)[]).map((s, i) =>
-      typeof s === "string" ? s : (s as File).name || `image_${i}`,
-    );
-  } else if (isRangeSource(source)) filename = options?.filename ?? "";
+  else if (Array.isArray(source)) filename = source as string[];
+  else if (isRangeSource(source)) filename = options?.filename ?? "";
   else filename = options?.filename ?? (source as File).name ?? "";
   const backend = await createVideoBackend(source, {
     dataset: options?.dataset,
@@ -620,9 +625,14 @@ export async function loadVideo(
     shape: options?.shape,
     fps: options?.fps,
     displayRange: options?.displayRange,
+    fileOrder: options?.fileOrder,
     grayscale: options?.grayscale,
     headers: options?.headers,
   });
+  // The frames of a File[] are not the files as given (see `fileOrder`).
+  if (Array.isArray(source) && source.some((s) => typeof s !== "string")) {
+    filename = backend.filename;
+  }
   return new Video({
     filename,
     backend,

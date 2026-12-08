@@ -16,29 +16,46 @@ import { type DecodedPage, TiffFile, type TiffPage } from "./tiff-file.js";
 import { TiffFormatError } from "../errors.js";
 
 /**
- * A decoded page as a raw frame. Palette images are expanded to 8-bit RGB
- * (16-bit colormaps scaled down; 8-bit colormaps used as is); everything else
- * keeps its stored values and samples.
+ * Expand `n` palette indices (every `stride`-th value of `data`) to 8-bit RGB
+ * with a page's colormap (16-bit colormaps scaled down; 8-bit ones used as is).
+ */
+export function expandPalette(
+  data: ArrayLike<number>,
+  n: number,
+  stride: number,
+  cmap: Uint16Array,
+  bits: number,
+): Uint8Array {
+  const size = 1 << bits;
+  let maxv = 0;
+  for (let i = 0; i < cmap.length; i++) if (cmap[i] > maxv) maxv = cmap[i];
+  const shift = maxv > 255 ? 8 : 0;
+  const out = new Uint8Array(n * 3);
+  for (let p = 0; p < n; p++) {
+    const idx = Math.min(data[p * stride], size - 1);
+    out[p * 3] = cmap[idx] >> shift;
+    out[p * 3 + 1] = cmap[size + idx] >> shift;
+    out[p * 3 + 2] = cmap[2 * size + idx] >> shift;
+  }
+  return out;
+}
+
+/**
+ * A decoded page as a raw frame. Palette images are expanded to 8-bit RGB;
+ * everything else keeps its stored values and samples.
  */
 export function decodedPageToRaw(
   page: DecodedPage,
   info: TiffPage,
 ): RawPixelFrame {
   if (info.photometric === 3 && info.colormap) {
-    const cmap = info.colormap;
-    const size = 1 << info.bitsPerSample;
-    let maxv = 0;
-    for (let i = 0; i < cmap.length; i++) if (cmap[i] > maxv) maxv = cmap[i];
-    const shift = maxv > 255 ? 8 : 0;
-    const n = page.width * page.height;
-    const out = new Uint8Array(n * 3);
-    const S = page.samples;
-    for (let p = 0; p < n; p++) {
-      const idx = Math.min(page.data[p * S], size - 1);
-      out[p * 3] = cmap[idx] >> shift;
-      out[p * 3 + 1] = cmap[size + idx] >> shift;
-      out[p * 3 + 2] = cmap[2 * size + idx] >> shift;
-    }
+    const out = expandPalette(
+      page.data,
+      page.width * page.height,
+      page.samples,
+      info.colormap,
+      info.bitsPerSample,
+    );
     return makeRawFrame(out, page.width, page.height, 3, "uint8");
   }
   return makeRawFrame(
