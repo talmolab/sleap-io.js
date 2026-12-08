@@ -88,6 +88,8 @@ export type TiffSource = string | File | Blob | RangeSource | ByteSource;
 
 const DEFAULT_CACHE_BYTES = 256 * 1024 * 1024;
 const RGBA_CACHE_BYTES = 64 * 1024 * 1024;
+/** Leading frames searched for a readable one to base the display range on. */
+const AUTO_RANGE_FRAMES = 16;
 
 /** How a frame is assembled from pages. */
 type FrameSource =
@@ -418,9 +420,10 @@ export class TiffVideoBackend implements VideoBackend {
 
   /**
    * Estimate (once) the automatic display range: the min/max of finite values
-   * over the first, middle and last frames. When those frames hold no finite
-   * value (or could not be read) the result is `[0, 1]` and is NOT kept, so
-   * it is estimated again next time.
+   * over the first, middle and last frames, skipping any that cannot be read;
+   * when none of them has a value, of the first leading frame that does.
+   * Failing that the result is `[0, 1]` and is NOT kept, so it is estimated
+   * again next time.
    */
   computeAutoDisplayRange(): Promise<DisplayRange> {
     if (this.autoRange) return Promise.resolve(this.autoRange);
@@ -432,11 +435,25 @@ export class TiffVideoBackend implements VideoBackend {
         );
         let lo = Infinity;
         let hi = -Infinity;
-        for (const i of picks) {
-          const raw = await this.readRaw(i);
-          if (!raw || Number.isNaN(raw.min)) continue;
+        const sample = async (i: number): Promise<void> => {
+          let raw: RawPixelFrame | null;
+          try {
+            raw = await this.readRaw(i);
+          } catch (err) {
+            // One bad frame must not stop the others from being shown. (HWT /
+            // CHWT frames all come from the same array: none can be read.)
+            if (this.frameSource.kind === "gather") throw err;
+            return;
+          }
+          if (!raw || Number.isNaN(raw.min)) return;
           lo = Math.min(lo, raw.min);
           hi = Math.max(hi, raw.max);
+        };
+        for (const i of picks) await sample(i);
+        // None of those: the first frame that has values.
+        for (let i = 0; i < Math.min(n, AUTO_RANGE_FRAMES); i++) {
+          if (Number.isFinite(lo)) break;
+          if (!picks.includes(i)) await sample(i);
         }
         // No samples: a placeholder, not an estimate (never cached).
         if (!Number.isFinite(lo)) return [0, 1];

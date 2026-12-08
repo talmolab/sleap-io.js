@@ -104,6 +104,8 @@ const DEFAULT_DECODED_CACHE = 64 * 1024 * 1024;
 const DEFAULT_PREFETCH_CONCURRENCY = 6;
 const DEFAULT_PREFETCH_AHEAD = 8;
 const DEFAULT_PREFETCH_BEHIND = 2;
+/** Leading frames searched for a readable one to base the display range on. */
+const AUTO_RANGE_FRAMES = 16;
 
 export class ImageVideoBackend implements VideoBackend {
   filename: string[];
@@ -243,9 +245,9 @@ export class ImageVideoBackend implements VideoBackend {
 
   /**
    * Display range for TIFF frames deeper than 8 bits: `[min, max]` mapped to
-   * 0..255, the same for every frame (no flicker). Defaults to frame 0's
-   * min/max; assign a range to override, or `null` to go back to the
-   * default. 8-bit images are shown as stored unless a range is set.
+   * 0..255, the same for every frame (no flicker). Defaults to the min/max
+   * of the first frame that can be read and is not blank; assign a range to
+   * override, or `null` to go back to the default. 8-bit images are shown as stored unless a range is set.
    */
   get displayRange(): DisplayRange | null {
     if (this.explicitRange) return [...this.explicitRange];
@@ -284,29 +286,54 @@ export class ImageVideoBackend implements VideoBackend {
     return makeImageData(rawToRgba(raw, range, hints), raw.width, raw.height);
   }
 
-  /** Frame 0's min/max (computed once) for deep TIFF sequences. */
+  /** Display range of a deep TIFF sequence, estimated once. */
   private tiffAutoRange(
     frameIndex: number,
     raw: RawPixelFrame,
   ): Promise<DisplayRange> {
     if (this.autoRange) return Promise.resolve(this.autoRange);
-    if (!this.autoRangePromise) {
-      this.autoRangePromise = (async () => {
-        const r0 =
-          frameIndex === 0
-            ? raw
-            : (await decodeTiffImage(await this.startRead(0))).raw;
-        const range: DisplayRange = Number.isNaN(r0.min)
-          ? [0, 1]
-          : [r0.min, r0.max > r0.min ? r0.max : r0.min + 1];
+    this.autoRangePromise ??= this.estimateRange(frameIndex, raw).then(
+      (range) => {
         this.autoRange = range;
-        return range;
-      })();
-      this.autoRangePromise.catch(() => {
-        this.autoRangePromise = null;
-      });
-    }
+        // No frame had a value: a placeholder, estimated again next time.
+        if (!range) this.autoRangePromise = null;
+        return range ?? [0, 1];
+      },
+    );
     return this.autoRangePromise;
+  }
+
+  /**
+   * Min/max of the first deep TIFF frame that can be read and is not blank
+   * (one single value), else of the first blank one; null when no frame has a
+   * finite value. Looks at the leading frames, then at `frameIndex` (already
+   * decoded to `raw`).
+   */
+  private async estimateRange(
+    frameIndex: number,
+    raw: RawPixelFrame,
+  ): Promise<DisplayRange | null> {
+    const lead = Math.min(this.filename.length, AUTO_RANGE_FRAMES);
+    const candidates = Array.from({ length: lead }, (_, i) => i);
+    if (frameIndex >= lead) candidates.push(frameIndex);
+    let blank: DisplayRange | null = null;
+    for (const i of candidates) {
+      let frame = raw;
+      if (i !== frameIndex) {
+        try {
+          const bytes = await this.startRead(i);
+          if (!isTiffBytes(bytes)) continue;
+          frame = (await decodeTiffImage(bytes)).raw;
+        } catch {
+          continue; // Reading this frame itself will surface the error.
+        }
+      }
+      // 8-bit frames are shown as stored: their range says nothing here.
+      if (frame.dtype === "uint8" || Number.isNaN(frame.min)) continue;
+      if (frame.max > frame.min) return [frame.min, frame.max];
+      blank ??= [frame.min, frame.min + 1];
+    }
+    return blank;
   }
 
   /**

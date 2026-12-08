@@ -7,8 +7,10 @@
 import { describe, it, expect } from "../bun-test";
 import { deflate } from "pako";
 import { TiffVideoBackend } from "../../src/video/tiff-video";
+import { ImageVideoBackend } from "../../src/video/image-video";
+import { MemoryByteSource } from "../../src/video/byte-source";
 import { decodeDeflate } from "../../src/video/tiff/codecs";
-import { MAX_PAGE_BYTES } from "../../src/video/tiff/tiff-file";
+import { MAX_PAGE_BYTES, TiffFile } from "../../src/video/tiff/tiff-file";
 import { TiffFormatError } from "../../src/video/errors";
 import { type Dtype, type PageSpec, fill, makeTiff } from "./tiff-writer";
 
@@ -171,6 +173,73 @@ describe("getRawFrame ownership", () => {
     const held = (await be.getRawFrame(1))!;
     await be.getRawFrame(2);
     expect(Array.from(held.data)).toEqual([200, 201, 201, 202]);
+    be.close();
+  });
+});
+
+describe("automatic display range with unreadable frames", () => {
+  const u16 = (lo: number, hi: number) =>
+    makeTiff([{ width: 2, height: 1, dtype: "uint16", data: [lo, hi] }]);
+  const sequence = (frames: Uint8Array[]) =>
+    ImageVideoBackend.create({
+      files: frames.map((b) => new Blob([b.slice().buffer])),
+      filename: frames.map((_, i) => `f${i}.tif`),
+      shape: [frames.length, 1, 2, 1],
+      prefetchAhead: 0,
+      prefetchBehind: 0,
+    });
+  const gray = async (be: ImageVideoBackend | TiffVideoBackend, i: number) => {
+    const img = (await be.getFrame(i)) as ImageData;
+    return [img.data[0], img.data[4]];
+  };
+
+  const bad: [string, Uint8Array][] = [
+    ["empty", new Uint8Array(0)],
+    ["corrupt", u16(1, 2).slice(0, 20)],
+    ["blank", u16(7, 7)],
+    ["8-bit", makeTiff(stack(1, 1, 2, "uint8", (_t, _y, x) => x * 9))],
+  ];
+  for (const [name, frame] of bad) {
+    it(`image sequence: ${name} first frame`, async () => {
+      const be = await sequence([frame, u16(1000, 1100), u16(1050, 1100)]);
+      expect(await gray(be, 2)).toEqual([128, 255]);
+      expect(be.displayRange).toEqual([1000, 1100]);
+      be.close();
+    });
+  }
+
+  it("image sequence: only blank frames still get a range", async () => {
+    const be = await sequence([u16(7, 7), u16(7, 7)]);
+    expect(await gray(be, 1)).toEqual([0, 0]);
+    expect(be.displayRange).toEqual([7, 8]);
+    be.close();
+  });
+
+  it("image sequence: the search is bounded and falls back to the frame", async () => {
+    const be = await sequence([
+      ...fill(40, () => new Uint8Array(0)),
+      u16(10, 30),
+    ]);
+    expect(await gray(be, 40)).toEqual([0, 255]);
+    expect(be.displayRange).toEqual([10, 30]);
+    be.close();
+  });
+
+  it("TIFF stack: frames that cannot be read are skipped", async () => {
+    const pages = stack(4, 2, 2, "uint16", (t, _y, x) => t * 100 + x, {
+      compression: 8,
+    });
+    const bytes = makeTiff(pages);
+    // Corrupt the data of pages 0, 1 and 3: all three sampled frames.
+    const tf = await TiffFile.open(new MemoryByteSource(bytes));
+    for (const k of [0, 1, 3]) {
+      const { offsets, byteCounts } = (await tf.page(k))!;
+      bytes.fill(0xff, offsets[0], offsets[0] + byteCounts[0]);
+    }
+    const be = await open(bytes);
+    await expect(be.getFrame(0)).rejects.toThrow(TiffFormatError);
+    expect(await gray(be, 2)).toEqual([0, 255]);
+    expect(be.displayRange).toEqual([200, 201]);
     be.close();
   });
 });
