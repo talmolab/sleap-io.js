@@ -142,6 +142,10 @@ tifffile saves an 8- or 16-bit `(3, H, W)` or `(4, H, W)` array as one page of 3
 4 color planes. It is read by its shape like any other, so each plane is a gray
 frame (`THW`), unless the file has axes that say `S` (samples).
 
+Where the axes or the lack of any metadata leave it to the samples of a page,
+samples that are colors (RGB, with or without alpha) are one image, and any other
+samples are frames.
+
 The layout cannot always be told from these, so some arrays read as another one
 than was meant:
 

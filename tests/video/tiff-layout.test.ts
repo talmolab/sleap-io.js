@@ -321,6 +321,21 @@ describe("an array that tifffile saves as one page of planes", () => {
     v.close();
   });
 
+  for (const samples of [2, 5]) {
+    it(`axes SYX of ${samples} planes, which cannot be colors: frames (THW)`, async () => {
+      const spec = { ...planarPage(samples, { axes: "SYX" }), photometric: 1 };
+      const v = await loadVideo(tiffFile([spec]));
+      expect((v.backend as TiffVideoBackend).format).toBe("THW");
+      expect(v.shape as number[]).toEqual([samples, 32, 48, 1]);
+      for (let t = 0; t < samples; t++) {
+        expect(Array.from((await v.getRawFrame(t))!.data)).toEqual(
+          fill(32 * 48, (i) => value(t * 32 * 48 + i)),
+        );
+      }
+      v.close();
+    });
+  }
+
   it("a smaller page after it is not a frame, nor does it make it color", async () => {
     const planar = planarPage(3, {});
     const thumbnail: PageSpec = {
