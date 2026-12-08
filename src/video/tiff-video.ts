@@ -36,7 +36,12 @@ import {
   makeRawFrame,
   rawToRgba,
 } from "./raw-frame.js";
-import { TiffFile, type TiffPage } from "./tiff/tiff-file.js";
+import {
+  MAX_ARRAY_BYTES,
+  MAX_PAGE_BYTES,
+  TiffFile,
+  type TiffPage,
+} from "./tiff/tiff-file.js";
 import { decodedPageToRaw, displayHints } from "./tiff/decode-image.js";
 import {
   type TiffLayout,
@@ -326,6 +331,26 @@ export class TiffVideoBackend implements VideoBackend {
       }
       default:
         throw new TiffFormatError(`Unknown TIFF video format "${format}".`);
+    }
+    // Bound what one read allocates: a frame, or (HWT / CHWT) the whole array.
+    const sampleBytes = page0.dtype === "float32" ? 4 : page0.bitsPerSample / 8;
+    const frameBytes =
+      dims.height * dims.width * Math.max(4, dims.channels * sampleBytes);
+    if (frameBytes > MAX_PAGE_BYTES) {
+      throw new TiffFormatError(
+        `"${filename}": a "${format}" frame is ${dims.height} x ` +
+          `${dims.width} x ${dims.channels}, over the reader's limit of ` +
+          `${MAX_PAGE_BYTES} bytes (corrupt file?).`,
+      );
+    }
+    const arrayBytes = series.pageCount * pageElems * sampleBytes;
+    if (frameSource.kind === "gather" && arrayBytes > MAX_ARRAY_BYTES) {
+      throw new TiffFormatError(
+        `"${filename}": reading frames as "${format}" decodes the ` +
+          `whole array (${arrayBytes} bytes), over the reader's limit of ` +
+          `${MAX_ARRAY_BYTES}. If each page is a frame, open it with ` +
+          'tiffFormat "THW".',
+      );
     }
     // Plane axes must account for every frame; otherwise it is a plain stack.
     if (series.sizeT * series.sizeZ * series.sizeC !== frames) {

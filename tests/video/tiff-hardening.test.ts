@@ -1,0 +1,152 @@
+/**
+ * Malformed and hostile TIFFs, and how their frames are handed out: bounded
+ * decompression, size limits checked from the header, truncated files, palette
+ * images without a ColorMap, frame counts claimed by metadata, raw-frame
+ * ownership, and the automatic display range when frames cannot be read.
+ */
+import { describe, it, expect } from "../bun-test";
+import { deflate } from "pako";
+import { TiffVideoBackend } from "../../src/video/tiff-video";
+import { decodeDeflate } from "../../src/video/tiff/codecs";
+import { MAX_PAGE_BYTES } from "../../src/video/tiff/tiff-file";
+import { TiffFormatError } from "../../src/video/errors";
+import { type Dtype, type PageSpec, fill, makeTiff } from "./tiff-writer";
+
+/** A stack of `t` gray pages with value f(t, y, x). */
+function stack(
+  t: number,
+  h: number,
+  w: number,
+  dtype: Dtype,
+  f: (t: number, y: number, x: number) => number,
+  extra: Partial<PageSpec> = {},
+): PageSpec[] {
+  return fill(t, (k) => ({
+    width: w,
+    height: h,
+    dtype,
+    data: fill(h * w, (i) => f(k, Math.floor(i / w), i % w)),
+    ...extra,
+  }));
+}
+
+const open = (
+  bytes: Uint8Array,
+  opts: Parameters<typeof TiffVideoBackend.create>[1] = {},
+) =>
+  TiffVideoBackend.create(new File([bytes.slice().buffer], "x.tif"), {
+    prefetchAhead: 0,
+    ...opts,
+  });
+
+/** The little-endian classic IFD entry of `tag` in the first IFD. */
+function entryAt(bytes: Uint8Array, tag: number): number {
+  const dv = new DataView(bytes.buffer, bytes.byteOffset);
+  const ifd = dv.getUint32(4, true);
+  const n = dv.getUint16(ifd, true);
+  for (let i = 0; i < n; i++) {
+    const p = ifd + 2 + i * 12;
+    if (dv.getUint16(p, true) === tag) return p;
+  }
+  throw new Error(`no tag ${tag}`);
+}
+
+/** Overwrite the (inline, 32-bit) value of `tag` in the first IFD. */
+function setTag(bytes: Uint8Array, tag: number, value: number): Uint8Array {
+  const out = bytes.slice();
+  const p = entryAt(out, tag);
+  const dv = new DataView(out.buffer);
+  dv.setUint16(p + 2, 4, true); // LONG
+  dv.setUint32(p + 4, 1, true);
+  dv.setUint32(p + 8, value, true);
+  return out;
+}
+
+describe("bounded decompression", () => {
+  it("Deflate data that expands past its strip is refused", async () => {
+    const bomb = deflate(new Uint8Array(8 << 20)); // 8 MB in a few KB
+    expect(() => decodeDeflate(bomb, 64)).toThrow(TiffFormatError);
+    expect(() => decodeDeflate(bomb, 64)).toThrow(/expands past/);
+    // The same through the reader: a page that says it is 8 x 8.
+    const page = makeTiff([
+      {
+        width: 2048,
+        height: 2048,
+        dtype: "uint8",
+        compression: 8,
+        data: new Uint8Array(2048 * 2048),
+      },
+    ]);
+    let small = page;
+    for (const tag of [256, 257, 278]) small = setTag(small, tag, 8);
+    const be = await open(small);
+    await expect(be.getRawFrame(0)).rejects.toThrow(/expands past/);
+    be.close();
+  });
+
+  it("stops inflating at the limit instead of after the whole stream", () => {
+    const bomb = deflate(new Uint8Array(8 << 20));
+    // Corrupt the END of the stream: a decoder that stops early never sees it.
+    bomb.fill(0xff, bomb.length - 64);
+    expect(() => decodeDeflate(bomb, 64)).toThrow(/expands past/);
+  });
+
+  it("valid streams still decode: exact, multi-chunk, raw, short, padded", () => {
+    const big = Uint8Array.from(fill(3_000_000, (i) => (i * 7) % 251));
+    expect(decodeDeflate(deflate(big), big.length)).toEqual(big);
+    const small = Uint8Array.from([1, 2, 3, 4]);
+    expect(decodeDeflate(deflate(small, { raw: true }), 4)).toEqual(small);
+    expect(Array.from(decodeDeflate(deflate(small), 6))).toEqual([
+      1, 2, 3, 4, 0, 0,
+    ]);
+    // A short last strip some writers pad to a full one.
+    expect(Array.from(decodeDeflate(deflate(small), 2, 4))).toEqual([1, 2]);
+  });
+
+  it("a cut-off Deflate stream is a TiffFormatError", () => {
+    const data = deflate(Uint8Array.from(fill(5000, (i) => (i * i) % 253)));
+    expect(() => decodeDeflate(data.slice(0, 200), 5000)).toThrow(
+      TiffFormatError,
+    );
+  });
+});
+
+describe("size limits checked from the header", () => {
+  const tiny = makeTiff(stack(1, 8, 8, "uint8", () => 1, { compression: 8 }));
+  const sized = (w: number, h: number) =>
+    setTag(setTag(setTag(tiny, 256, w), 257, h), 278, h);
+
+  it("a page over MAX_PAGE_BYTES is refused at open", async () => {
+    const side = Math.ceil(Math.sqrt(MAX_PAGE_BYTES / 4)) + 1;
+    await expect(open(sized(side, side))).rejects.toThrow(/limit/);
+  });
+
+  it("a strip too small for the pixels it claims is refused unread", async () => {
+    const be = await open(sized(4000, 4000));
+    const err = await be.getRawFrame(0).catch((e) => e);
+    expect(err).toBeInstanceOf(TiffFormatError);
+    expect(err.message).toMatch(/too few/);
+    be.close();
+  });
+
+  it("an HWT array too large to decode whole is refused at open", async () => {
+    const pages = stack(9, 8, 8, "uint8", () => 1, { compression: 8 });
+    // 9 pages claiming 16000 x 16000 (2.3 GB as one array).
+    const file = makeTiff(pages);
+    const dv = new DataView(file.buffer, file.byteOffset);
+    for (let ifd = dv.getUint32(4, true); ifd; ) {
+      const n = dv.getUint16(ifd, true);
+      for (let i = 0; i < n; i++) {
+        const p = ifd + 2 + i * 12;
+        if ([256, 257, 278].includes(dv.getUint16(p, true))) {
+          dv.setUint32(p + 8, 16000, true);
+        }
+      }
+      ifd = dv.getUint32(ifd + 2 + n * 12, true);
+    }
+    await expect(open(file, { format: "HWT" })).rejects.toThrow(/whole array/);
+    const thw = await open(file); // one page per frame needs no whole array
+    expect(thw.shape).toEqual([9, 16000, 16000, 1]);
+    thw.close();
+  });
+});

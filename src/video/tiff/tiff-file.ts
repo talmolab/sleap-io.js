@@ -23,6 +23,7 @@ import type { ByteSource } from "../byte-source.js";
 import type { PixelDtype, PixelTypedArray } from "../backend.js";
 import {
   decompress,
+  maxDecodedBytes,
   undoFloatPredictor,
   undoHorizontalPredictor,
 } from "./codecs.js";
@@ -141,12 +142,18 @@ export interface DecodedPage {
 const HOST_LE = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 
 /**
- * Largest decoded page (or tile) the reader allocates: 2 GiB. Far beyond any
- * video frame (e.g. 32768 x 32768 uint16), and larger single typed arrays are
- * not available in every browser anyway; a page past it is treated as a
- * corrupt (or hostile) file rather than allocated.
+ * Largest page the reader allocates, as decoded samples or as the 8-bit RGBA
+ * image it is displayed as: 1 GiB (e.g. 16384 x 16384 pixels). Far beyond any
+ * video frame; a page past it is treated as a corrupt (or hostile) file. It is
+ * checked from the tags alone, before anything is allocated.
  */
-const MAX_PAGE_BYTES = 2 ** 31;
+export const MAX_PAGE_BYTES = 2 ** 30;
+
+/**
+ * Largest array the reader decodes whole, for the layouts whose frames touch
+ * every page (`HWT` / `CHWT`): 2 GiB.
+ */
+export const MAX_ARRAY_BYTES = 2 ** 31;
 
 function bytesPerStored(dtype: StoredDtype): number {
   switch (dtype) {
@@ -807,12 +814,20 @@ export class TiffFile {
   ): Promise<TiffPage> {
     const width = await this.number(ifd, TAG.ImageWidth, 0);
     const height = await this.number(ifd, TAG.ImageLength, 0);
-    if (width <= 0 || height <= 0) {
+    if (
+      !(Number.isInteger(width) && width > 0) ||
+      !(Number.isInteger(height) && height > 0)
+    ) {
       throw new TiffFormatError(
         `"${this.name}" page ${index} has no image dimensions.`,
       );
     }
     const spp = await this.number(ifd, TAG.SamplesPerPixel, 1);
+    if (!(Number.isInteger(spp) && spp > 0)) {
+      throw new TiffFormatError(
+        `"${this.name}" page ${index} has ${spp} samples per pixel.`,
+      );
+    }
     const bpsList = (await this.numbers(ifd, TAG.BitsPerSample)) ?? [1];
     const bits = bpsList[0];
     if (bpsList.some((b) => b !== bits)) {
@@ -919,7 +934,15 @@ export class TiffFile {
         `in page ${index}`,
       );
     }
-    if (tiled && (tileWidth <= 0 || tileLength <= 0)) {
+    if (
+      tiled &&
+      !(
+        Number.isInteger(tileWidth) &&
+        tileWidth > 0 &&
+        Number.isInteger(tileLength) &&
+        tileLength > 0
+      )
+    ) {
       throw new TiffFormatError(`"${this.name}" page ${index} has bad tiles.`);
     }
     if (!byteCounts) {
@@ -945,7 +968,7 @@ export class TiffFile {
     });
     // Sanity-check the sizes before anything allocates pixel buffers.
     const decodedPer = stored === "float16" ? 4 : bits / 8;
-    const pageBytes = width * height * spp * decodedPer;
+    const pageBytes = width * height * Math.max(4, spp * decodedPer);
     const chunkBytes = tiled
       ? tileWidth * tileLength * (planarConfig === 2 ? 1 : spp) * decodedPer
       : 0;
@@ -953,7 +976,7 @@ export class TiffFile {
       throw new TiffFormatError(
         `"${this.name}" page ${index} is ${width} x ${height} with ${spp} ` +
           `sample(s) of ${bits} bits${tiled ? ` (tiles ${tileWidth} x ${tileLength})` : ""}: ` +
-          `over the reader's limit of ${MAX_PAGE_BYTES} decoded bytes per ` +
+          `over the reader's limit of ${MAX_PAGE_BYTES} bytes per decoded ` +
           "page or tile (corrupt file?).",
       );
     }
@@ -1085,6 +1108,26 @@ export class TiffFile {
           `strips/tiles; ${total} expected.`,
       );
     }
+    // Refuse strips/tiles that cannot hold the pixels they claim before
+    // allocating those pixels.
+    const chunkBytes = (j: number): number =>
+      (page.tiled ? chunkH : Math.min(chunkH, H - j * chunkH)) *
+      chunkW *
+      spc *
+      bytesPer;
+    if (page.compression !== 1) {
+      for (let ci = 0; ci < total; ci++) {
+        const count = page.byteCounts[ci];
+        const want = chunkBytes(Math.floor((ci % perPlane) / across));
+        if (count > 0 && want > maxDecodedBytes(page.compression, count)) {
+          throw new TiffFormatError(
+            `"${this.name}" page ${page.index}: strip or tile ${ci} has ` +
+              `${count} compressed bytes, too few for the ${want} bytes of ` +
+              "pixels it should hold: the file is corrupt or truncated.",
+          );
+        }
+      }
+    }
     const chunks = await this.readChunks(page, total, signal);
     if (!chunks) return null;
 
@@ -1101,10 +1144,14 @@ export class TiffFile {
         const n = rows * cols * spc;
         const expected = n * bytesPer;
         const src = chunks[ci];
-        const raw =
-          src.length === 0
-            ? new Uint8Array(expected)
-            : decompress(page.compression, src, expected);
+        // A strip/tile without data ("sparse") is zeros, as `out` already is.
+        if (src.length === 0) continue;
+        const raw = decompress(
+          page.compression,
+          src,
+          expected,
+          chunkH * cols * spc * bytesPer,
+        );
         let vals: PixelTypedArray | Uint16Array;
         if (page.predictor === 3) {
           if (page.sampleFormat !== 3) {
