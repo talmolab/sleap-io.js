@@ -3,8 +3,8 @@
 // How the pages of a TIFF form frames: series detection from metadata (OME-XML,
 // ImageJ, tifffile shaped JSON) or the page structure, and the frame layout
 // (`format`) with the same names and fallback heuristics as Python sleap-io's
-// `TiffVideo` (`multi_page`, `HWT`, `THW`, `THWC`, `CHWT`), so `.slp` files
-// round-trip with Python.
+// `TiffVideo` (`multi_page`, `HWT`, `THW`, `THWC`, `CHWT`), which a `.slp` file
+// stores.
 
 import { type TiffFile, type TiffPage, pageDataBytes } from "./tiff-file.js";
 import {

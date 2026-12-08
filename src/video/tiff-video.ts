@@ -3,8 +3,8 @@
 // `TiffVideoBackend` — TIFF stacks as video, read lazily with the in-house
 // TIFF reader (`tiff/`). Port of Python sleap-io's `TiffVideo`
 // (`sleap_io/io/video_reading.py`): the same frame layouts (`multi_page`,
-// `HWT`, `THW`, `THWC`, `CHWT`) and detection fallbacks, so `.slp` files
-// round-trip with Python, plus what a viewer needs for scientific stacks:
+// `HWT`, `THW`, `THWC`, `CHWT`) and detection fallbacks, and the same entry in
+// `.slp` files, plus what a viewer needs for scientific stacks:
 //
 //   - `getFrame` returns 8-bit RGBA `ImageData` (rendering, crop, grayscale and
 //     SLP embedding work unchanged). Deeper data is mapped with ONE display
