@@ -303,7 +303,7 @@ export async function detectSeries(
       // frame.)
       const multiSeries =
         (!options.format || options.format === "multi_page") &&
-        (await continuesPast(file, p0, count, options));
+        (await continuesPast(file, p0, count, options.format));
       const series: TiffSeriesInfo = {
         kind: "shaped",
         shape,
@@ -379,16 +379,15 @@ async function continuesPast(
   file: TiffFile,
   p0: TiffPage,
   count: number,
-  { format, knownPageCount }: DetectSeriesOptions,
+  format: TiffLayout | undefined,
 ): Promise<boolean> {
-  const pages = format === "multi_page";
-  if (pages && knownPageCount !== undefined) return knownPageCount > count;
   if (count === 1) return nextPageIsAlike(file, p0);
   const next = await file.contiguousPagesContinue(count);
   if (next !== null) return next;
-  const run = pages
-    ? await file.uniformRunLength()
-    : await file.uniformRunWithin(MAX_COUNT_READS);
+  const run =
+    format === "multi_page"
+      ? await file.uniformRunLength()
+      : await file.uniformRunWithin(MAX_COUNT_READS);
   return run !== null && run > count;
 }
 

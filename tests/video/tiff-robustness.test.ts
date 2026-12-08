@@ -539,7 +539,7 @@ describe("pages of another size after the frames", () => {
     be.close();
   });
 
-  it("a trusted saved shape past the mismatch throws a clear error on read", async () => {
+  it("a saved multi_page count does not add a page of another size", async () => {
     const pages = [
       ...stack(4, 16, 16, "uint8", (t) => t),
       ...stack(1, 8, 8, "uint8", () => 200),
@@ -548,9 +548,9 @@ describe("pages of another size after the frames", () => {
       new File([makeTiff(pages).slice().buffer], "thumb.tif"),
       { format: "multi_page", shape: [5, 16, 16, 1] },
     );
-    expect(be.shape[0]).toBe(5);
+    expect(be.shape[0]).toBe(4);
     expect((await be.getRawFrame(3))!.data[0]).toBe(3);
-    await expect(be.getRawFrame(4)).rejects.toThrow(TiffFormatError);
+    expect(await be.getRawFrame(4)).toBeNull();
     be.close();
   });
 });

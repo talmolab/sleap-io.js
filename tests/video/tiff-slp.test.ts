@@ -259,7 +259,8 @@ describe("TiffVideo SLP round trip", () => {
     });
   }
 
-  for (const stored of [[10, 6, 8, 1], null]) {
+  // (2: sleap-io 0.9 counted the stacks.)
+  for (const stored of [[10, 6, 8, 1], [2, 6, 8, 1], null]) {
     it(`multi_page of two stacks reads every page (stored shape ${stored})`, async () => {
       const dir = tmpDir();
       const tif = posix(path.join(dir, "two.tif"));

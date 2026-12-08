@@ -422,6 +422,68 @@ describe("more than one array in a file", () => {
     }
   }
 
+  // sleap-io 0.9 counted the stacks in such a file, not their pages.
+  for (const compression of [1, 8]) {
+    it(`a saved multi_page count is a hint: the pages decide (compression ${compression})`, async () => {
+      for (const sizes of [
+        [5, 5],
+        [5, 5, 5],
+        fill(6, () => 2), // the saved count is past the first stack
+      ]) {
+        const n = sizes.reduce((a, b) => a + b, 0);
+        for (const saved of [sizes.length, n, n + 3]) {
+          const v = await loadVideo(tiffFile(arrays(sizes, { compression })), {
+            tiffFormat: "multi_page",
+            shape: [saved, 6, 8, 1],
+          });
+          expect(v.shape as number[]).toEqual([n, 6, 8, 1]);
+          expect((await v.getRawFrame(n - 1))!.max).toBe(n - 1);
+          expect(await v.getRawFrame(n)).toBeNull();
+          v.close();
+        }
+      }
+    });
+  }
+
+  it("a saved multi_page count never counts a page of another size", async () => {
+    const [h, w] = [6, 8];
+    const planar: PageSpec = {
+      width: w,
+      height: h,
+      samples: 3,
+      dtype: "uint8",
+      planar: true,
+      photometric: 2,
+      data: fill(h * w * 3, value),
+      description: JSON.stringify({ shape: [3, h, w] }),
+    };
+    const files: [PageSpec[], number[]][] = [
+      [
+        [planar, unlike],
+        [1, h, w, 3],
+      ],
+      [
+        [...arrays([5]), unlike],
+        [5, h, w, 1],
+      ],
+      [
+        [...arrays([5]), unlike, ...arrays([2])],
+        [5, h, w, 1],
+      ],
+    ];
+    for (const [pages, shape] of files) {
+      const v = await loadVideo(tiffFile(pages), {
+        tiffFormat: "multi_page",
+        shape: [pages.length, h, w, shape[3]],
+      });
+      expect(v.shape as number[]).toEqual(shape);
+      for (let t = 0; t < shape[0]; t++) {
+        expect(await v.getRawFrame(t)).not.toBeNull();
+      }
+      v.close();
+    }
+  });
+
   it("a THW layout, when asked for, reads the first stack", async () => {
     const v = await loadVideo(tiffFile(arrays([5, 5])), { tiffFormat: "THW" });
     expect(v.shape as number[]).toEqual([5, 6, 8, 1]);

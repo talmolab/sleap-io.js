@@ -626,6 +626,29 @@ describe("frame counts claimed by metadata", () => {
     });
   }
 
+  it("only reads made to count pages use up what counting them may take", async () => {
+    const bytes = spread(30, "");
+    const source = new MemoryByteSource(bytes);
+    let reads = 0;
+    const read = source.read.bind(source);
+    source.read = (offset, length) => {
+      reads++;
+      return read(offset, length);
+    };
+    // Looking up a page walks to it, which is not counting.
+    const far = await TiffFile.open(source);
+    await far.page(20);
+    expect(reads).toBeGreaterThan(16);
+    expect(await far.pageCountWithin(16)).toBe(30);
+    // Once the reads are used up, asking again makes no more.
+    const tf = await TiffFile.open(source);
+    expect(await tf.pageCountWithin(8)).toBeNull();
+    const spent = reads;
+    expect(await tf.pageCountWithin(8)).toBeNull();
+    expect(reads).toBe(spent);
+    expect(await tf.pageCount()).toBe(30);
+  });
+
   it("frames that need every page (HWT) are counted exactly at open", async () => {
     const bytes = spread(60, JSON.stringify({ shape: [1000, 80, 80] }));
     const { be } = await counted(bytes, { format: "HWT" });

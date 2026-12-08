@@ -253,10 +253,8 @@ export class TiffVideoBackend implements VideoBackend {
     // The saved frame count is a page count only when each frame is a page
     // (HWT / CHWT frames run along the last axis, so their count says nothing
     // about the pages: let series detection count those).
-    const pagePerFrame =
-      options.format === "multi_page" ||
-      options.format === "THW" ||
-      options.format === "THWC";
+    // Nor for `multi_page`, where older files count stacks: the pages decide.
+    const pagePerFrame = options.format === "THW" || options.format === "THWC";
     const trustedFrames =
       pagePerFrame && options.shape && options.shape[0] > 0
         ? options.shape[0]
@@ -285,14 +283,10 @@ export class TiffVideoBackend implements VideoBackend {
         // Frames are the leading run of pages shaped like page 0 (a trailing
         // thumbnail or reduced-resolution page is not a frame). Counting the
         // run costs what counting the pages does (stride prediction or the
-        // walk); a trusted saved count is used as is, and a read of a page
-        // past a mismatch then throws (see `assemble`).
-        frames = series.multiSeries
-          ? (trustedFrames ??
-            (series.pageStart === 0
-              ? await file.uniformRunLength()
-              : (await file.pageCount()) - series.pageStart))
-          : series.pageCount;
+        // walk).
+        if (!series.multiSeries) frames = series.pageCount;
+        else if (series.pageStart === 0) frames = await file.uniformRunLength();
+        else frames = (await file.pageCount()) - series.pageStart;
         dims = {
           height: page0.height,
           width: page0.width,
