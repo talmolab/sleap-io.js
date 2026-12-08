@@ -20,6 +20,8 @@ import * as path from "node:path";
 import { ready, File as H5File } from "h5wasm/node";
 import { loadSlp, saveSlp } from "../../src/io/main";
 import { Labels } from "../../src/model/labels";
+import { LabeledFrame } from "../../src/model/labeled-frame";
+import { Instance } from "../../src/model/instance";
 import { Skeleton } from "../../src/model/skeleton";
 import { Video } from "../../src/model/video";
 import { TiffVideoBackend } from "../../src/video/tiff-video";
@@ -30,7 +32,8 @@ import { fill, makeTiff } from "./tiff-writer";
 setDefaultTimeout(180_000);
 
 const DIR = path.resolve(import.meta.dirname, "../data/tiff");
-const fx = (name: string) => path.join(DIR, name).replace(/\\/g, "/");
+const posix = (p: string) => p.replace(/\\/g, "/");
+const fx = (name: string) => posix(path.join(DIR, name));
 
 async function videosJson(slpPath: string): Promise<any[]> {
   await ready;
@@ -159,9 +162,9 @@ describe("TiffVideo SLP round trip", () => {
         filename: fx("codec_lzw_u16_pred2.tif"),
         backendMetadata: {
           type: "TiffVideo",
-          shape: [5, 32, 48, 1],
+          shape: [48, 5, 32, 1],
           filename: fx("codec_lzw_u16_pred2.tif"),
-          format: "THW",
+          format: "HWT",
         },
       });
       await saveSlp(
@@ -174,9 +177,232 @@ describe("TiffVideo SLP round trip", () => {
       );
       const back = await loadSlp(out);
       const be = back.videos[0].backend as TiffVideoBackend;
-      expect(be.format).toBe("THW"); // detection alone would say HWT
-      expect(be.shape).toEqual([5, 32, 48, 1]);
+      expect(be.format).toBe("HWT"); // detection alone would say THW
+      expect(be.shape).toEqual([48, 5, 32, 1]);
       back.videos[0].close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  for (const samples of [3, 4]) {
+    it(`THW of an array saved as ${samples} planes of one page reads the same frames`, async () => {
+      const dir = tmpDir();
+      const tif = posix(path.join(dir, "planar.tif"));
+      try {
+        fs.writeFileSync(
+          tif,
+          makeTiff([
+            {
+              width: 8,
+              height: 6,
+              samples,
+              dtype: "uint8",
+              planar: true,
+              photometric: 2,
+              extraSamples: samples === 4 ? [2] : undefined,
+              // Plane s holds s * 50 + (0 .. 47).
+              data: fill(
+                48 * samples,
+                (i) => Math.floor(i / samples) + (i % samples) * 50,
+              ),
+              description: JSON.stringify({ shape: [samples, 6, 8] }),
+            },
+          ]),
+        );
+        // Once saved by this library, once as Python's entry.
+        const videos = [
+          new Video({
+            filename: tif,
+            backend: await TiffVideoBackend.create(tif),
+          }),
+          new Video({
+            filename: tif,
+            backendMetadata: {
+              type: "TiffVideo",
+              shape: [samples, 6, 8, 1],
+              filename: tif,
+              grayscale: true,
+              keep_open: true,
+              format: "THW",
+              fps: null,
+            },
+          }),
+        ];
+        for (const [i, video] of videos.entries()) {
+          const out = path.join(dir, `planar${i}.slp`);
+          await saveSlp(
+            new Labels({
+              skeletons: [new Skeleton({ name: "s", nodes: ["a"] })],
+              videos: [video],
+            }),
+            out,
+            { embed: false },
+          );
+          video.close();
+          const entry = (await videosJson(out))[0].backend;
+          expect([entry.type, entry.format]).toEqual(["TiffVideo", "THW"]);
+          expect(entry.shape).toEqual([samples, 6, 8, 1]);
+          const v = (await loadSlp(out)).videos[0];
+          expect(v.backendError).toBeNull();
+          expect(v.shape).toEqual([samples, 6, 8, 1]);
+          for (let t = 0; t < samples; t++) {
+            expect(Array.from((await v.getRawFrame(t))!.data)).toEqual(
+              fill(48, (p) => t * 50 + p),
+            );
+          }
+          v.close();
+        }
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
+
+  // (2: sleap-io 0.9 counted the stacks.)
+  for (const stored of [[10, 6, 8, 1], [2, 6, 8, 1], null]) {
+    it(`multi_page of two stacks reads every page (stored shape ${stored})`, async () => {
+      const dir = tmpDir();
+      const tif = posix(path.join(dir, "two.tif"));
+      const out = path.join(dir, "two.slp");
+      try {
+        const pages = fill(10, (t) => ({
+          width: 8,
+          height: 6,
+          dtype: "uint8" as const,
+          data: fill(48, (i) => t * 20 + i),
+          description:
+            t % 5 === 0 ? JSON.stringify({ shape: [5, 6, 8] }) : undefined,
+        }));
+        fs.writeFileSync(tif, makeTiff(pages, { layout: "table" }));
+        // As Python writes it.
+        const video = new Video({
+          filename: tif,
+          backendMetadata: {
+            type: "TiffVideo",
+            shape: stored,
+            filename: tif,
+            grayscale: true,
+            keep_open: true,
+            format: "multi_page",
+            fps: null,
+          },
+        });
+        const labels = new Labels({
+          skeletons: [new Skeleton({ name: "s", nodes: ["a"] })],
+          videos: [video],
+        });
+        await saveSlp(labels, out, { embed: false });
+        const v = (await loadSlp(out)).videos[0];
+        expect(v.backendError).toBeNull();
+        expect(v.shape).toEqual([10, 6, 8, 1]);
+        expect(Array.from((await v.getRawFrame(9))!.data)).toEqual(
+          pages[9].data,
+        );
+        v.close();
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
+
+  it("RGBA: shape keeps 4 channels; embedded images are RGB", async () => {
+    const dir = tmpDir();
+    const tif = posix(path.join(dir, "rgba.tif"));
+    try {
+      const pages = fill(2, (t) => ({
+        width: 8,
+        height: 6,
+        samples: 4,
+        dtype: "uint8" as const,
+        photometric: 2,
+        extraSamples: [2],
+        data: fill(192, (i) => t * 20 + i),
+      }));
+      fs.writeFileSync(tif, makeTiff(pages));
+      const video = new Video({
+        filename: tif,
+        backend: await TiffVideoBackend.create(tif),
+      });
+      expect(video.shape).toEqual([2, 6, 8, 4]);
+      const skeleton = new Skeleton({ name: "s", nodes: ["a"] });
+      const labels = new Labels({
+        skeletons: [skeleton],
+        videos: [video],
+        labeledFrames: [
+          new LabeledFrame({
+            video,
+            frameIdx: 1,
+            instances: [Instance.fromArray([[1, 2]], skeleton)],
+          }),
+        ],
+      });
+      const out = path.join(dir, "rgba.slp");
+      await saveSlp(labels, out, { embed: false });
+      expect((await videosJson(out))[0].backend.shape).toEqual([2, 6, 8, 4]);
+      const back = (await loadSlp(out)).videos[0];
+      expect(back.shape).toEqual([2, 6, 8, 4]);
+      expect(Array.from((await back.getRawFrame(1))!.data)).toEqual(
+        pages[1].data,
+      );
+      back.close();
+
+      const pkg = path.join(dir, "rgba.pkg.slp");
+      await saveSlp(labels, pkg, { embed: "user" });
+      const entry = (await videosJson(pkg))[0].backend;
+      expect(entry.shape).toEqual([1, 6, 8, 3]);
+      expect(entry.grayscale).toBe(false);
+      const embedded = (await loadSlp(pkg)).videos[0];
+      const raw = (await embedded.getRawFrame(1))!;
+      expect(raw.channels).toBe(3);
+      expect(Array.from(raw.data)).toEqual(
+        pages[1].data.filter((_, i) => i % 4 < 3),
+      );
+      embedded.close();
+      video.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("a saved THW layout survives where detection would say HWT", async () => {
+    const dir = tmpDir();
+    const tif = posix(path.join(dir, "square.tif"));
+    const out = path.join(dir, "thw.slp");
+    try {
+      // 6 frames of 6 x 8: as many frames as rows.
+      const pages = fill(6, (t) => ({
+        width: 8,
+        height: 6,
+        dtype: "uint8" as const,
+        data: fill(48, (i) => t * 40 + i),
+        description: t === 0 ? JSON.stringify({ shape: [6, 6, 8] }) : undefined,
+      }));
+      fs.writeFileSync(tif, makeTiff(pages));
+      const detected = await TiffVideoBackend.create(tif);
+      expect([detected.format, ...detected.shape]).toEqual(["HWT", 8, 6, 6, 1]);
+      detected.close();
+
+      const video = new Video({
+        filename: tif,
+        backend: await TiffVideoBackend.create(tif, { format: "THW" }),
+      });
+      await saveSlp(
+        new Labels({
+          skeletons: [new Skeleton({ name: "s", nodes: ["a"] })],
+          videos: [video],
+        }),
+        out,
+        { embed: false },
+      );
+      video.close();
+      expect((await videosJson(out))[0].backend.format).toBe("THW");
+      const back = await loadSlp(out);
+      const v = back.videos[0];
+      expect((v.backend as TiffVideoBackend).format).toBe("THW");
+      expect(v.shape).toEqual([6, 6, 8, 1]);
+      expect(Array.from((await v.getRawFrame(5))!.data)).toEqual(pages[5].data);
+      v.close();
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -227,12 +453,18 @@ sio.save_slp(labels, sys.argv[1], embed=False)
 print("OK")
 `;
 
-/** Save one TIFF as a TiffVideo entry; print its layout, shape and frame 3. */
+/**
+ * Save one TIFF as an HWT TiffVideo entry; print its layout, shape and frame 3.
+ * The layout is given, as sleap-io versions differ in what they detect.
+ */
 const WRITE_FRAME_PY = `
 import json, sys
 import numpy as np
 import sleap_io as sio
-v = sio.Video.from_filename(sys.argv[2])
+from sleap_io.io.video_reading import TiffVideo
+v = sio.Video(
+    filename=sys.argv[2], backend=TiffVideo(filename=sys.argv[2], format="HWT")
+)
 labels = sio.Labels(videos=[v], skeletons=[sio.Skeleton(["a"])])
 sio.save_slp(labels, sys.argv[1], embed=False)
 print("JSON:" + json.dumps({
@@ -313,9 +545,9 @@ describe("Python sleap-io cross-check (TiffVideo)", () => {
     const tif = path.join(dir, "nonsquare.tif").replace(/\\/g, "/");
     const out = path.join(dir, "py.slp");
     try {
-      // 10 pages of 48 x 64, no ImageDescription: Python reads the
-      // (10, 48, 64) array as HWT and saves shape (64, 10, 48, 1), whose
-      // frame count is NOT the page count.
+      // 10 pages of 48 x 64, no ImageDescription: as HWT, Python saves the
+      // (10, 48, 64) array with shape (64, 10, 48, 1), whose frame count is
+      // NOT the page count.
       const pages = fill(10, (p) => ({
         width: 64,
         height: 48,

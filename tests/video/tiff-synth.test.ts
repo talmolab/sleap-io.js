@@ -247,7 +247,8 @@ describe("TIFF reader: photometric interpretations", () => {
         },
       ]),
     );
-    expect(be.shape[3]).toBe(3);
+    expect(be.shape[3]).toBe(4);
+    expect(be.displayChannels).toBe(3);
     const raw = (await be.getRawFrame(0))!;
     expect(raw.channels).toBe(4);
     expect(Array.from(raw.data)).toEqual(data);

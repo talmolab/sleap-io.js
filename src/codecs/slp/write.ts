@@ -7957,11 +7957,16 @@ function embeddedVideoAttrs(video: Video): EmbeddedVideoAttrs {
     (video.backendMetadata?.source_shape as number[] | undefined);
   if (!shape) return null;
   const fps = (inner ? inner.fps : video.fps) ?? null;
+  // The images embedded of a TIFF are the gray or RGB ones it is shown as, also
+  // when its frames have another number of channels (e.g. RGBA).
+  const tiff = tiffBackendOf(video.backend);
+  const channels =
+    tiff && shape[3] !== 1 && shape[3] !== 3 ? tiff.displayChannels : shape[3];
   return {
     frames: shape[0],
     height: shape[1],
     width: shape[2],
-    channels: shape[3],
+    channels,
     fps,
   };
 }

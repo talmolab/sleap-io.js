@@ -327,8 +327,9 @@ export class TiffFile {
   private page0Signature: string | null = null;
   private window: { start: number; bytes: Uint8Array } | null = null;
   private chunk = 4096;
-  /** Reads of the source made for IFDs (see pageCountWithin). */
+  /** Reads of the source made for IFDs, and those made to count pages. */
   private ifdReads = 0;
+  private countReads = 0;
   private pageCache = new Map<number, TiffPage>();
   private descRead = new Set<number>();
 
@@ -670,26 +671,51 @@ export class TiffFile {
   }
 
   /**
-   * Whether the file lists pages `0..count-1` with contiguous data, checked
-   * without walking to the last one: IFDs of such a series are evenly spaced
-   * after page 0's, so the last one's place is predicted, and it must point at
-   * the last page's data.
+   * Whether the file lists pages `0..count-1` with contiguous data (see
+   * {@link lastContiguousIfd}).
    */
   async listsContiguousPages(count: number): Promise<boolean> {
+    return (await this.lastContiguousIfd(count)) !== null;
+  }
+
+  /**
+   * Whether a page like page 0 follows the contiguous pages `0..count-1`; null
+   * when the file does not list those (see {@link listsContiguousPages}).
+   */
+  async contiguousPagesContinue(count: number): Promise<boolean | null> {
+    if ((await this.contiguousCapacity()) < count) return null;
+    const last = await this.lastContiguousIfd(count);
+    if (!last) return null;
+    if (last.next === 0 || last.next >= this.size) return false;
+    try {
+      const next = await this.parseIfd(last.next);
+      return this.signature(next) === this.page0Signature;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * The IFD of page `count - 1` of a series with contiguous data, found without
+   * walking to it: IFDs of such a series are evenly spaced after page 0's, so
+   * the last one's place is predicted, and it must point at the last page's
+   * data. Null when it is not there.
+   */
+  private async lastContiguousIfd(count: number): Promise<RawIfd | null> {
     const p0 = await this.page(0);
     const ifd1 = await this.ifdOffset(1);
-    if (!p0 || ifd1 === null) return false;
+    if (!p0 || ifd1 === null) return null;
     const ifd2 = count > 2 ? await this.ifdOffset(2) : ifd1;
-    if (ifd2 === null) return false;
+    if (ifd2 === null) return null;
     try {
       const at = ifd1 + (count - 2) * (ifd2 - ifd1);
       const ifd = await this.parseIfd(at);
-      if (this.signature(ifd) !== this.page0Signature) return false;
+      if (this.signature(ifd) !== this.page0Signature) return null;
       const offsets = await this.numbers(ifd, TAG.StripOffsets);
       const want = p0.offsets[0] + (count - 1) * pageDataBytes(p0);
-      return offsets?.[0] === want;
+      return offsets?.[0] === want ? ifd : null;
     } catch {
-      return false;
+      return null;
     }
   }
 
@@ -708,16 +734,18 @@ export class TiffFile {
 
   /**
    * {@link pageCount} if it can be found in about `maxReads` reads of the
-   * source, else null. (Reads, not IFDs: a compact IFD table of thousands of
+   * source, including those that earlier calls made for it, else null. (Reads, not IFDs: a compact IFD table of thousands of
    * pages takes a few, IFDs spread among the image data one each.)
    */
   async pageCountWithin(maxReads: number): Promise<number | null> {
     if (this.virtual) return this.virtual.count;
     if (this.predicted) return this.predicted.count;
-    const firstRead = this.ifdReads;
     while (!this.chainEnded) {
-      if (this.ifdReads - firstRead >= maxReads) return null;
-      if (!(await this.walkStep())) break;
+      if (this.countReads >= maxReads) return null;
+      const before = this.ifdReads;
+      const more = await this.walkStep();
+      this.countReads += this.ifdReads - before;
+      if (!more) break;
       if (this.ifdOffsets.length === 4 && (await this.tryPredict())) {
         return this.predicted!.count;
       }

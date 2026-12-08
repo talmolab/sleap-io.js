@@ -86,7 +86,7 @@ import { loadVideo, TiffVideoBackend } from "@talmolab/sleap-io.js";
 const video = await loadVideo(fileFromInput);          // File ending in .tif
 // or: await loadVideo(rangeSource, { filename: "/data/stack.tif" })
 
-video.shape;  // [frames, height, width, channels]; channels is 1 or 3
+video.shape;  // [frames, height, width, channels]: 1 gray, 3 RGB, 4 RGBA, ...
 video.dtype;  // "uint8" | "uint16" | "int16" | "uint32" | "int32" | "int8" | "float32" | "float64"
 
 // 8-bit RGBA for display, mapped with ONE display range for the whole video
@@ -122,21 +122,64 @@ The frame layout (`format`) follows Python: `multi_page` (each page a frame),
 `THW`/`THWC` (time first), `HWT`/`CHWT` (time last; the whole array is decoded
 once and cached). Metadata decides first — ImageJ `images/channels/slices/frames`,
 OME-XML `SizeT/SizeZ/SizeC`, tifffile's `{"shape": [...]}` (with its `axes` when
-written) — then Python's heuristics. A description that claims more frames than
-the file has pages is cut down to the pages that are there: at open, or, when
-counting them would take a read for each page (many compressed stacks), once a
-frame past the end is read, which gives `null`. Like Python, a tifffile array without axes is classified by its shape alone: a
-non-square `(T, H, W)` array reads as `HWT`. Pass `tiffFormat: "THW"` to
-`loadVideo`/`createVideoBackend` (or `format` to `TiffVideoBackend.create`) to
-override. A TIFF without any metadata reads one page per frame (`THW`), where
-Python would apply the same shape heuristic.
+written). A description that claims more frames than the file has pages is cut
+down to the pages that are there: at open, or, when counting them would take a
+read for each page (many compressed stacks), once a frame past the end is read,
+which gives `null`.
+
+A tifffile array without axes is classified by its shape and first page:
+
+| Shape | Layout |
+| --- | --- |
+| `(d1, d2, 1)` or `(d1, d2, 3)` | one image |
+| `(d1, d2, d3)` with `d1 == d2` | `HWT` (also for a stack with as many frames as rows; see below) |
+| `(d1, d2, d3)` with `d2 == d3` | `THW` |
+| any other `(d1, d2, d3)` | `HWT` if the first page is `d1` x `d2` (it holds the frames as samples); else `THW`, so a non-square stack with one frame per page reads as such |
+| `(1 or 3, d2, d3, d4)` | `CHWT`, unless each page is `d2` x `d3` with `d4` samples: then `THWC` |
+| any other `(d1, d2, d3, d4)` | `THWC` |
+
+tifffile saves an 8- or 16-bit `(3, H, W)` or `(4, H, W)` array as one page of 3 or
+4 color planes. It is read by its shape like any other, so each plane is a gray
+frame (`THW`), unless the file has axes that say `S` (samples).
+
+Where the axes or the lack of any metadata leave it to the samples of a page,
+samples that are colors (RGB, with or without alpha) are one image, and any other
+samples are frames.
+
+More pages of the same size after the array, such as a second one, make every page
+a frame (`multi_page`); a page of another size, such as a thumbnail, is not one.
+(In a long compressed stack, where finding out would take a read for each page, the
+file is taken to end with the first array unless opened as `multi_page`.)
+
+The layout cannot always be told from these, so some arrays read as another one
+than was meant:
+
+- A stack with as many frames as rows reads as `HWT`. For example, 480 frames of
+  480 x 640 saved as shape `(480, 480, 640)` open as 640 frames of 480 x 480:
+  nothing tells them from square frames with time last, which is how they have
+  always been read. Pass `tiffFormat: "THW"`, or save the file with axes metadata
+  (`tifffile.imwrite(..., metadata={"axes": "TYX"})`). Over 2 GiB it cannot be
+  read as `HWT` and is read as `THW` here, but still as `HWT` in Python.
+- A non-square `(H, W, T)` array reads as `THW`. tifffile saves one by default as
+  `H` pages of `W` x `T`, just like a stack of `H` frames, so in practice this
+  holds for every such file. Pass `tiffFormat: "HWT"`.
+- A `(C, H, W, T)` array of 1 or 3 channels, saved as pages with the time points
+  as samples, reads as `THWC` (it used to be `CHWT`): it looks just like a stack
+  of 1 or 3 color frames. tifffile saves 3 or 4 time points that way by default,
+  as RGB or RGBA pages, e.g. `(3, H, W, 3)`. Pass `tiffFormat: "CHWT"`.
+
+Pass `tiffFormat` to `loadVideo`/`createVideoBackend` (or `format` to
+`TiffVideoBackend.create`). A layout given that way, or stored in a `.slp` file,
+always wins. A TIFF without any metadata reads one page per frame (`THW`), or, if
+it is a single page, by the shape of its samples like an array without axes
+(`HWT`, or `THW` when stored as planes), unless they are RGB or RGBA.
 
 A `.slp` file stores the layout and shape with the video, so a stack reopens with
 the ones it was saved with. The tests check this against Python sleap-io (when
 `uv` can install it) for 8-bit grayscale stacks only: an 8-page file
 (`multi_page`) and a single 128 x 128 x 8 array (`HWT`), each saved by one
 library and read by the other with the same layout, shape and pixel sum of one
-frame; and a 10-page file without metadata that Python saves as `HWT`, read here
+frame; and a 10-page file without metadata saved by Python as `HWT`, read here
 with the same shape and the same pixels in one frame. Color, 16-bit, float and
 compressed stacks and ImageJ/OME hyperstacks are tested in this library only, so
 check them if you move such labels between the two.

@@ -111,7 +111,8 @@ export class TiffVideoBackend implements VideoBackend {
   filename: string;
   dataset: string | null = null;
   /**
-   * `[frames, height, width, channels]`; channels is 1 (gray) or 3 (color).
+   * `[frames, height, width, channels]`; channels is that of
+   * {@link getRawFrame} (1 for gray, 3 for RGB, 4 for RGBA, ...).
    * A frame count that came from metadata and was too costly to check at open
    * is corrected when a read runs past the last page.
    */
@@ -127,6 +128,8 @@ export class TiffVideoBackend implements VideoBackend {
   readonly keepOpen = true;
   /** Values per pixel in {@link getRawFrame} (e.g. 4 for RGBA). */
   readonly rawChannels: number;
+  /** Channels that {@link getFrame} shows: 3 (color), or 1 (the first, gray). */
+  readonly displayChannels: 1 | 3;
   /**
    * Promise of the most recent read-ahead (resolves when it finishes or is
    * superseded). For coordination/tests; callers normally ignore it.
@@ -180,11 +183,12 @@ export class TiffVideoBackend implements VideoBackend {
     this.fps = init.fps;
     this.dtype = init.page0.photometric === 3 ? "uint8" : init.page0.dtype;
     this.rawChannels = init.frameDims.channels;
+    this.displayChannels = init.rgb ? 3 : 1;
     this.shape = [
       init.frames,
       init.frameDims.height,
       init.frameDims.width,
-      init.rgb ? 3 : 1,
+      init.frameDims.channels,
     ];
     const budget = init.options.cacheBytes ?? DEFAULT_CACHE_BYTES;
     this.rawCache = new LruCache(budget, (f) => f.data.byteLength);
@@ -249,10 +253,8 @@ export class TiffVideoBackend implements VideoBackend {
     // The saved frame count is a page count only when each frame is a page
     // (HWT / CHWT frames run along the last axis, so their count says nothing
     // about the pages: let series detection count those).
-    const pagePerFrame =
-      options.format === "multi_page" ||
-      options.format === "THW" ||
-      options.format === "THWC";
+    // Nor for `multi_page`, where older files count stacks: the pages decide.
+    const pagePerFrame = options.format === "THW" || options.format === "THWC";
     const trustedFrames =
       pagePerFrame && options.shape && options.shape[0] > 0
         ? options.shape[0]
@@ -281,14 +283,10 @@ export class TiffVideoBackend implements VideoBackend {
         // Frames are the leading run of pages shaped like page 0 (a trailing
         // thumbnail or reduced-resolution page is not a frame). Counting the
         // run costs what counting the pages does (stride prediction or the
-        // walk); a trusted saved count is used as is, and a read of a page
-        // past a mismatch then throws (see `assemble`).
-        frames = series.multiSeries
-          ? (trustedFrames ??
-            (series.pageStart === 0
-              ? await file.uniformRunLength()
-              : (await file.pageCount()) - series.pageStart))
-          : series.pageCount;
+        // walk).
+        if (!series.multiSeries) frames = series.pageCount;
+        else if (series.pageStart === 0) frames = await file.uniformRunLength();
+        else frames = (await file.pageCount()) - series.pageStart;
         dims = {
           height: page0.height,
           width: page0.width,
@@ -677,13 +675,13 @@ export class TiffVideoBackend implements VideoBackend {
       const end = start + src.elems;
       const out = allocPixels(this.page0.dtype, src.elems);
       for (let p = Math.floor(start / pageElems); p * pageElems < end; p++) {
-        const page = await this.file.readPage(this.series.pageStart + p);
+        const page = await this.readArrayPage(p);
         if (!page) return this.endOfFile();
         const pStart = p * pageElems;
         const from = Math.max(start, pStart);
         const to = Math.min(end, pStart + pageElems);
         out.set(
-          page.data.subarray(from - pStart, to - pStart) as never,
+          page.subarray(from - pStart, to - pStart) as never,
           from - start,
         );
       }
@@ -749,6 +747,21 @@ export class TiffVideoBackend implements VideoBackend {
     return makeRawFrame(data, width, height, channels, dtype);
   }
 
+  /** Values of the series' page `k` in the order of the series array. */
+  private async readArrayPage(k: number): Promise<PixelTypedArray | null> {
+    const page = await this.file.readPage(this.series.pageStart + k);
+    if (!page || !this.series.planesFirst) return page?.data ?? null;
+    // Decoded pages are interleaved: put their planes back one after another.
+    const { data, samples, dtype } = page;
+    const plane = page.width * page.height;
+    const out = allocPixels(dtype, data.length);
+    for (let s = 0; s < samples; s++) {
+      for (let p = 0; p < plane; p++)
+        out[s * plane + p] = data[p * samples + s];
+    }
+    return out;
+  }
+
   /** Decode the whole series once (HWT/CHWT); kept when within budget. */
   private getFullArray(): Promise<PixelTypedArray | null> {
     if (this.fullArray) return this.fullArray;
@@ -758,13 +771,13 @@ export class TiffVideoBackend implements VideoBackend {
       const n = this.series.pageCount;
       const out = allocPixels(this.page0.dtype, n * pageElems);
       for (let k = 0; k < n; k++) {
-        const page = await this.file.readPage(this.series.pageStart + k);
+        const page = await this.readArrayPage(k);
         if (!page) {
           throw new TiffFormatError(
             `"${this.filename}" ends before page ${this.series.pageStart + k}.`,
           );
         }
-        out.set(page.data as never, k * pageElems);
+        out.set(page as never, k * pageElems);
       }
       return out;
     })();

@@ -77,6 +77,11 @@ export interface TiffSeriesInfo {
   order: string;
   /** Samples per pixel of each page (3 for RGB). */
   samples: number;
+  /**
+   * The first axis of `shape` is the samples of the only page, stored one
+   * plane after another, which are not color channels.
+   */
+  planesFirst?: boolean;
   /** Frame rate from metadata (ImageJ `fps`/`finterval`, OME TimeIncrement). */
   fps?: number;
 }
@@ -85,21 +90,56 @@ function prod(values: number[]): number {
   return values.reduce((a, b) => a * b, 1);
 }
 
-/** Python `TiffVideo._detect_rank3_format`. */
+/**
+ * Whether a page's samples are the colors of its pixels (RGB, with or without
+ * alpha), not frames or channels stored as samples.
+ */
+function hasColorSamples(page: TiffPage): boolean {
+  const S = page.samplesPerPixel;
+  return page.photometric === 2 && (S === 3 || S === 4);
+}
+
+/** What layout detection asks of the first page of a series. */
+export type LayoutPage = Pick<TiffPage, "height" | "width" | "samplesPerPixel">;
+
+/**
+ * Layout of a rank-3 array without axes, as Python sleap-io decides it: by its
+ * shape, and where that does not say, by which of its axes the first `page`
+ * holds. Without a page (or one that fits neither way), time comes first.
+ *
+ * Equal first axes are taken for a square frame with time last before the page
+ * is looked at, so a stack with as many frames as rows is too: 480 frames of
+ * 480 x 640 are `HWT`, 640 frames of 480 x 480. The two cannot be told apart.
+ */
 export function detectRank3Format(
   shape: number[],
+  page?: LayoutPage,
 ): "single_frame" | "HWT" | "THW" {
   const [d1, d2, d3] = shape;
   if (d3 === 1 || d3 === 3) return "single_frame";
   if (d1 === d2) return "HWT";
   if (d2 === d3) return "THW";
-  return "HWT";
+  // Each page is a frame...
+  if (d2 === page?.height && d3 === page.width) return "THW";
+  // ... or the only page holds the frames as samples.
+  if (d1 === page?.height && d2 === page.width) return "HWT";
+  return "THW";
 }
 
-/** Python `TiffVideo._detect_rank4_format`. */
-export function detectRank4Format(shape: number[]): "CHWT" | "THWC" {
-  const d1 = shape[0];
-  return d1 === 1 || d1 === 3 ? "CHWT" : "THWC";
+/**
+ * Layout of a rank-4 array without axes, as Python sleap-io decides it: 1 or 3
+ * come first as channels (`CHWT`), unless each `page` holds the other three
+ * axes (as rows, columns and samples), so that they count frames instead.
+ */
+export function detectRank4Format(
+  shape: number[],
+  page?: LayoutPage,
+): "CHWT" | "THWC" {
+  const [d1, d2, d3, d4] = shape;
+  if (d1 !== 1 && d1 !== 3) return "THWC";
+  const pageIsFrame =
+    d2 === page?.height && d3 === page.width && d4 === page.samplesPerPixel;
+  return pageIsFrame ? "THWC" : "CHWT";
 }
 
 /** Options for {@link detectSeries}. */
@@ -117,8 +157,9 @@ export interface DetectSeriesOptions {
  * Detect the first image series of `file`. Metadata wins (OME-XML, then
  * ImageJ, then tifffile shaped JSON), checked against the pages the file has
  * where that takes few reads: an OME/ImageJ series short of pages is read as a
- * plain stack of those it has, and a shaped array short of pages is ignored. A file without metadata is one
- * series of the leading pages that share page 0's dimensions.
+ * plain stack of those it has, and a shaped array short of pages is ignored. A
+ * file without metadata is one series of the leading pages that share page 0's
+ * dimensions.
  *
  * Side effect: for contiguous uncompressed series (ImageJ stacks, tifffile
  * series) the file switches to computed page offsets, so later page reads do
@@ -150,6 +191,8 @@ export async function detectSeries(
       // Every frame of these reads every page, so count them all.
       format === "HWT" || format === "CHWT",
     );
+  /** A layout was given that reads the file as one array of three axes. */
+  const rank3Given = options.format === "THW" || options.format === "HWT";
   /** Axes of `n` pages that do not fill the ones the metadata describes. */
   const plainStack = (n: number) => ({
     shape: n > 1 ? [n, ...tail] : tail,
@@ -236,21 +279,31 @@ export async function detectSeries(
           ? shaped.axes.toUpperCase()
           : "Q".repeat(shaped.shape.length);
       // Pages decode to interleaved (H, W, S); tifffile lists planar pages as
-      // (S, H, W). Move the samples axis last so the shape matches the pixels.
+      // (S, H, W). One such page is how it saves an array of 3 or 4 planes, so
+      // unless the axes call them samples, as many as there are colors (and no
+      // layout was given that counts them), they stay an axis of their own (as
+      // in Python) and the page is read plane by plane. Otherwise, move the
+      // samples axis last so the shape matches the pixels.
       const r = shape.length;
-      if (
+      const planar =
         p0.planarConfig === 2 &&
         S > 1 &&
         r >= 3 &&
         shape[r - 3] === S &&
         shape[r - 2] === H &&
-        shape[r - 1] === W
-      ) {
+        shape[r - 1] === W;
+      const colors = /^S/.test(axes) && (S === 3 || S === 4);
+      const planesFirst = planar && r === 3 && (rank3Given || !colors);
+      if (planar && !planesFirst) {
         shape = [...shape.slice(0, r - 3), H, W, S];
         axes = `${axes.slice(0, r - 3)}${axes.slice(r - 2)}${axes[r - 3]}`;
       }
-      // A one-page series followed by more pages: Python sees several series.
-      const multiSeries = count === 1 && (await file.hasPage(1));
+      // A series followed by more pages like its own (e.g. a second stack in the
+      // file): one frame per page. (A page unlike them, e.g. a thumbnail, is no
+      // frame.)
+      const multiSeries =
+        (!options.format || options.format === "multi_page") &&
+        (await continuesPast(file, p0, count, options.format));
       const series: TiffSeriesInfo = {
         kind: "shaped",
         shape,
@@ -260,11 +313,37 @@ export async function detectSeries(
         multiSeries,
         ...axisSizes(axes, shape),
         samples: S,
+        planesFirst,
       };
+      if (multiSeries) return series;
       const format = options.format ?? detectLayout(series, p0);
       // An array larger than the file's pages is not what the file holds.
       if ((await available(0, count, format)) === count) return series;
     }
+  }
+
+  // No usable metadata, and the only page holds an array of planes (see above):
+  // a layout says so (as stored in a `.slp` file), or they are not color.
+  if (
+    p0.planarConfig === 2 &&
+    S > 1 &&
+    (rank3Given || (!options.format && !hasColorSamples(p0))) &&
+    !(await file.hasPage(1))
+  ) {
+    return {
+      kind: "generic",
+      shape: [S, H, W],
+      axes: "IYX",
+      pageStart: 0,
+      pageCount: 1,
+      multiSeries: false,
+      sizeT: S,
+      sizeZ: 1,
+      sizeC: 1,
+      order: "TZC",
+      samples: S,
+      planesFirst: true,
+    };
   }
 
   // No usable metadata: the leading run of pages shaped like page 0.
@@ -289,6 +368,40 @@ export async function detectSeries(
     order: "TZC",
     samples: S,
   };
+}
+
+/**
+ * Whether pages like page 0 follow the `count` pages of the first series.
+ * Found without a read per page where possible; a file that would need them is
+ * taken to end with the series, unless its pages are asked for as `multi_page`.
+ */
+async function continuesPast(
+  file: TiffFile,
+  p0: TiffPage,
+  count: number,
+  format: TiffLayout | undefined,
+): Promise<boolean> {
+  if (count === 1) return nextPageIsAlike(file, p0);
+  const next = await file.contiguousPagesContinue(count);
+  if (next !== null) return next;
+  const run =
+    format === "multi_page"
+      ? await file.uniformRunLength()
+      : await file.uniformRunWithin(MAX_COUNT_READS);
+  return run !== null && run > count;
+}
+
+/** Whether page 1 exists and has the size and sample type of page 0. */
+async function nextPageIsAlike(file: TiffFile, p0: TiffPage): Promise<boolean> {
+  if (!(await file.hasPage(1))) return false;
+  // A page that cannot be read (e.g. a JPEG thumbnail) is unlike page 0.
+  const p1 = await file.page(1).catch(() => null);
+  return (
+    p1?.width === p0.width &&
+    p1.height === p0.height &&
+    p1.samplesPerPixel === p0.samplesPerPixel &&
+    p1.dtype === p0.dtype
+  );
 }
 
 /** T/Z/C sizes and plane order from tifffile axes letters. */
@@ -402,12 +515,12 @@ function fitsWhole(
 
 /**
  * The frame layout for a detected series: explicit metadata first, then
- * Python `TiffVideo.detect_format`'s heuristics on the series shape.
+ * Python `TiffVideo.detect_format`'s heuristics on the series shape and the
+ * first page.
  *
  * Differences from Python, where Python's answer cannot be right: a file
  * without metadata whose pages all share one shape is `THW`/`THWC` (each page
- * a frame) rather than Python's rank-3 guess (which would read a non-square
- * page stack as `HWT`), and ImageJ/OME hyperstacks with Z slices or several
+ * a frame) whatever its shape, and ImageJ/OME hyperstacks with Z slices or several
  * channels are `multi_page` (one plane per frame) where Python cannot read
  * them as video at all. An array that Python's guess makes `HWT` or `CHWT` but
  * that is too large to decode whole is `THW`/`THWC` too: one page per frame is
@@ -428,25 +541,38 @@ export function detectLayout(
     if (series.sizeZ > 1 || series.sizeC > 1) return "multi_page";
     return stackLayout();
   }
-  if (kind === "generic") return stackLayout();
+  const rank3 = (): TiffLayout => {
+    const f = detectRank3Format(shape, page);
+    if (f === "HWT" && !fitsWhole(f, series, page)) return stackLayout();
+    return f === "single_frame" ? "multi_page" : f;
+  };
+  if (kind === "generic") {
+    // One page of several samples that are not color holds frames, as it does
+    // when described.
+    const array = pageCount === 1 && shape.length === 3;
+    return array && !hasColorSamples(page) ? rank3() : stackLayout();
+  }
 
   // tifffile shaped series.
   const axes = series.axes;
   const m = axes.match(/^([A-Z]*?)YX(S?)$/);
-  if (m && !/Q/.test(m[1])) {
+  // (A leading S, when it is not colors, does not say what else it is.)
+  if (m && !/[QS]/.test(m[1])) {
     const leading = m[1].length;
-    if (leading === 0) return "multi_page";
+    if (leading === 0) {
+      // "YXS" whose samples are not color: frames, unless they were moved last
+      // (an "SYX" image).
+      const array = m[2] && page.planarConfig !== 2;
+      return array && !hasColorSamples(page) ? rank3() : "multi_page";
+    }
     if (leading === 1) return m[2] ? "THWC" : "THW";
     return "multi_page"; // several leading axes: one plane per frame
   }
   switch (shape.length) {
-    case 3: {
-      const f = detectRank3Format(shape);
-      if (f === "HWT" && !fitsWhole(f, series, page)) return stackLayout();
-      return f === "single_frame" ? "multi_page" : f;
-    }
+    case 3:
+      return rank3();
     case 4: {
-      const f = detectRank4Format(shape);
+      const f = detectRank4Format(shape, page);
       return f === "CHWT" && !fitsWhole(f, series, page) ? stackLayout() : f;
     }
     default:
