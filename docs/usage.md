@@ -122,21 +122,36 @@ The frame layout (`format`) follows Python: `multi_page` (each page a frame),
 `THW`/`THWC` (time first), `HWT`/`CHWT` (time last; the whole array is decoded
 once and cached). Metadata decides first — ImageJ `images/channels/slices/frames`,
 OME-XML `SizeT/SizeZ/SizeC`, tifffile's `{"shape": [...]}` (with its `axes` when
-written) — then Python's heuristics. A description that claims more frames than
-the file has pages is cut down to the pages that are there: at open, or, when
-counting them would take a read for each page (many compressed stacks), once a
-frame past the end is read, which gives `null`. Like Python, a tifffile array without axes is classified by its shape alone: a
-non-square `(T, H, W)` array reads as `HWT`. Pass `tiffFormat: "THW"` to
-`loadVideo`/`createVideoBackend` (or `format` to `TiffVideoBackend.create`) to
-override. A TIFF without any metadata reads one page per frame (`THW`), where
-Python would apply the same shape heuristic.
+written). A description that claims more frames than the file has pages is cut
+down to the pages that are there: at open, or, when counting them would take a
+read for each page (many compressed stacks), once a frame past the end is read,
+which gives `null`.
+
+A tifffile array without axes is classified by its shape and first page (Python
+sleap-io 0.9 goes by the shape alone, and reads any other non-square array as
+`HWT`):
+
+| Shape | Layout |
+| --- | --- |
+| `(d1, d2, 1)` or `(d1, d2, 3)` | one image |
+| `(d1, d2, d3)` with `d1 == d2` | `HWT` |
+| `(d1, d2, d3)` with `d2 == d3` | `THW` |
+| any other `(d1, d2, d3)` | `HWT` if the first page is `d1` x `d2` (it holds the frames as samples); else `THW`, so a non-square stack with one frame per page reads as such |
+| `(1 or 3, d2, d3, d4)` | `CHWT`, unless each page is a `d2` x `d3` gray, RGB or RGBA frame with `d4` samples: then `THWC` |
+| any other `(d1, d2, d3, d4)` | `THWC` |
+
+Non-square arrays with time last that were saved one row per page are the
+exception: nothing tells them from a stack of frames, so pass `tiffFormat: "HWT"`
+to `loadVideo`/`createVideoBackend` (or `format` to `TiffVideoBackend.create`).
+A layout given that way, or stored in a `.slp` file, always wins. A TIFF without
+any metadata reads one page per frame (`THW`).
 
 A `.slp` file stores the layout and shape with the video, so a stack reopens with
 the ones it was saved with. The tests check this against Python sleap-io (when
 `uv` can install it) for 8-bit grayscale stacks only: an 8-page file
 (`multi_page`) and a single 128 x 128 x 8 array (`HWT`), each saved by one
 library and read by the other with the same layout, shape and pixel sum of one
-frame; and a 10-page file without metadata that Python saves as `HWT`, read here
+frame; and a 10-page file without metadata saved by Python as `HWT`, read here
 with the same shape and the same pixels in one frame. Color, 16-bit, float and
 compressed stacks and ImageJ/OME hyperstacks are tested in this library only, so
 check them if you move such labels between the two.

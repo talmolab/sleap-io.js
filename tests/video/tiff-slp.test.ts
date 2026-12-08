@@ -159,9 +159,9 @@ describe("TiffVideo SLP round trip", () => {
         filename: fx("codec_lzw_u16_pred2.tif"),
         backendMetadata: {
           type: "TiffVideo",
-          shape: [5, 32, 48, 1],
+          shape: [48, 5, 32, 1],
           filename: fx("codec_lzw_u16_pred2.tif"),
-          format: "THW",
+          format: "HWT",
         },
       });
       await saveSlp(
@@ -174,8 +174,8 @@ describe("TiffVideo SLP round trip", () => {
       );
       const back = await loadSlp(out);
       const be = back.videos[0].backend as TiffVideoBackend;
-      expect(be.format).toBe("THW"); // detection alone would say HWT
-      expect(be.shape).toEqual([5, 32, 48, 1]);
+      expect(be.format).toBe("HWT"); // detection alone would say THW
+      expect(be.shape).toEqual([48, 5, 32, 1]);
       back.videos[0].close();
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
@@ -227,12 +227,18 @@ sio.save_slp(labels, sys.argv[1], embed=False)
 print("OK")
 `;
 
-/** Save one TIFF as a TiffVideo entry; print its layout, shape and frame 3. */
+/**
+ * Save one TIFF as an HWT TiffVideo entry; print its layout, shape and frame 3.
+ * The layout is given, as sleap-io versions differ in what they detect.
+ */
 const WRITE_FRAME_PY = `
 import json, sys
 import numpy as np
 import sleap_io as sio
-v = sio.Video.from_filename(sys.argv[2])
+from sleap_io.io.video_reading import TiffVideo
+v = sio.Video(
+    filename=sys.argv[2], backend=TiffVideo(filename=sys.argv[2], format="HWT")
+)
 labels = sio.Labels(videos=[v], skeletons=[sio.Skeleton(["a"])])
 sio.save_slp(labels, sys.argv[1], embed=False)
 print("JSON:" + json.dumps({
@@ -313,9 +319,9 @@ describe("Python sleap-io cross-check (TiffVideo)", () => {
     const tif = path.join(dir, "nonsquare.tif").replace(/\\/g, "/");
     const out = path.join(dir, "py.slp");
     try {
-      // 10 pages of 48 x 64, no ImageDescription: Python reads the
-      // (10, 48, 64) array as HWT and saves shape (64, 10, 48, 1), whose
-      // frame count is NOT the page count.
+      // 10 pages of 48 x 64, no ImageDescription: as HWT, Python saves the
+      // (10, 48, 64) array with shape (64, 10, 48, 1), whose frame count is
+      // NOT the page count.
       const pages = fill(10, (p) => ({
         width: 64,
         height: 48,

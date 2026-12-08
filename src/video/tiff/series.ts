@@ -85,21 +85,46 @@ function prod(values: number[]): number {
   return values.reduce((a, b) => a * b, 1);
 }
 
-/** Python `TiffVideo._detect_rank3_format`. */
+/** What layout detection asks of the first page of a series. */
+export type LayoutPage = Pick<TiffPage, "height" | "width" | "samplesPerPixel">;
+
+/**
+ * Layout of a rank-3 array without axes, as Python sleap-io decides it: by its
+ * shape, and where that does not say, by which of its axes the first `page`
+ * holds. Without a page (or one that fits neither way), time comes first.
+ */
 export function detectRank3Format(
   shape: number[],
+  page?: LayoutPage,
 ): "single_frame" | "HWT" | "THW" {
   const [d1, d2, d3] = shape;
   if (d3 === 1 || d3 === 3) return "single_frame";
   if (d1 === d2) return "HWT";
   if (d2 === d3) return "THW";
-  return "HWT";
+  // Each page is a frame...
+  if (d2 === page?.height && d3 === page.width) return "THW";
+  // ... or the only page holds the frames as samples.
+  if (d1 === page?.height && d2 === page.width) return "HWT";
+  return "THW";
 }
 
-/** Python `TiffVideo._detect_rank4_format`. */
-export function detectRank4Format(shape: number[]): "CHWT" | "THWC" {
-  const d1 = shape[0];
-  return d1 === 1 || d1 === 3 ? "CHWT" : "THWC";
+/**
+ * Layout of a rank-4 array without axes, as Python sleap-io decides it: 1 or 3
+ * come first as channels (`CHWT`), unless each `page` is a whole gray, RGB or
+ * RGBA frame, so that they count frames instead.
+ */
+export function detectRank4Format(
+  shape: number[],
+  page?: LayoutPage,
+): "CHWT" | "THWC" {
+  const [d1, d2, d3, d4] = shape;
+  if (d1 !== 1 && d1 !== 3) return "THWC";
+  const pageIsFrame =
+    d2 === page?.height &&
+    d3 === page.width &&
+    d4 === page.samplesPerPixel &&
+    (d4 === 1 || d4 === 3 || d4 === 4);
+  return pageIsFrame ? "THWC" : "CHWT";
 }
 
 /** Options for {@link detectSeries}. */
@@ -402,12 +427,12 @@ function fitsWhole(
 
 /**
  * The frame layout for a detected series: explicit metadata first, then
- * Python `TiffVideo.detect_format`'s heuristics on the series shape.
+ * Python `TiffVideo.detect_format`'s heuristics on the series shape and the
+ * first page.
  *
  * Differences from Python, where Python's answer cannot be right: a file
  * without metadata whose pages all share one shape is `THW`/`THWC` (each page
- * a frame) rather than Python's rank-3 guess (which would read a non-square
- * page stack as `HWT`), and ImageJ/OME hyperstacks with Z slices or several
+ * a frame) whatever its shape, and ImageJ/OME hyperstacks with Z slices or several
  * channels are `multi_page` (one plane per frame) where Python cannot read
  * them as video at all. An array that Python's guess makes `HWT` or `CHWT` but
  * that is too large to decode whole is `THW`/`THWC` too: one page per frame is
@@ -441,12 +466,12 @@ export function detectLayout(
   }
   switch (shape.length) {
     case 3: {
-      const f = detectRank3Format(shape);
+      const f = detectRank3Format(shape, page);
       if (f === "HWT" && !fitsWhole(f, series, page)) return stackLayout();
       return f === "single_frame" ? "multi_page" : f;
     }
     case 4: {
-      const f = detectRank4Format(shape);
+      const f = detectRank4Format(shape, page);
       return f === "CHWT" && !fitsWhole(f, series, page) ? stackLayout() : f;
     }
     default:

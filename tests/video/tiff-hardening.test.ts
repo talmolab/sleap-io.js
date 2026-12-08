@@ -132,8 +132,14 @@ describe("size limits checked from the header", () => {
   });
 
   /** `n` tiny Deflate pages whose tags claim `h` x `w`, with `description`. */
-  const claiming = (n: number, h: number, w: number, description?: string) => {
-    const pages = stack(n, 8, 8, "uint8", () => 1, { compression: 8 });
+  const claiming = (
+    n: number,
+    h: number,
+    w: number,
+    description?: string,
+    dtype: Dtype = "uint8",
+  ) => {
+    const pages = stack(n, 8, 8, dtype, () => 1, { compression: 8 });
     if (description) pages[0].description = description;
     const file = makeTiff(pages);
     const dv = new DataView(file.buffer, file.byteOffset);
@@ -161,13 +167,13 @@ describe("size limits checked from the header", () => {
 
   it("an array detected as HWT but too large is read one page per frame", async () => {
     const shaped = (n: number, h: number, w: number) =>
-      claiming(n, h, w, JSON.stringify({ shape: [n, h, w] }));
-    const small = await open(shaped(9, 160, 150)); // Python's guess
-    expect([small.format, ...small.shape]).toEqual(["HWT", 150, 9, 160, 1]);
+      claiming(n, h, w, JSON.stringify({ shape: [n, h, w] }), "float64");
+    const small = await open(shaped(100, 100, 270)); // square: HWT
+    expect([small.format, ...small.shape]).toEqual(["HWT", 270, 100, 100, 1]);
     small.close();
-    const large = shaped(9, 16000, 15000); // 2.16 GB as one array
+    const large = shaped(100, 100, 27000); // 2.16 GB as one array
     const be = await open(large);
-    expect([be.format, ...be.shape]).toEqual(["THW", 9, 16000, 15000, 1]);
+    expect([be.format, ...be.shape]).toEqual(["THW", 100, 100, 27000, 1]);
     expect(be.planeCoords(8)).toEqual({ t: 8, z: 0, c: 0 });
     be.close();
     await expect(open(large, { format: "HWT" })).rejects.toThrow(/whole array/);

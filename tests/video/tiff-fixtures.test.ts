@@ -104,11 +104,11 @@ describe("Python TiffVideo parity: fixtures", () => {
     mp.close();
   });
 
-  it("rank-3 / rank-4 heuristics match Python _detect_rank*_format", () => {
+  it("rank-3 / rank-4 heuristics on the shape alone", () => {
     expect(detectRank3Format([480, 640, 3])).toBe("single_frame");
     expect(detectRank3Format([10, 128, 128])).toBe("THW");
     expect(detectRank3Format([128, 128, 10])).toBe("HWT");
-    expect(detectRank3Format([480, 640, 10])).toBe("HWT");
+    expect(detectRank3Format([10, 480, 640])).toBe("THW");
     expect(detectRank4Format([3, 480, 640, 10])).toBe("CHWT");
     expect(detectRank4Format([10, 480, 640, 3])).toBe("THWC");
     expect(detectRank4Format([10, 480, 640, 10])).toBe("THWC");
@@ -126,19 +126,22 @@ describe("tifffile-written fixtures (gen_codec_fixtures.py)", () => {
     return { be, out };
   }
 
-  it("LZW + predictor 2, uint16 (5, 32, 48): Python heuristics say HWT", async () => {
-    const auto = await TiffVideoBackend.create(fx("codec_lzw_u16_pred2.tif"));
-    // Python: rank 3, d1 != d2 and d2 != d3 -> "HWT" (frames along the last axis).
-    expect(auto.format).toBe("HWT");
-    expect(auto.shape).toEqual([48, 5, 32, 1]);
+  it("LZW + predictor 2, uint16 (5, 32, 48)", async () => {
+    // Frames along the last axis, when asked for.
+    const hwt = await TiffVideoBackend.create(fx("codec_lzw_u16_pred2.tif"), {
+      format: "HWT",
+    });
+    expect(hwt.shape).toEqual([48, 5, 32, 1]);
     // HWT frame 7 = img[:, :, 7]
-    const f7 = (await auto.getRawFrame(7))!;
+    const f7 = (await hwt.getRawFrame(7))!;
     expect(f7.data[0]).toBe(7 * 7);
     // row 1, column 3 of frame 7 = img[1, 3, 7] (t=1, y=3, x=7)
     expect(f7.data[1 * 32 + 3]).toBe((1 * 1000 + 3 * 48 + 7 * 7) % 65536);
-    auto.close();
+    hwt.close();
 
-    const { be, out } = await frames("codec_lzw_u16_pred2.tif", "THW");
+    // Detected: each 32 x 48 page is a frame.
+    const { be, out } = await frames("codec_lzw_u16_pred2.tif");
+    expect(be.format).toBe("THW");
     expect(be.shape).toEqual([5, 32, 48, 1]);
     out.forEach((raw, t) => {
       expect(raw.dtype).toBe("uint16");

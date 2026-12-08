@@ -1,0 +1,196 @@
+/**
+ * Frame layout of tifffile arrays without axes metadata: decided by the shape
+ * and, where that does not say, by the first page. Python sleap-io has the same
+ * rules and the same cases.
+ */
+import { describe, it, expect } from "../bun-test";
+import { loadVideo } from "../../src/io/main";
+import type { TiffVideoBackend } from "../../src/video/tiff-video";
+import {
+  detectRank3Format,
+  detectRank4Format,
+} from "../../src/video/tiff/series";
+import { type PageSpec, fill, makeTiff } from "./tiff-writer";
+
+/** Value of element `i` of every array below. */
+const value = (i: number) => (i * 7) % 251;
+
+/**
+ * The array of `shape` (elements `value(0)`, `value(1)`, ... in C order) as
+ * tifffile writes it: `height` x `width` x `samples` pages, and its shape
+ * without axes as the description.
+ */
+function arrayFile(
+  shape: number[],
+  [height, width, samples = 1]: number[],
+): File {
+  const elems = height * width * samples;
+  const count = shape.reduce((a, b) => a * b, 1) / elems;
+  const pages: PageSpec[] = fill(count, (k) => ({
+    width,
+    height,
+    samples,
+    dtype: "uint8" as const,
+    photometric: samples === 3 || samples === 4 ? 2 : 1,
+    extraSamples:
+      samples === 4
+        ? [2]
+        : samples > 4
+          ? fill(samples - 1, () => 0)
+          : undefined,
+    data: fill(elems, (i) => value(k * elems + i)),
+  }));
+  pages[0].description = JSON.stringify({ shape });
+  return new File([makeTiff(pages).slice().buffer], "array.tif");
+}
+
+interface Case {
+  name: string;
+  shape: number[];
+  page: number[];
+  format: string;
+  /** `[frames, height, width, channels]` of the video. */
+  video: number[];
+  /** Array element at frame `t`, row `y`, column `x`, channel `c`. */
+  element: (t: number, y: number, x: number, c: number) => number;
+}
+
+const cases: Case[] = [
+  {
+    name: "non-square stack, one frame per page",
+    shape: [5, 32, 48],
+    page: [32, 48],
+    format: "THW",
+    video: [5, 32, 48, 1],
+    element: (t, y, x) => (t * 32 + y) * 48 + x,
+  },
+  {
+    name: "one non-square page with the frames as samples",
+    shape: [32, 48, 5],
+    page: [32, 48, 5],
+    format: "HWT",
+    video: [5, 32, 48, 1],
+    element: (t, y, x) => (y * 48 + x) * 5 + t,
+  },
+  {
+    name: "non-square, pages that are not frames",
+    shape: [4, 6, 9],
+    page: [24, 9],
+    format: "THW",
+    video: [4, 6, 9, 1],
+    element: (t, y, x) => (t * 6 + y) * 9 + x,
+  },
+  {
+    name: "square, time last",
+    shape: [64, 64, 10],
+    page: [64, 10],
+    format: "HWT",
+    video: [10, 64, 64, 1],
+    element: (t, y, x) => (y * 64 + x) * 10 + t,
+  },
+  {
+    name: "square, time first",
+    shape: [10, 64, 64],
+    page: [64, 64],
+    format: "THW",
+    video: [10, 64, 64, 1],
+    element: (t, y, x) => (t * 64 + y) * 64 + x,
+  },
+  {
+    name: "one RGB image",
+    shape: [32, 48, 3],
+    page: [32, 48, 3],
+    format: "multi_page",
+    video: [1, 32, 48, 3],
+    element: (_t, y, x, c) => (y * 48 + x) * 3 + c,
+  },
+  ...[1, 3, 5].map((frames) => ({
+    name: `${frames}-frame RGB stack`,
+    shape: [frames, 6, 8, 3],
+    page: [6, 8, 3],
+    format: "THWC",
+    video: [frames, 6, 8, 3],
+    element: (t: number, y: number, x: number, c: number) =>
+      ((t * 6 + y) * 8 + x) * 3 + c,
+  })),
+  {
+    name: "channels first, time last",
+    shape: [3, 6, 8, 7],
+    page: [8, 7],
+    format: "CHWT",
+    video: [7, 6, 8, 3],
+    element: (t, y, x, c) => ((c * 6 + y) * 8 + x) * 7 + t,
+  },
+  {
+    name: "channels first, time last as samples",
+    shape: [3, 6, 8, 5],
+    page: [6, 8, 5],
+    format: "CHWT",
+    video: [5, 6, 8, 3],
+    element: (t, y, x, c) => ((c * 6 + y) * 8 + x) * 5 + t,
+  },
+];
+
+describe("layout of an array without axes", () => {
+  for (const { name, shape, page, format, video, element } of cases) {
+    it(`(${shape.join(", ")}), ${name}: ${format}`, async () => {
+      const v = await loadVideo(arrayFile(shape, page));
+      expect((v.backend as TiffVideoBackend).format).toBe(format);
+      expect(v.shape as number[]).toEqual(video);
+      const [frames, h, w, c] = video;
+      for (const t of new Set([0, frames - 1])) {
+        const raw = (await v.getRawFrame(t))!;
+        expect(Array.from(raw.data)).toEqual(
+          fill(h * w * c, (i) => {
+            const p = Math.floor(i / c);
+            return value(element(t, Math.floor(p / w), p % w, i % c));
+          }),
+        );
+      }
+      v.close();
+    });
+  }
+
+  it("a 3-frame RGBA stack is not three channels", async () => {
+    const v = await loadVideo(arrayFile([3, 6, 8, 4], [6, 8, 4]));
+    expect((v.backend as TiffVideoBackend).format).toBe("THWC");
+    expect(v.shape as number[]).toEqual([3, 6, 8, 3]);
+    v.close();
+  });
+
+  it("an explicit tiffFormat wins", async () => {
+    const hwt = await loadVideo(arrayFile([5, 32, 48], [32, 48]), {
+      tiffFormat: "HWT",
+    });
+    expect(hwt.shape as number[]).toEqual([48, 5, 32, 1]);
+    hwt.close();
+    const chwt = await loadVideo(arrayFile([3, 6, 8, 3], [6, 8, 3]), {
+      tiffFormat: "CHWT",
+    });
+    expect(chwt.shape as number[]).toEqual([3, 6, 8, 3]);
+    expect((chwt.backend as TiffVideoBackend).format).toBe("CHWT");
+    chwt.close();
+  });
+});
+
+describe("detectRank3Format / detectRank4Format with a page", () => {
+  const page = (height: number, width: number, samplesPerPixel = 1) => ({
+    height,
+    width,
+    samplesPerPixel,
+  });
+  it("the page decides only where the shape does not", () => {
+    expect(detectRank3Format([5, 32, 48], page(32, 48))).toBe("THW");
+    expect(detectRank3Format([32, 48, 5], page(32, 48, 5))).toBe("HWT");
+    expect(detectRank3Format([32, 48, 5], page(7, 7))).toBe("THW");
+    expect(detectRank3Format([32, 48, 5])).toBe("THW");
+    expect(detectRank3Format([64, 64, 10], page(64, 10))).toBe("HWT");
+    expect(detectRank3Format([10, 64, 64], page(10, 64))).toBe("THW");
+    expect(detectRank3Format([32, 48, 3], page(48, 3))).toBe("single_frame");
+    expect(detectRank4Format([3, 6, 8, 3], page(6, 8, 3))).toBe("THWC");
+    expect(detectRank4Format([3, 6, 8, 1], page(6, 8, 1))).toBe("THWC");
+    expect(detectRank4Format([3, 6, 8, 7], page(6, 8, 7))).toBe("CHWT");
+    expect(detectRank4Format([3, 6, 8, 3], page(8, 3))).toBe("CHWT");
+    expect(detectRank4Format([3, 6, 8, 3])).toBe("CHWT");
+  });
+});
