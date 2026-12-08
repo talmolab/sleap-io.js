@@ -155,7 +155,30 @@ describe("layout of an array without axes", () => {
     const v = await loadVideo(arrayFile([3, 6, 8, 4], [6, 8, 4]));
     expect((v.backend as TiffVideoBackend).format).toBe("THWC");
     expect(v.shape as number[]).toEqual([3, 6, 8, 3]);
+    for (const t of [0, 2]) {
+      const rgba = fill(6 * 8 * 4, (i) => value(t * 6 * 8 * 4 + i));
+      const raw = (await v.getRawFrame(t))!;
+      expect([raw.height, raw.width, raw.channels]).toEqual([6, 8, 4]);
+      expect(Array.from(raw.data)).toEqual(rgba);
+      // Shown as opaque RGB.
+      const img = (await v.getFrame(t)) as ImageData;
+      expect(Array.from(img.data)).toEqual(
+        rgba.map((x, i) => (i % 4 === 3 ? 255 : x)),
+      );
+    }
     v.close();
+  });
+
+  it("a stack with as many frames as rows is HWT, unless told otherwise", async () => {
+    const hwt = await loadVideo(arrayFile([6, 6, 8], [6, 8]));
+    expect((hwt.backend as TiffVideoBackend).format).toBe("HWT");
+    expect(hwt.shape as number[]).toEqual([8, 6, 6, 1]);
+    hwt.close();
+    const thw = await loadVideo(arrayFile([6, 6, 8], [6, 8]), {
+      tiffFormat: "THW",
+    });
+    expect(thw.shape as number[]).toEqual([6, 6, 8, 1]);
+    thw.close();
   });
 
   it("an explicit tiffFormat wins", async () => {

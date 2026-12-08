@@ -92,6 +92,10 @@ export type LayoutPage = Pick<TiffPage, "height" | "width" | "samplesPerPixel">;
  * Layout of a rank-3 array without axes, as Python sleap-io decides it: by its
  * shape, and where that does not say, by which of its axes the first `page`
  * holds. Without a page (or one that fits neither way), time comes first.
+ *
+ * Equal first axes are taken for a square frame with time last before the page
+ * is looked at, so a stack with as many frames as rows is too: 480 frames of
+ * 480 x 640 are `HWT`, 640 frames of 480 x 480. The two cannot be told apart.
  */
 export function detectRank3Format(
   shape: number[],

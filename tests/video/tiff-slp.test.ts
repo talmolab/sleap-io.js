@@ -181,6 +181,49 @@ describe("TiffVideo SLP round trip", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("a saved THW layout survives where detection would say HWT", async () => {
+    const dir = tmpDir();
+    const tif = path.join(dir, "square.tif").replace(/\\/g, "/");
+    const out = path.join(dir, "thw.slp");
+    try {
+      // 6 frames of 6 x 8: as many frames as rows.
+      const pages = fill(6, (t) => ({
+        width: 8,
+        height: 6,
+        dtype: "uint8" as const,
+        data: fill(48, (i) => t * 40 + i),
+        description: t === 0 ? JSON.stringify({ shape: [6, 6, 8] }) : undefined,
+      }));
+      fs.writeFileSync(tif, makeTiff(pages));
+      const detected = await TiffVideoBackend.create(tif);
+      expect([detected.format, ...detected.shape]).toEqual(["HWT", 8, 6, 6, 1]);
+      detected.close();
+
+      const video = new Video({
+        filename: tif,
+        backend: await TiffVideoBackend.create(tif, { format: "THW" }),
+      });
+      await saveSlp(
+        new Labels({
+          skeletons: [new Skeleton({ name: "s", nodes: ["a"] })],
+          videos: [video],
+        }),
+        out,
+        { embed: false },
+      );
+      video.close();
+      expect((await videosJson(out))[0].backend.format).toBe("THW");
+      const back = await loadSlp(out);
+      const v = back.videos[0];
+      expect((v.backend as TiffVideoBackend).format).toBe("THW");
+      expect(v.shape).toEqual([6, 6, 8, 1]);
+      expect(Array.from((await v.getRawFrame(5))!.data)).toEqual(pages[5].data);
+      v.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
