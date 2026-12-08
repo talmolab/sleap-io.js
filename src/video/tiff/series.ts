@@ -6,7 +6,7 @@
 // `TiffVideo` (`multi_page`, `HWT`, `THW`, `THWC`, `CHWT`), so `.slp` files
 // round-trip with Python.
 
-import type { TiffFile, TiffPage } from "./tiff-file.js";
+import { type TiffFile, type TiffPage, pageDataBytes } from "./tiff-file.js";
 import {
   parseImageJDescription,
   parseOmeDescription,
@@ -106,8 +106,10 @@ export interface DetectSeriesOptions {
 
 /**
  * Detect the first image series of `file`. Metadata wins (OME-XML, then
- * ImageJ, then tifffile shaped JSON); a file without any is one series of the
- * leading pages that share page 0's dimensions.
+ * ImageJ, then tifffile shaped JSON), but never past the pages the file has: an
+ * OME/ImageJ series short of pages is read as a plain stack of those it has,
+ * and a shaped array short of pages is ignored. A file without metadata is one
+ * series of the leading pages that share page 0's dimensions.
  *
  * Side effect: for contiguous uncompressed series (ImageJ stacks, tifffile
  * series) the file switches to computed page offsets, so later page reads do
@@ -125,6 +127,17 @@ export async function detectSeries(
   const tailAxes = S > 1 ? "YXS" : "YX";
   const pageElems = H * W * S;
   const desc = p0.description;
+  const available = (start: number, want: number): Promise<number> =>
+    availablePages(file, p0, start, want, options.knownPageCount);
+  /** Axes of `n` pages that do not fill the ones the metadata describes. */
+  const plainStack = (n: number) => ({
+    shape: n > 1 ? [n, ...tail] : tail,
+    axes: (n > 1 ? "T" : "") + tailAxes,
+    sizeT: n,
+    sizeZ: 1,
+    sizeC: 1,
+    order: "TZC",
+  });
 
   const ome = parseOmeDescription(desc);
   if (ome && ome.sizeX === W && ome.sizeY === H) {
@@ -139,15 +152,13 @@ export async function detectSeries(
     const order = ome.dimensionOrder.slice(2).split("").reverse().join("");
     const lead = order.split("").filter((a) => sizes[a] > 1);
     const planes = sizes.Z * sizes.C * sizes.T;
-    if (planes > 1 && ome.firstIfd === 0) {
-      await tryContiguous(file, p0, planes);
-    }
+    const pages = await available(ome.firstIfd, planes);
     return {
       kind: "ome",
       shape: [...lead.map((a) => sizes[a]), ...tail],
       axes: lead.join("") + tailAxes,
       pageStart: ome.firstIfd,
-      pageCount: planes,
+      pageCount: pages,
       multiSeries: ome.imageCount > 1,
       sizeT: sizes.T,
       sizeZ: sizes.Z,
@@ -155,6 +166,7 @@ export async function detectSeries(
       order,
       samples: S,
       fps: ome.fps,
+      ...(pages < planes ? plainStack(pages) : {}),
     };
   }
 
@@ -167,7 +179,7 @@ export async function detectSeries(
       slices = 1;
       channels = 1;
     }
-    if (images > 1) await tryContiguous(file, p0, images);
+    const pages = await available(0, images);
     const dims: [string, number][] = (
       [
         ["T", frames],
@@ -180,7 +192,7 @@ export async function detectSeries(
       shape: [...dims.map(([, n]) => n), ...tail],
       axes: dims.map(([a]) => a).join("") + tailAxes,
       pageStart: 0,
-      pageCount: images,
+      pageCount: pages,
       multiSeries: false,
       sizeT: frames,
       sizeZ: slices,
@@ -188,6 +200,7 @@ export async function detectSeries(
       order: "TZC",
       samples: S,
       fps: ij.fps,
+      ...(pages < images ? plainStack(pages) : {}),
     };
   }
 
@@ -195,7 +208,12 @@ export async function detectSeries(
   if (shaped) {
     const total = prod(shaped.shape);
     const count = total / pageElems;
-    if (Number.isInteger(count) && count >= 1) {
+    // An array larger than the file's pages is not what the file holds.
+    if (
+      Number.isSafeInteger(count) &&
+      count >= 1 &&
+      (await available(0, count)) === count
+    ) {
       let shape = [...shaped.shape];
       let axes =
         shaped.axes && shaped.axes.length === shaped.shape.length
@@ -215,7 +233,6 @@ export async function detectSeries(
         shape = [...shape.slice(0, r - 3), H, W, S];
         axes = `${axes.slice(0, r - 3)}${axes.slice(r - 2)}${axes[r - 3]}`;
       }
-      if (count > 1) await tryContiguous(file, p0, count);
       // A one-page series followed by more pages: Python sees several series.
       const multiSeries = count === 1 && (await file.hasPage(1));
       return {
@@ -284,23 +301,55 @@ function axisSizes(
 }
 
 /**
+ * How many of the `want` pages that metadata promises from page `start` on the
+ * file really has: metadata can be wrong, or describe a file that was cut
+ * short or split over several.
+ *
+ * @param known Page count to trust without checking (a saved `.slp` shape).
+ */
+async function availablePages(
+  file: TiffFile,
+  p0: TiffPage,
+  start: number,
+  want: number,
+  known: number | undefined,
+): Promise<number> {
+  if (start === 0) {
+    if (want <= 1) return want;
+    const contiguous = await tryContiguous(file, p0, want);
+    if (contiguous > 0) return contiguous;
+  }
+  if (known !== undefined && want <= known) return want;
+  const have =
+    start === 0
+      ? await file.uniformRunLength()
+      : (await file.pageCount()) - start;
+  return Math.max(0, Math.min(want, have));
+}
+
+/**
  * Switch `file` to computed page offsets when the series is one contiguous
- * uncompressed block. With more than one IFD present, page 1's data offset
- * must confirm the layout first.
+ * uncompressed block. With more than one IFD present, the IFDs of pages 1 and
+ * `count - 1` must confirm the layout; with only one (as ImageJ writes large
+ * stacks), the pages are those the file has room for, up to `count`.
+ *
+ * @returns The number of computed pages, or 0 when the series is not one.
  */
 async function tryContiguous(
   file: TiffFile,
   p0: TiffPage,
   count: number,
-): Promise<void> {
-  if (p0.compression !== 1 || p0.tiled) return;
+): Promise<number> {
+  if (p0.compression !== 1 || p0.tiled) return 0;
+  let pages = count;
   if (await file.hasPage(1)) {
     const p1 = await file.page(1);
-    const pageBytes =
-      p0.width * p0.height * p0.samplesPerPixel * (p0.bitsPerSample / 8);
-    if (!p1 || p1.offsets[0] !== p0.offsets[0] + pageBytes) return;
+    if (p1?.offsets[0] !== p0.offsets[0] + pageDataBytes(p0)) return 0;
+    if (!(await file.listsContiguousPages(count))) return 0;
+  } else {
+    pages = Math.min(count, await file.contiguousCapacity());
   }
-  await file.setContiguousPages(count);
+  return (await file.setContiguousPages(pages)) ? pages : 0;
 }
 
 /**

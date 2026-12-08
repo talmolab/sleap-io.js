@@ -374,3 +374,101 @@ describe("truncated files", () => {
     be.close();
   });
 });
+
+describe("frame counts claimed by metadata", () => {
+  const ij = (n: number, rest = `frames=${n}`) =>
+    `ImageJ=1.54f\nimages=${n}\n${rest}\n`;
+  const ome = (sizes: string, ifd = 0) =>
+    `<?xml version="1.0"?><OME xmlns="x"><Image><Pixels DimensionOrder="XYCZT" ` +
+    `SizeX="6" SizeY="4" ${sizes}><TiffData IFD="${ifd}"/></Pixels></Image></OME>`;
+  const file = (
+    n: number,
+    description: string,
+    compression: number,
+    layout: "interleaved" | "table" | "singleIfd",
+  ) => {
+    const pages = stack(n, 4, 6, "uint8", (t, y, x) => t * 30 + y * 6 + x, {
+      compression,
+    });
+    pages[0].description = description;
+    return makeTiff(pages, { layout });
+  };
+
+  const claims: [string, string][] = [
+    ["ImageJ", ij(1000)],
+    ["ImageJ hyperstack", ij(1000, "channels=2\nslices=5\nframes=100")],
+    ["OME", ome('SizeC="2" SizeZ="1" SizeT="500"')],
+    ["tifffile shape", JSON.stringify({ shape: [1000, 4, 6] })],
+  ];
+  for (const [name, description] of claims) {
+    for (const [compression, layout] of [
+      [1, "interleaved"],
+      [1, "table"],
+      [8, "table"],
+    ] as const) {
+      it(`${name}: 1000 claimed, 5 in the file (compression ${compression}, ${layout})`, async () => {
+        const be = await open(file(5, description, compression, layout));
+        expect(be.shape).toEqual([5, 4, 6, 1]);
+        const { sizeT, sizeZ, sizeC } = be.series;
+        expect([sizeT, sizeZ, sizeC]).toEqual([5, 1, 1]);
+        expect((await be.getRawFrame(4))!.data[0]).toBe(120);
+        expect(await be.getRawFrame(5)).toBeNull();
+        be.close();
+      });
+    }
+  }
+
+  it("bytes after a contiguous stack are not counted as pages", async () => {
+    // 5 listed pages and room for more: only the listed ones are frames.
+    const bytes = file(5, ij(8), 1, "table");
+    const padded = new Uint8Array(bytes.length + 24 * 10);
+    padded.set(bytes);
+    const be = await open(padded);
+    expect(be.shape[0]).toBe(5);
+    be.close();
+  });
+
+  it("a cut-off ImageJ stack with one IFD has the frames that are left", async () => {
+    // Data is contiguous from the first strip; the IFD is moved ahead of it.
+    const data = Uint8Array.from(fill(24 * 5, (i) => i));
+    const head = new Uint8Array(400);
+    const src = makeTiff(
+      stack(1, 4, 6, "uint8", () => 0, { description: ij(1000) }),
+    );
+    head.set(src); // page 0's own data and IFD, then the stack
+    const bytes = new Uint8Array(400 + data.length + 10); // + part of a 6th
+    bytes.set(head);
+    bytes.set(data, 400);
+    const be = await open(setTag(bytes, 273, 400));
+    expect(be.shape).toEqual([5, 4, 6, 1]);
+    expect((await be.getRawFrame(4))!.data[0]).toBe(96);
+    be.close();
+  });
+
+  it("a series starting past the last page is a clear error", async () => {
+    const bytes = file(3, ome('SizeC="1" SizeZ="1" SizeT="3"', 50), 8, "table");
+    await expect(open(bytes)).rejects.toThrow(TiffFormatError);
+  });
+
+  it("correct counts are kept, without walking a contiguous stack's IFDs", async () => {
+    const n = 400;
+    const bytes = file(n, ij(n), 1, "table");
+    let read = 0;
+    const be = await TiffVideoBackend.create(
+      {
+        size: bytes.length,
+        readRange: async (offset: number, length: number) => {
+          read += length;
+          return bytes.slice(offset, offset + length);
+        },
+      },
+      { filename: "x.tif" },
+    );
+    expect(be.shape[0]).toBe(n);
+    expect(read).toBeLessThan(40_000); // the IFD table alone is larger
+    expect(Array.from((await be.getRawFrame(n - 1))!.data)).toEqual(
+      fill(24, (i) => ((n - 1) * 30 + i) % 256),
+    );
+    be.close();
+  });
+});

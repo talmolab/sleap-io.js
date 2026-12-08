@@ -278,6 +278,11 @@ function storedDtypeOf(
   );
 }
 
+/** Bytes of a page's samples as stored uncompressed. */
+export function pageDataBytes(p: TiffPage): number {
+  return p.width * p.height * p.samplesPerPixel * (p.bitsPerSample / 8);
+}
+
 /** Options for {@link TiffFile.open}. */
 export interface TiffOpenOptions {
   /** Name for error messages. */
@@ -630,22 +635,54 @@ export class TiffFile {
    * 0 is not a single contiguous uncompressed block or the file is too short.
    */
   async setContiguousPages(count: number): Promise<boolean> {
+    if (count < 1 || count > (await this.contiguousCapacity())) return false;
+    const p0 = (await this.page(0))!;
+    this.virtual = { pageBytes: pageDataBytes(p0), count };
+    return true;
+  }
+
+  /**
+   * How many pages the file has room for if they follow page 0's data
+   * back-to-back; 0 when page 0 is not one contiguous uncompressed block.
+   */
+  async contiguousCapacity(): Promise<number> {
     const p0 = await this.page(0);
-    if (!p0 || count < 1 || p0.compression !== 1 || p0.tiled) return false;
-    const bytesPer = p0.bitsPerSample / 8;
-    const pageBytes = p0.width * p0.height * p0.samplesPerPixel * bytesPer;
+    if (p0?.compression !== 1 || p0.tiled) return 0;
+    const pageBytes = pageDataBytes(p0);
     // Strips must be back-to-back and cover the page exactly.
     let pos = p0.offsets[0];
     let total = 0;
     for (let i = 0; i < p0.offsets.length; i++) {
-      if (p0.offsets[i] !== pos) return false;
+      if (p0.offsets[i] !== pos) return 0;
       pos += p0.byteCounts[i];
       total += p0.byteCounts[i];
     }
-    if (total !== pageBytes) return false;
-    if (p0.offsets[0] + count * pageBytes > this.size) return false;
-    this.virtual = { pageBytes, count };
-    return true;
+    if (total !== pageBytes) return 0;
+    return Math.max(0, Math.floor((this.size - p0.offsets[0]) / pageBytes));
+  }
+
+  /**
+   * Whether the file lists pages `0..count-1` with contiguous data, checked
+   * without walking to the last one: IFDs of such a series are evenly spaced
+   * after page 0's, so the last one's place is predicted, and it must point at
+   * the last page's data.
+   */
+  async listsContiguousPages(count: number): Promise<boolean> {
+    const p0 = await this.page(0);
+    const ifd1 = await this.ifdOffset(1);
+    if (!p0 || ifd1 === null) return false;
+    const ifd2 = count > 2 ? await this.ifdOffset(2) : ifd1;
+    if (ifd2 === null) return false;
+    try {
+      const at = ifd1 + (count - 2) * (ifd2 - ifd1);
+      const ifd = await this.parseIfd(at);
+      if (this.signature(ifd) !== this.page0Signature) return false;
+      const offsets = await this.numbers(ifd, TAG.StripOffsets);
+      const want = p0.offsets[0] + (count - 1) * pageDataBytes(p0);
+      return offsets?.[0] === want;
+    } catch {
+      return false;
+    }
   }
 
   /** Whether {@link setContiguousPages} is in effect. */
