@@ -14,7 +14,8 @@
 // / float sequences).
 //
 // Instead of paths + a reader, `files` (`File[]`/`Blob[]`, e.g. a dropped list
-// in a browser) can be given; frame i is then read from `files[i]`.
+// in a browser) can be given; the images among them, sorted by name, are then
+// the frames.
 
 import type {
   GetFrameOptions,
@@ -37,6 +38,68 @@ import {
   rawToRgba,
 } from "./raw-frame.js";
 
+/**
+ * Image-sequence frame extensions (parity with Python `ImageVideo.EXTS`): one
+ * image per frame. PNG/JPEG/BMP decode in both a browser (`createImageBitmap`)
+ * and Node (`skia-canvas`); TIFF decodes everywhere with the built-in TIFF
+ * reader.
+ */
+export const IMAGE_EXTENSIONS = ["png", "jpg", "jpeg", "tif", "tiff", "bmp"];
+
+/**
+ * Order of the frames of a `File[]` image sequence: by file name with numbers
+ * compared as numbers (`"natural"`: `img2.png` before `img10.png`), or as
+ * given (`"given"`).
+ */
+export type ImageFileOrder = "natural" | "given";
+
+/** `"en"` so that the order does not depend on the user's locale. */
+const naturalOrder = new Intl.Collator("en", {
+  numeric: true,
+  sensitivity: "base",
+});
+
+/**
+ * The image files among `files`, as the frames of an image sequence. A browser
+ * hands over picked or dropped files in arbitrary order, along with any others
+ * in the folder, so files without an image extension ({@link IMAGE_EXTENSIONS})
+ * and hidden files are dropped, and the rest sorted by name (by path within the
+ * picked folder, when there is one). A list with nameless `Blob`s is returned
+ * as it is: there is nothing to go by.
+ *
+ * @throws If there are files but none is an image.
+ */
+export function selectImageFiles(
+  files: Blob[],
+  order: ImageFileOrder = "natural",
+): Blob[] {
+  const named = files as File[];
+  if (!named.every((f) => f.name)) return [...files];
+  const images = named.filter(({ name }) => {
+    const dot = name.lastIndexOf(".");
+    return (
+      dot > 0 &&
+      !name.startsWith(".") &&
+      IMAGE_EXTENSIONS.includes(name.slice(dot + 1).toLowerCase())
+    );
+  });
+  if (files.length > 0 && images.length === 0) {
+    throw new Error(
+      `None of the ${files.length} files is an image ` +
+        `(${IMAGE_EXTENSIONS.map((e) => `.${e}`).join(", ")}).`,
+    );
+  }
+  if (order === "given") return images;
+  return images
+    .map((file) => ({ file, key: file.webkitRelativePath || file.name }))
+    .sort(
+      (a, b) =>
+        naturalOrder.compare(a.key, b.key) ||
+        (a.key < b.key ? -1 : a.key > b.key ? 1 : 0),
+    )
+    .map(({ file }) => file);
+}
+
 export interface ImageVideoOptions {
   /**
    * Image paths, one per frame (used as names when `files` is given; defaults
@@ -44,10 +107,14 @@ export interface ImageVideoOptions {
    */
   filename?: string[];
   /**
-   * The image files themselves, one per frame (`File[]` / `Blob[]`). When
-   * given, frame i is read from `files[i]` and no reader is needed.
+   * The image files themselves (`File[]` / `Blob[]`), so that no reader is
+   * needed. Alone, they are filtered to images and sorted by name (see
+   * {@link selectImageFiles} and `fileOrder`); with `filename`, frame i is
+   * `files[i]`, as given.
    */
   files?: Blob[];
+  /** Order of `files` given without `filename` (default `"natural"`). */
+  fileOrder?: ImageFileOrder;
   /** Byte reader; defaults to the globally-injected reader (`image-source`). */
   reader?: ImageBytesReader;
   /**
@@ -172,7 +239,10 @@ export class ImageVideoBackend implements VideoBackend {
    * (`read_test_frame` -> `_read_frame(0)`; index 0, not "first available").
    */
   static async create(opts: ImageVideoOptions): Promise<ImageVideoBackend> {
-    const files = opts.files ?? null;
+    const files =
+      opts.files && !opts.filename
+        ? selectImageFiles(opts.files, opts.fileOrder)
+        : (opts.files ?? null);
     const reader = files ? null : (opts.reader ?? getImageBytesReader());
     if (!files && !reader) {
       throw new Error(
