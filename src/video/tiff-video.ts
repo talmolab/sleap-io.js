@@ -523,6 +523,11 @@ export class TiffVideoBackend implements VideoBackend {
     return img;
   }
 
+  /**
+   * Frame `frameIndex` in native units (palette images as 8-bit RGB). `null`
+   * past the last frame or when aborted. The returned pixels are a copy that
+   * the caller owns and may modify.
+   */
   async getRawFrame(
     frameIndex: number,
     opts?: GetRawFrameOptions,
@@ -534,8 +539,10 @@ export class TiffVideoBackend implements VideoBackend {
     if (opts?.prefetch === true) this.triggerPrefetch(frameIndex);
     // Shared decode: the signal is checked once it settles (see getFrame).
     const raw = await this.readRaw(frameIndex);
-    if (opts?.signal?.aborted || this.closed) return null;
-    return raw;
+    if (!raw || opts?.signal?.aborted || this.closed) return null;
+    // A copy: the decoded frame stays in the cache, shared with getFrame, the
+    // automatic display range and other callers.
+    return { ...raw, data: raw.data.slice() };
   }
 
   /** Cheap liveness probe: resolves page 0's tags (no pixel decode). */

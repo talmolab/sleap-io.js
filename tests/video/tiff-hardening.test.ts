@@ -150,3 +150,27 @@ describe("size limits checked from the header", () => {
     thw.close();
   });
 });
+
+describe("getRawFrame ownership", () => {
+  it("each call returns its own copy; changing it changes nothing else", async () => {
+    const be = await open(
+      makeTiff(stack(3, 2, 2, "uint16", (t, y, x) => 100 * (t + 1) + y + x)),
+    );
+    const [a, shared] = await Promise.all([
+      be.getRawFrame(0),
+      be.getRawFrame(0),
+    ]);
+    const want = [100, 101, 101, 102];
+    a!.data.fill(9999);
+    expect(Array.from(shared!.data)).toEqual(want);
+    expect(Array.from((await be.getRawFrame(0))!.data)).toEqual(want);
+    // The displayed frame and the automatic range come from the file's pixels.
+    expect(await be.getDisplayRange()).toEqual([100, 302]);
+    expect(((await be.getFrame(0)) as ImageData).data[0]).toBe(0);
+    // A frame the caller holds is not changed by reading another.
+    const held = (await be.getRawFrame(1))!;
+    await be.getRawFrame(2);
+    expect(Array.from(held.data)).toEqual([200, 201, 201, 202]);
+    be.close();
+  });
+});
