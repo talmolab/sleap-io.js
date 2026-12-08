@@ -131,25 +131,59 @@ describe("size limits checked from the header", () => {
     be.close();
   });
 
-  it("an HWT array too large to decode whole is refused at open", async () => {
-    const pages = stack(9, 8, 8, "uint8", () => 1, { compression: 8 });
-    // 9 pages claiming 16000 x 16000 (2.3 GB as one array).
+  /** `n` tiny Deflate pages whose tags claim `h` x `w`, with `description`. */
+  const claiming = (n: number, h: number, w: number, description?: string) => {
+    const pages = stack(n, 8, 8, "uint8", () => 1, { compression: 8 });
+    if (description) pages[0].description = description;
     const file = makeTiff(pages);
     const dv = new DataView(file.buffer, file.byteOffset);
     for (let ifd = dv.getUint32(4, true); ifd; ) {
-      const n = dv.getUint16(ifd, true);
-      for (let i = 0; i < n; i++) {
+      const entries = dv.getUint16(ifd, true);
+      for (let i = 0; i < entries; i++) {
         const p = ifd + 2 + i * 12;
-        if ([256, 257, 278].includes(dv.getUint16(p, true))) {
-          dv.setUint32(p + 8, 16000, true);
-        }
+        const tag = dv.getUint16(p, true);
+        if (tag === 256) dv.setUint32(p + 8, w, true);
+        if (tag === 257 || tag === 278) dv.setUint32(p + 8, h, true);
       }
-      ifd = dv.getUint32(ifd + 2 + n * 12, true);
+      ifd = dv.getUint32(ifd + 2 + entries * 12, true);
     }
+    return file;
+  };
+
+  it("an HWT array too large to decode whole is refused when asked for", async () => {
+    // 2.3 GB as one array.
+    const file = claiming(9, 16000, 16000);
     await expect(open(file, { format: "HWT" })).rejects.toThrow(/whole array/);
     const thw = await open(file); // one page per frame needs no whole array
     expect(thw.shape).toEqual([9, 16000, 16000, 1]);
     thw.close();
+  });
+
+  it("an array detected as HWT but too large is read one page per frame", async () => {
+    const shaped = (n: number, h: number, w: number) =>
+      claiming(n, h, w, JSON.stringify({ shape: [n, h, w] }));
+    const small = await open(shaped(9, 160, 150)); // Python's guess
+    expect([small.format, ...small.shape]).toEqual(["HWT", 150, 9, 160, 1]);
+    small.close();
+    const large = shaped(9, 16000, 15000); // 2.16 GB as one array
+    const be = await open(large);
+    expect([be.format, ...be.shape]).toEqual(["THW", 9, 16000, 15000, 1]);
+    expect(be.planeCoords(8)).toEqual({ t: 8, z: 0, c: 0 });
+    be.close();
+    await expect(open(large, { format: "HWT" })).rejects.toThrow(/whole array/);
+  });
+
+  it("an array detected as CHWT but too large is read one page per frame", async () => {
+    const file = claiming(
+      9,
+      16000,
+      15000,
+      JSON.stringify({ shape: [3, 3, 16000, 15000] }),
+    );
+    const be = await open(file);
+    expect([be.format, ...be.shape]).toEqual(["THW", 9, 16000, 15000, 1]);
+    be.close();
+    await expect(open(file, { format: "CHWT" })).rejects.toThrow(/whole array/);
   });
 });
 

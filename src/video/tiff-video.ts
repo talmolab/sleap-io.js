@@ -41,6 +41,7 @@ import {
   MAX_PAGE_BYTES,
   TiffFile,
   type TiffPage,
+  decodedSampleBytes,
 } from "./tiff/tiff-file.js";
 import {
   decodedPageToRaw,
@@ -260,13 +261,13 @@ export class TiffVideoBackend implements VideoBackend {
       knownPageCount: trustedFrames,
       format: options.format,
     });
-    const format = options.format ?? detectLayout(series);
     const page0 = await file.page(series.pageStart, true);
     if (!page0) {
       throw new TiffFormatError(
         `"${filename}" has no page ${series.pageStart} (first series plane).`,
       );
     }
+    const format = options.format ?? detectLayout(series, page0);
     const S = page0.samplesPerPixel;
     const pageChannels = page0.photometric === 3 ? 3 : S;
     const pageElems = page0.width * page0.height * S;
@@ -355,7 +356,8 @@ export class TiffVideoBackend implements VideoBackend {
       dims = { ...dims, channels: 3 };
     }
     // Bound what one read allocates: a frame, or (HWT / CHWT) the whole array.
-    const sampleBytes = page0.dtype === "float32" ? 4 : page0.bitsPerSample / 8;
+    // (A detected layout is never HWT / CHWT past the limits; see detectLayout.)
+    const sampleBytes = decodedSampleBytes(page0);
     const frameBytes =
       dims.height * dims.width * Math.max(4, dims.channels * sampleBytes);
     if (frameBytes > MAX_PAGE_BYTES) {

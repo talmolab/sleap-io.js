@@ -278,6 +278,11 @@ function storedDtypeOf(
   );
 }
 
+/** Bytes of one decoded sample (16-bit floats are widened to 32). */
+export function decodedSampleBytes(p: TiffPage): number {
+  return p.dtype === "float32" ? 4 : p.bitsPerSample / 8;
+}
+
 /** Bytes of a page's samples as stored uncompressed. */
 export function pageDataBytes(p: TiffPage): number {
   return p.width * p.height * p.samplesPerPixel * (p.bitsPerSample / 8);

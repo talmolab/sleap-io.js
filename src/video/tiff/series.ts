@@ -6,7 +6,14 @@
 // `TiffVideo` (`multi_page`, `HWT`, `THW`, `THWC`, `CHWT`), which a `.slp` file
 // stores.
 
-import { type TiffFile, type TiffPage, pageDataBytes } from "./tiff-file.js";
+import {
+  MAX_ARRAY_BYTES,
+  MAX_PAGE_BYTES,
+  type TiffFile,
+  type TiffPage,
+  decodedSampleBytes,
+  pageDataBytes,
+} from "./tiff-file.js";
 import {
   parseImageJDescription,
   parseOmeDescription,
@@ -254,7 +261,7 @@ export async function detectSeries(
         ...axisSizes(axes, shape),
         samples: S,
       };
-      const format = options.format ?? detectLayout(series);
+      const format = options.format ?? detectLayout(series, p0);
       // An array larger than the file's pages is not what the file holds.
       if ((await available(0, count, format)) === count) return series;
     }
@@ -377,6 +384,23 @@ async function tryContiguous(
 }
 
 /**
+ * Whether frames of a time-last `layout` can be read, which takes decoding the
+ * whole series array.
+ */
+function fitsWhole(
+  layout: "HWT" | "CHWT",
+  { shape }: TiffSeriesInfo,
+  page: TiffPage,
+): boolean {
+  const bytes = decodedSampleBytes(page);
+  const [c, h, w] = layout === "HWT" ? [1, ...shape] : shape;
+  return (
+    prod(shape) * bytes <= MAX_ARRAY_BYTES &&
+    h * w * Math.max(4, c * bytes) <= MAX_PAGE_BYTES
+  );
+}
+
+/**
  * The frame layout for a detected series: explicit metadata first, then
  * Python `TiffVideo.detect_format`'s heuristics on the series shape.
  *
@@ -385,9 +409,16 @@ async function tryContiguous(
  * a frame) rather than Python's rank-3 guess (which would read a non-square
  * page stack as `HWT`), and ImageJ/OME hyperstacks with Z slices or several
  * channels are `multi_page` (one plane per frame) where Python cannot read
- * them as video at all.
+ * them as video at all. An array that Python's guess makes `HWT` or `CHWT` but
+ * that is too large to decode whole is `THW`/`THWC` too: one page per frame is
+ * the only way to read it, and the likelier meaning of one that large.
+ *
+ * @param page The series' first page.
  */
-export function detectLayout(series: TiffSeriesInfo): TiffLayout {
+export function detectLayout(
+  series: TiffSeriesInfo,
+  page: TiffPage,
+): TiffLayout {
   if (series.multiSeries) return "multi_page";
   const { kind, shape, samples, pageCount } = series;
   const stackLayout = (): TiffLayout =>
@@ -411,10 +442,13 @@ export function detectLayout(series: TiffSeriesInfo): TiffLayout {
   switch (shape.length) {
     case 3: {
       const f = detectRank3Format(shape);
+      if (f === "HWT" && !fitsWhole(f, series, page)) return stackLayout();
       return f === "single_frame" ? "multi_page" : f;
     }
-    case 4:
-      return detectRank4Format(shape);
+    case 4: {
+      const f = detectRank4Format(shape);
+      return f === "CHWT" && !fitsWhole(f, series, page) ? stackLayout() : f;
+    }
     default:
       // Rank 2 is a single frame; rank >= 5 (Python cannot read it) is read
       // one page per frame.

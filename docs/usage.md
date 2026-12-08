@@ -143,8 +143,9 @@ check them if you move such labels between the two.
 
 Files that are not what they say fail with a `TiffFormatError` instead of wrong
 pixels or runaway memory: compressed data that expands past its strip, a page
-over 1 GiB (decoded, or as the RGBA image it is shown as), an `HWT`/`CHWT` array
-over 2 GiB, a palette image without a ColorMap. In a truncated file, the frames
+over 1 GiB (decoded, or as the RGBA image it is shown as), an array over 2 GiB
+opened as `HWT`/`CHWT` explicitly (when detected, it is read one page per frame
+instead), a palette image without a ColorMap. In a truncated file, the frames
 whose pixels are missing fail and the others still read.
 
 A URL whose server does not support range requests, or does not let the page
