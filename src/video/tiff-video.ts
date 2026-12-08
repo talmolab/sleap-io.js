@@ -42,14 +42,18 @@ import {
   TiffFile,
   type TiffPage,
 } from "./tiff/tiff-file.js";
-import { decodedPageToRaw, displayHints } from "./tiff/decode-image.js";
+import {
+  decodedPageToRaw,
+  displayHints,
+  expandPalette,
+} from "./tiff/decode-image.js";
 import {
   type TiffLayout,
   type TiffSeriesInfo,
   detectLayout,
   detectSeries,
 } from "./tiff/series.js";
-import { TiffFormatError } from "./errors.js";
+import { TiffFormatError, UnsupportedTiffError } from "./errors.js";
 import { isUrl, resolveUrl } from "../io/remote.js";
 
 export type { TiffLayout, TiffSeriesInfo } from "./tiff/series.js";
@@ -334,6 +338,17 @@ export class TiffVideoBackend implements VideoBackend {
       default:
         throw new TiffFormatError(`Unknown TIFF video format "${format}".`);
     }
+    // Frames cut out of the series array hold palette indices, which become
+    // RGB like those of a whole page (which `dims` already counts as 3).
+    if (frameSource.kind !== "page" && page0.photometric === 3) {
+      if (dims.channels !== 1) {
+        throw new UnsupportedTiffError(
+          "layout",
+          `palette color with ${dims.channels} channels (format "${format}")`,
+        );
+      }
+      dims = { ...dims, channels: 3 };
+    }
     // Bound what one read allocates: a frame, or (HWT / CHWT) the whole array.
     const sampleBytes = page0.dtype === "float32" ? 4 : page0.bitsPerSample / 8;
     const frameBytes =
@@ -361,7 +376,6 @@ export class TiffVideoBackend implements VideoBackend {
       series.sizeC = 1;
       series.order = "TZC";
     }
-    const pagePhotometric = page0.photometric;
     const hints = displayHints(page0, {
       channels: dims.channels,
     } as RawPixelFrame);
@@ -377,7 +391,7 @@ export class TiffVideoBackend implements VideoBackend {
       frameDims: dims,
       frameSource,
       rgb,
-      invert: frameSource.kind === "page" && pagePhotometric === 0,
+      invert: page0.photometric === 0,
       fps: options.fps ?? series.fps,
       options,
     });
@@ -622,7 +636,9 @@ export class TiffVideoBackend implements VideoBackend {
   }
 
   private async assemble(i: number): Promise<RawPixelFrame | null> {
-    const { height, width, channels } = this.frameDims;
+    const { height, width } = this.frameDims;
+    // Values per pixel as stored (a palette image stores one index).
+    const channels = this.page0.photometric === 3 ? 1 : this.frameDims.channels;
     const src = this.frameSource;
     if (src.kind === "page") {
       const index = this.series.pageStart + i;
@@ -664,7 +680,7 @@ export class TiffVideoBackend implements VideoBackend {
           from - start,
         );
       }
-      return makeRawFrame(out, width, height, channels, this.page0.dtype);
+      return this.arrayFrame(out);
     }
     // gather: HWT / CHWT
     const full = await this.getFullArray();
@@ -681,7 +697,24 @@ export class TiffVideoBackend implements VideoBackend {
         }
       }
     }
-    return makeRawFrame(out, width, height, channels, this.page0.dtype);
+    return this.arrayFrame(out);
+  }
+
+  /** A frame cut out of the series array (slab / gather) as a raw frame. */
+  private arrayFrame(data: PixelTypedArray): RawPixelFrame {
+    const { height, width, channels } = this.frameDims;
+    const { colormap, photometric, bitsPerSample, dtype } = this.page0;
+    if (photometric === 3 && colormap) {
+      const rgb = expandPalette(
+        data,
+        width * height,
+        1,
+        colormap,
+        bitsPerSample,
+      );
+      return makeRawFrame(rgb, width, height, 3, "uint8");
+    }
+    return makeRawFrame(data, width, height, channels, dtype);
   }
 
   /** Decode the whole series once (HWT/CHWT); kept when within budget. */

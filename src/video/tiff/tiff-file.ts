@@ -856,6 +856,7 @@ export class TiffFile {
     const offsets =
       (await this.numbers(ifd, tiled ? TAG.TileOffsets : TAG.StripOffsets)) ??
       [];
+    // Checked against the file size when the page is read (see dataRanges).
     let byteCounts = await this.numbers(
       ifd,
       tiled ? TAG.TileByteCounts : TAG.StripByteCounts,
@@ -920,6 +921,15 @@ export class TiffFile {
         `(palette images must be 8- or 16-bit) in page ${index}`,
       );
     }
+    const paletteSize = 3 * 2 ** bits;
+    if (colormap && colormap.length < paletteSize) {
+      throw new TiffFormatError(
+        `"${this.name}" page ${index} is a palette image, but ` +
+          (colormap.length === 0
+            ? "it has no ColorMap."
+            : `its ColorMap has ${colormap.length} of ${paletteSize} values.`),
+      );
+    }
     if (photometric === 2 && spp < 3) {
       throw new UnsupportedTiffError(
         "layout",
@@ -960,12 +970,6 @@ export class TiffFile {
         return rows * width * perPixel;
       });
     }
-    // Byte counts running past the end of the file (corrupt or hostile) are
-    // clamped to it, so a bogus count never turns into a huge read.
-    byteCounts = byteCounts.map((count, i) => {
-      const at = offsets[i] ?? this.size;
-      return at >= this.size ? 0 : Math.max(0, Math.min(count, this.size - at));
-    });
     // Sanity-check the sizes before anything allocates pixel buffers.
     const decodedPer = stored === "float16" ? 4 : bits / 8;
     const pageBytes = width * height * Math.max(4, spp * decodedPer);
@@ -1109,26 +1113,13 @@ export class TiffFile {
       );
     }
     // Refuse strips/tiles that cannot hold the pixels they claim before
-    // allocating those pixels.
-    const chunkBytes = (j: number): number =>
-      (page.tiled ? chunkH : Math.min(chunkH, H - j * chunkH)) *
-      chunkW *
-      spc *
-      bytesPer;
-    if (page.compression !== 1) {
-      for (let ci = 0; ci < total; ci++) {
-        const count = page.byteCounts[ci];
-        const want = chunkBytes(Math.floor((ci % perPlane) / across));
-        if (count > 0 && want > maxDecodedBytes(page.compression, count)) {
-          throw new TiffFormatError(
-            `"${this.name}" page ${page.index}: strip or tile ${ci} has ` +
-              `${count} compressed bytes, too few for the ${want} bytes of ` +
-              "pixels it should hold: the file is corrupt or truncated.",
-          );
-        }
-      }
-    }
-    const chunks = await this.readChunks(page, total, signal);
+    // reading them or allocating those pixels.
+    const counts = this.dataRanges(page, total, (ci) => {
+      const row = Math.floor((ci % perPlane) / across);
+      const rows = page.tiled ? chunkH : Math.min(chunkH, H - row * chunkH);
+      return rows * chunkW * spc * bytesPer;
+    });
+    const chunks = await this.readChunks(page, counts, signal);
     if (!chunks) return null;
 
     const out = allocPixels(page.dtype, W * H * S);
@@ -1200,12 +1191,56 @@ export class TiffFile {
     return { data: out, width: W, height: H, samples: S, dtype: page.dtype };
   }
 
-  /** Read the compressed bytes of every strip/tile, merging adjacent ones. */
-  private async readChunks(
+  /**
+   * Bytes to read for each of a page's `total` strips/tiles (0 for one stored
+   * without data), after checking that they lie inside the file and can hold
+   * the `expected(i)` bytes of pixels they should.
+   */
+  private dataRanges(
     page: TiffPage,
     total: number,
+    expected: (i: number) => number,
+  ): number[] {
+    const counts: number[] = new Array(total);
+    for (let i = 0; i < total; i++) {
+      let count = page.byteCounts[i];
+      const at = page.offsets[i];
+      const want = expected(i);
+      if (count === 0) {
+        counts[i] = 0;
+        continue;
+      }
+      // Never read more than the pixels need, whatever the count says.
+      if (page.compression === 1) count = Math.min(count, want);
+      if (!(count > 0 && at >= 0 && at + count <= this.size)) {
+        throw new TiffFormatError(
+          `"${this.name}" is truncated or corrupt: page ${page.index}'s ` +
+            `pixels (${count} bytes at ${at}) run past the end of the file ` +
+            `(${this.size} bytes).`,
+        );
+      }
+      if (
+        page.compression !== 1 &&
+        want > maxDecodedBytes(page.compression, count)
+      ) {
+        throw new TiffFormatError(
+          `"${this.name}" page ${page.index}: strip or tile ${i} has ` +
+            `${count} compressed bytes, too few for the ${want} bytes of ` +
+            "pixels it should hold: the file is corrupt or truncated.",
+        );
+      }
+      counts[i] = count;
+    }
+    return counts;
+  }
+
+  /** Read the stored bytes of every strip/tile, merging adjacent ones. */
+  private async readChunks(
+    page: TiffPage,
+    counts: number[],
     signal?: AbortSignal,
   ): Promise<Uint8Array[] | null> {
+    const total = counts.length;
     const order = Array.from({ length: total }, (_, i) => i).sort(
       (a, b) => page.offsets[a] - page.offsets[b],
     );
@@ -1216,21 +1251,27 @@ export class TiffFile {
       if (signal?.aborted) return null;
       const startIdx = order[i];
       const start = page.offsets[startIdx];
-      let end = start + page.byteCounts[startIdx];
+      let end = start + counts[startIdx];
       let j = i + 1;
       while (j < order.length) {
         const k = order[j];
         const o = page.offsets[k];
-        const e = o + page.byteCounts[k];
+        const e = o + counts[k];
         if (o > end || e - start > MAX_SPAN) break;
         end = Math.max(end, e);
         j++;
       }
       const span =
         end > start ? await this.source.read(start, end - start) : null;
+      if (span && span.length < end - start) {
+        throw new TiffFormatError(
+          `"${this.name}" is truncated: page ${page.index}'s pixels end ` +
+            `after ${span.length} of ${end - start} bytes at ${start}.`,
+        );
+      }
       for (let m = i; m < j; m++) {
         const k = order[m];
-        const count = page.byteCounts[k];
+        const count = counts[k];
         if (!span || count === 0) {
           out[k] = new Uint8Array(0);
           continue;

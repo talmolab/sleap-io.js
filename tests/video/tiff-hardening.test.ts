@@ -243,3 +243,134 @@ describe("automatic display range with unreadable frames", () => {
     be.close();
   });
 });
+
+describe("palette images without a usable ColorMap", () => {
+  for (const [name, colormap] of [
+    ["no ColorMap", undefined],
+    ["a short ColorMap", fill(30, (i) => i)],
+  ] as const) {
+    it(`${name} is a TiffFormatError, not a black image`, async () => {
+      const bytes = makeTiff(
+        stack(1, 2, 2, "uint8", (_t, y, x) => y + x, {
+          photometric: 3,
+          colormap: colormap as number[] | undefined,
+        }),
+      );
+      const err = await open(bytes).catch((e) => e);
+      expect(err).toBeInstanceOf(TiffFormatError);
+      expect(err.message).toMatch(/ColorMap/);
+    });
+  }
+});
+
+describe("MinIsWhite and palette frames cut out of the series array", () => {
+  // Two pages of 4 x 6; as an array of shape (4, 2, 6) ("slab": frame t is
+  // two rows of a page) or (2, 4, 6) read as HWT ("gather": frame t is one
+  // column of every page).
+  const value = (p: number, y: number, x: number) => p * 100 + y * 10 + x;
+  const file = (shape: number[], extra: Partial<PageSpec>) => {
+    const pages = stack(2, 4, 6, "uint8", value, extra);
+    pages[0].description = JSON.stringify({ shape });
+    return makeTiff(pages);
+  };
+  const cmap = [
+    ...fill(256, (i) => i * 257),
+    ...fill(256, (i) => (255 - i) * 257),
+    ...fill(256, (i) => ((i * 3) % 256) * 257),
+  ];
+  const cases = [
+    {
+      kind: "slab",
+      format: "THW" as const,
+      shape: [4, 2, 6],
+      dims: [4, 2, 6],
+      frame: 3, // rows 2-3 of page 1
+      want: fill(12, (i) => value(1, 2 + Math.floor(i / 6), i % 6)),
+    },
+    {
+      kind: "gather",
+      format: "HWT" as const,
+      shape: [2, 4, 6],
+      dims: [6, 2, 4],
+      frame: 5, // column 5 of every page
+      want: fill(8, (i) => value(Math.floor(i / 4), i % 4, 5)),
+    },
+  ];
+  for (const { kind, format, shape, dims, frame, want } of cases) {
+    it(`${kind}: MinIsWhite is shown inverted, raw values as stored`, async () => {
+      const be = await open(file(shape, { photometric: 0 }), { format });
+      expect(be.shape).toEqual([...dims, 1] as typeof be.shape);
+      expect(Array.from((await be.getRawFrame(frame))!.data)).toEqual(want);
+      const img = (await be.getFrame(frame)) as ImageData;
+      expect(want.map((_, p) => img.data[p * 4])).toEqual(
+        want.map((v) => 255 - v),
+      );
+      be.close();
+    });
+
+    it(`${kind}: palette indices become RGB`, async () => {
+      const be = await open(file(shape, { photometric: 3, colormap: cmap }), {
+        format,
+      });
+      expect(be.shape).toEqual([...dims, 3] as typeof be.shape);
+      expect(be.rawChannels).toBe(3);
+      const raw = (await be.getRawFrame(frame))!;
+      const rgb = want.flatMap((v) => [v, 255 - v, (v * 3) % 256]);
+      expect([raw.dtype, raw.channels]).toEqual(["uint8", 3]);
+      expect(Array.from(raw.data)).toEqual(rgb);
+      const img = (await be.getFrame(frame)) as ImageData;
+      expect(Array.from(img.data.filter((_, i) => i % 4 < 3))).toEqual(rgb);
+      be.close();
+    });
+  }
+});
+
+describe("truncated files", () => {
+  for (const compression of [1, 8]) {
+    it(`pixels past the end are an error, other frames still read (compression ${compression})`, async () => {
+      const pages = stack(3, 8, 8, "uint8", (t, y, x) => t * 64 + y * 8 + x, {
+        compression,
+      });
+      const bytes = makeTiff(pages);
+      const tf = await TiffFile.open(new MemoryByteSource(bytes));
+      const last = (await tf.page(2))!;
+      const p = last.offsets[0];
+      // Move the last page's pixels to the end of the file, then cut them.
+      const moved = new Uint8Array(bytes.length + last.byteCounts[0]);
+      moved.set(bytes);
+      moved.set(bytes.slice(p, p + last.byteCounts[0]), bytes.length);
+      const dv = new DataView(moved.buffer);
+      let ifd = dv.getUint32(4, true);
+      for (let k = 0; k < 2; k++) {
+        ifd = dv.getUint32(ifd + 2 + dv.getUint16(ifd, true) * 12, true);
+      }
+      for (let i = 0; i < dv.getUint16(ifd, true); i++) {
+        const e = ifd + 2 + i * 12;
+        if (dv.getUint16(e, true) === 273) {
+          dv.setUint32(e + 8, bytes.length, true);
+        }
+      }
+      const whole = await open(moved);
+      expect(Array.from((await whole.getRawFrame(2))!.data)).toEqual(
+        pages[2].data as number[],
+      );
+      whole.close();
+      for (const cut of [0, 5]) {
+        const be = await open(moved.slice(0, bytes.length + cut));
+        expect(be.shape[0]).toBe(3);
+        expect((await be.getRawFrame(1))!.data[63]).toBe(127);
+        const err = await be.getRawFrame(2).catch((e) => e);
+        expect(err).toBeInstanceOf(TiffFormatError);
+        expect(err.message).toMatch(/truncated/);
+        be.close();
+      }
+    });
+  }
+
+  it("a strip stored without data (count 0) is zeros", async () => {
+    const bytes = makeTiff(stack(1, 8, 8, "uint8", () => 5));
+    const be = await open(setTag(setTag(bytes, 273, 0), 279, 0));
+    expect((await be.getRawFrame(0))!.max).toBe(0);
+    be.close();
+  });
+});
