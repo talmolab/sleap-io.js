@@ -1714,8 +1714,9 @@ var TiffFile = class _TiffFile {
   page0Signature = null;
   window = null;
   chunk = 4096;
-  /** Reads of the source made for IFDs (see pageCountWithin). */
+  /** Reads of the source made for IFDs, and those made to count pages. */
   ifdReads = 0;
+  countReads = 0;
   pageCache = /* @__PURE__ */ new Map();
   descRead = /* @__PURE__ */ new Set();
   constructor(source, name, littleEndian, bigTiff, size, firstIfd) {
@@ -2060,15 +2061,18 @@ var TiffFile = class _TiffFile {
   }
   /**
    * {@link pageCount} if it can be found in about `maxReads` reads of the
-   * source since it was opened, else null. (Reads, not IFDs: a compact IFD table of thousands of
+   * source, including those that earlier calls made for it, else null. (Reads, not IFDs: a compact IFD table of thousands of
    * pages takes a few, IFDs spread among the image data one each.)
    */
   async pageCountWithin(maxReads) {
     if (this.virtual) return this.virtual.count;
     if (this.predicted) return this.predicted.count;
     while (!this.chainEnded) {
-      if (this.ifdReads >= maxReads) return null;
-      if (!await this.walkStep()) break;
+      if (this.countReads >= maxReads) return null;
+      const before = this.ifdReads;
+      const more = await this.walkStep();
+      this.countReads += this.ifdReads - before;
+      if (!more) break;
       if (this.ifdOffsets.length === 4 && await this.tryPredict()) {
         return this.predicted.count;
       }

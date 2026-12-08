@@ -263,7 +263,7 @@ import {
   writeGeoJSON,
   writeLabelTablesInPlace,
   writeSkeletonJson
-} from "./chunk-IJWBXPYB.js";
+} from "./chunk-QVVBOX7G.js";
 import {
   BlobByteSource,
   Camera,
@@ -327,7 +327,7 @@ import {
   setFileByteSourceFactory,
   setSourceAccess,
   sourceMarkOf
-} from "./chunk-VMMPBA4B.js";
+} from "./chunk-AI3CFAJN.js";
 import {
   DEFAULT_MAX_BYTES,
   checkDownloadHost,

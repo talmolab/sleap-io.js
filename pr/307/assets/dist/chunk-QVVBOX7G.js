@@ -148,7 +148,7 @@ import {
   warnDropped,
   warnDroppedCarry,
   writePreviewH5
-} from "./chunk-VMMPBA4B.js";
+} from "./chunk-AI3CFAJN.js";
 import {
   openGdrive
 } from "./chunk-RC2FIFDH.js";
@@ -13751,7 +13751,7 @@ async function detectSeries(file, options = {}) {
         shape = [...shape.slice(0, r - 3), H, W, S];
         axes = `${axes.slice(0, r - 3)}${axes.slice(r - 2)}${axes[r - 3]}`;
       }
-      const multiSeries2 = (!options.format || options.format === "multi_page") && await continuesPast(file, p0, count, options);
+      const multiSeries2 = (!options.format || options.format === "multi_page") && await continuesPast(file, p0, count, options.format);
       const series = {
         kind: "shaped",
         shape,
@@ -13800,13 +13800,11 @@ async function detectSeries(file, options = {}) {
     samples: S
   };
 }
-async function continuesPast(file, p0, count, { format, knownPageCount }) {
-  const pages = format === "multi_page";
-  if (pages && knownPageCount !== void 0) return knownPageCount > count;
+async function continuesPast(file, p0, count, format) {
   if (count === 1) return nextPageIsAlike(file, p0);
   const next = await file.contiguousPagesContinue(count);
   if (next !== null) return next;
-  const run = pages ? await file.uniformRunLength() : await file.uniformRunWithin(MAX_COUNT_READS);
+  const run = format === "multi_page" ? await file.uniformRunLength() : await file.uniformRunWithin(MAX_COUNT_READS);
   return run !== null && run > count;
 }
 async function nextPageIsAlike(file, p0) {
@@ -14028,7 +14026,7 @@ var TiffVideoBackend = class _TiffVideoBackend {
     }
   }
   static async build(file, filename, options) {
-    const pagePerFrame = options.format === "multi_page" || options.format === "THW" || options.format === "THWC";
+    const pagePerFrame = options.format === "THW" || options.format === "THWC";
     const trustedFrames = pagePerFrame && options.shape && options.shape[0] > 0 ? options.shape[0] : void 0;
     const series = await detectSeries(file, {
       knownPageCount: trustedFrames,
@@ -14050,7 +14048,9 @@ var TiffVideoBackend = class _TiffVideoBackend {
     let frameSource2;
     switch (format) {
       case "multi_page": {
-        frames = series.multiSeries ? trustedFrames ?? (series.pageStart === 0 ? await file.uniformRunLength() : await file.pageCount() - series.pageStart) : series.pageCount;
+        if (!series.multiSeries) frames = series.pageCount;
+        else if (series.pageStart === 0) frames = await file.uniformRunLength();
+        else frames = await file.pageCount() - series.pageStart;
         dims = {
           height: page0.height,
           width: page0.width,

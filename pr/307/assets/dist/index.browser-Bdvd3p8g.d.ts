@@ -3047,8 +3047,9 @@ declare class TiffFile {
     private page0Signature;
     private window;
     private chunk;
-    /** Reads of the source made for IFDs (see pageCountWithin). */
+    /** Reads of the source made for IFDs, and those made to count pages. */
     private ifdReads;
+    private countReads;
     private pageCache;
     private descRead;
     private constructor();
@@ -3131,7 +3132,7 @@ declare class TiffFile {
     pageCount(): Promise<number>;
     /**
      * {@link pageCount} if it can be found in about `maxReads` reads of the
-     * source since it was opened, else null. (Reads, not IFDs: a compact IFD table of thousands of
+     * source, including those that earlier calls made for it, else null. (Reads, not IFDs: a compact IFD table of thousands of
      * pages takes a few, IFDs spread among the image data one each.)
      */
     pageCountWithin(maxReads: number): Promise<number | null>;
