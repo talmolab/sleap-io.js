@@ -360,6 +360,75 @@ describe("an array that tifffile saves as one page of planes", () => {
   });
 });
 
+describe("more than one array in a file", () => {
+  /** Pages of 6 x 8, frame `t` all `t`; arrays of `sizes` pages in turn. */
+  const arrays = (sizes: number[], extra: Partial<PageSpec> = {}) =>
+    sizes.flatMap((n, k) =>
+      fill(n, (i): PageSpec => {
+        const t = sizes.slice(0, k).reduce((a, b) => a + b, 0) + i;
+        return {
+          width: 8,
+          height: 6,
+          dtype: "uint8",
+          data: fill(48, () => t),
+          description:
+            i === 0 ? JSON.stringify({ shape: [n, 6, 8] }) : undefined,
+          ...extra,
+        };
+      }),
+    );
+  const unlike: PageSpec = {
+    width: 4,
+    height: 4,
+    dtype: "uint8",
+    data: fill(16, () => 99),
+  };
+  const open = (pages: PageSpec[], layout: "table" | "interleaved") =>
+    loadVideo(new File([makeTiff(pages, { layout }).slice().buffer], "x.tif"));
+
+  for (const layout of ["table", "interleaved"] as const) {
+    for (const compression of [1, 8]) {
+      const kind = `${layout}, compression ${compression}`;
+      it(`a second stack like the first: every page is a frame (${kind})`, async () => {
+        for (const sizes of [
+          [5, 5],
+          [5, 3],
+          [2, 4, 1],
+        ]) {
+          const n = sizes.reduce((a, b) => a + b, 0);
+          const v = await open(arrays(sizes, { compression }), layout);
+          expect((v.backend as TiffVideoBackend).format).toBe("multi_page");
+          expect(v.shape as number[]).toEqual([n, 6, 8, 1]);
+          for (let t = 0; t < n; t++) {
+            expect(Array.from((await v.getRawFrame(t))!.data)).toEqual(
+              fill(48, () => t),
+            );
+          }
+          expect(await v.getRawFrame(n)).toBeNull();
+          v.close();
+        }
+      });
+
+      it(`a page unlike the first stack ends it (${kind})`, async () => {
+        const v = await open(
+          [...arrays([5], { compression }), unlike, ...arrays([2])],
+          layout,
+        );
+        expect(v.shape as number[]).toEqual([5, 6, 8, 1]);
+        expect((await v.getRawFrame(4))!.max).toBe(4);
+        expect(await v.getRawFrame(5)).toBeNull();
+        v.close();
+      });
+    }
+  }
+
+  it("a THW layout, when asked for, reads the first stack", async () => {
+    const v = await loadVideo(tiffFile(arrays([5, 5])), { tiffFormat: "THW" });
+    expect(v.shape as number[]).toEqual([5, 6, 8, 1]);
+    v.close();
+  });
+});
+
 describe("one page of several samples", () => {
   const [h, w] = [6, 8];
   /** Samples `s` of pixel `p` are `value(p * samples + s)`. */

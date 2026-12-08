@@ -298,9 +298,12 @@ export async function detectSeries(
         shape = [...shape.slice(0, r - 3), H, W, S];
         axes = `${axes.slice(0, r - 3)}${axes.slice(r - 2)}${axes[r - 3]}`;
       }
-      // A one-page series followed by more pages like it: one frame per series.
-      // (A page unlike it, e.g. a thumbnail, is no frame.)
-      const multiSeries = count === 1 && (await nextPageIsAlike(file, p0));
+      // A series followed by more pages like its own (e.g. a second stack in the
+      // file): one frame per page. (A page unlike them, e.g. a thumbnail, is no
+      // frame.)
+      const multiSeries =
+        (!options.format || options.format === "multi_page") &&
+        (await continuesPast(file, p0, count, options));
       const series: TiffSeriesInfo = {
         kind: "shaped",
         shape,
@@ -312,6 +315,7 @@ export async function detectSeries(
         samples: S,
         planesFirst,
       };
+      if (multiSeries) return series;
       const format = options.format ?? detectLayout(series, p0);
       // An array larger than the file's pages is not what the file holds.
       if ((await available(0, count, format)) === count) return series;
@@ -364,6 +368,28 @@ export async function detectSeries(
     order: "TZC",
     samples: S,
   };
+}
+
+/**
+ * Whether pages like page 0 follow the `count` pages of the first series.
+ * Found without a read per page where possible; a file that would need them is
+ * taken to end with the series, unless its pages are asked for as `multi_page`.
+ */
+async function continuesPast(
+  file: TiffFile,
+  p0: TiffPage,
+  count: number,
+  { format, knownPageCount }: DetectSeriesOptions,
+): Promise<boolean> {
+  const pages = format === "multi_page";
+  if (pages && knownPageCount !== undefined) return knownPageCount > count;
+  if (count === 1) return nextPageIsAlike(file, p0);
+  const next = await file.contiguousPagesContinue(count);
+  if (next !== null) return next;
+  const run = pages
+    ? await file.uniformRunLength()
+    : await file.uniformRunWithin(MAX_COUNT_READS);
+  return run !== null && run > count;
 }
 
 /** Whether page 1 exists and has the size and sample type of page 0. */

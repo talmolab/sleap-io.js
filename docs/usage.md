@@ -146,6 +146,11 @@ Where the axes or the lack of any metadata leave it to the samples of a page,
 samples that are colors (RGB, with or without alpha) are one image, and any other
 samples are frames.
 
+More pages of the same size after the array, such as a second one, make every page
+a frame (`multi_page`); a page of another size, such as a thumbnail, is not one.
+(In a long compressed stack, where finding out would take a read for each page, the
+file is taken to end with the first array unless opened as `multi_page`.)
+
 The layout cannot always be told from these, so some arrays read as another one
 than was meant:
 

@@ -259,6 +259,52 @@ describe("TiffVideo SLP round trip", () => {
     });
   }
 
+  for (const stored of [[10, 6, 8, 1], null]) {
+    it(`multi_page of two stacks reads every page (stored shape ${stored})`, async () => {
+      const dir = tmpDir();
+      const tif = posix(path.join(dir, "two.tif"));
+      const out = path.join(dir, "two.slp");
+      try {
+        const pages = fill(10, (t) => ({
+          width: 8,
+          height: 6,
+          dtype: "uint8" as const,
+          data: fill(48, (i) => t * 20 + i),
+          description:
+            t % 5 === 0 ? JSON.stringify({ shape: [5, 6, 8] }) : undefined,
+        }));
+        fs.writeFileSync(tif, makeTiff(pages, { layout: "table" }));
+        // As Python writes it.
+        const video = new Video({
+          filename: tif,
+          backendMetadata: {
+            type: "TiffVideo",
+            shape: stored,
+            filename: tif,
+            grayscale: true,
+            keep_open: true,
+            format: "multi_page",
+            fps: null,
+          },
+        });
+        const labels = new Labels({
+          skeletons: [new Skeleton({ name: "s", nodes: ["a"] })],
+          videos: [video],
+        });
+        await saveSlp(labels, out, { embed: false });
+        const v = (await loadSlp(out)).videos[0];
+        expect(v.backendError).toBeNull();
+        expect(v.shape).toEqual([10, 6, 8, 1]);
+        expect(Array.from((await v.getRawFrame(9))!.data)).toEqual(
+          pages[9].data,
+        );
+        v.close();
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
+
   it("RGBA: shape keeps 4 channels; embedded images are RGB", async () => {
     const dir = tmpDir();
     const tif = posix(path.join(dir, "rgba.tif"));
