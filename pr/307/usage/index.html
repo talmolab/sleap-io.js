@@ -809,7 +809,7 @@ native range reader).</p>
 <span class="kd">const</span><span class="w"> </span><span class="nx">video</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">await</span><span class="w"> </span><span class="nx">loadVideo</span><span class="p">(</span><span class="nx">fileFromInput</span><span class="p">);</span><span class="w">          </span><span class="c1">// File ending in .tif</span>
 <span class="c1">// or: await loadVideo(rangeSource, { filename: "/data/stack.tif" })</span>
 
-<span class="nx">video</span><span class="p">.</span><span class="nx">shape</span><span class="p">;</span><span class="w">  </span><span class="c1">// [frames, height, width, channels]; channels is 1 or 3</span>
+<span class="nx">video</span><span class="p">.</span><span class="nx">shape</span><span class="p">;</span><span class="w">  </span><span class="c1">// [frames, height, width, channels]: 1 gray, 3 RGB, 4 RGBA, ...</span>
 <span class="nx">video</span><span class="p">.</span><span class="nx">dtype</span><span class="p">;</span><span class="w">  </span><span class="c1">// "uint8" | "uint16" | "int16" | "uint32" | "int32" | "int8" | "float32" | "float64"</span>
 
 <span class="c1">// 8-bit RGBA for display, mapped with ONE display range for the whole video</span>
@@ -884,7 +884,7 @@ which gives <code>null</code>.</p>
 </table>
 <p>tifffile saves an 8- or 16-bit <code>(3, H, W)</code> or <code>(4, H, W)</code> array as one page of 3 or
 4 color planes. It is read by its shape like any other, so each plane is a gray
-frame (<code>THW</code>), unless the file has axes that say <code>S</code> or <code>C</code>.</p>
+frame (<code>THW</code>), unless the file has axes that say <code>S</code> (samples).</p>
 <p>The layout cannot always be told from these, so some arrays read as another one
 than was meant:</p>
 <ul>
@@ -892,7 +892,8 @@ than was meant:</p>
   480 x 640 saved as shape <code>(480, 480, 640)</code> open as 640 frames of 480 x 480:
   nothing tells them from square frames with time last, which is how they have
   always been read. Pass <code>tiffFormat: "THW"</code>, or save the file with axes metadata
-  (<code>tifffile.imwrite(..., metadata={"axes": "TYX"})</code>).</li>
+  (<code>tifffile.imwrite(..., metadata={"axes": "TYX"})</code>). Over 2 GiB it cannot be
+  read as <code>HWT</code> and is read as <code>THW</code> here, but still as <code>HWT</code> in Python.</li>
 <li>A non-square <code>(H, W, T)</code> array reads as <code>THW</code>. tifffile saves one by default as
   <code>H</code> pages of <code>W</code> x <code>T</code>, just like a stack of <code>H</code> frames, so in practice this
   holds for every such file. Pass <code>tiffFormat: "HWT"</code>.</li>
@@ -903,7 +904,9 @@ than was meant:</p>
 </ul>
 <p>Pass <code>tiffFormat</code> to <code>loadVideo</code>/<code>createVideoBackend</code> (or <code>format</code> to
 <code>TiffVideoBackend.create</code>). A layout given that way, or stored in a <code>.slp</code> file,
-always wins. A TIFF without any metadata reads one page per frame (<code>THW</code>).</p>
+always wins. A TIFF without any metadata reads one page per frame (<code>THW</code>), or, if
+it is a single page, by the shape of its samples like an array without axes
+(<code>HWT</code>, or <code>THW</code> when stored as planes), unless they are RGB or RGBA.</p>
 <p>A <code>.slp</code> file stores the layout and shape with the video, so a stack reopens with
 the ones it was saved with. The tests check this against Python sleap-io (when
 <code>uv</code> can install it) for 8-bit grayscale stacks only: an 8-page file

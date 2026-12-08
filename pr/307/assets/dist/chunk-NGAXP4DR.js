@@ -4864,13 +4864,14 @@ var GrayscaleVideoBackend = class _GrayscaleVideoBackend {
   }
   /**
    * Channel-forced shape `[F, H, W, C]`: `C` is `1` once `grayscale` has
-   * resolved `true`, `3` when explicitly `false`, and the inner's own
-   * declared channel count when unresolved (`null` — see the class-level note
+   * resolved `true`, `3` when explicitly `false` and the inner declares itself
+   * 1-channel, and the inner's own declared channel count otherwise, also when
+   * unresolved (`null` — see the class-level note
    * on autodetect timing).
    *
-   * Mirrors Python `VideoBackend.img_shape`, which unconditionally sets
-   * `channels = 1` for `grayscale is True` and `channels = 3` for
-   * `grayscale is False` — NOT the inner's own declared count in either case.
+   * Like Python `VideoBackend.img_shape`, which sets `channels = 1` for
+   * `grayscale is True` and `channels = 3` for `grayscale is False` (but a
+   * source of, say, RGBA frames keeps its 4).
    * This matters because `false` must positively override an inner that
    * independently declares itself 1-channel (e.g. `ImageVideoBackend`'s own
    * construction-time autodetection): `Video.grayscale`'s getter is
@@ -4886,7 +4887,8 @@ var GrayscaleVideoBackend = class _GrayscaleVideoBackend {
       return [innerShape[0], innerShape[1], innerShape[2], 1];
     }
     if (this.grayscale === false) {
-      return [innerShape[0], innerShape[1], innerShape[2], 3];
+      const channels = innerShape[3] > 1 ? innerShape[3] : 3;
+      return [innerShape[0], innerShape[1], innerShape[2], channels];
     }
     return innerShape;
   }
@@ -13628,6 +13630,10 @@ function isTiffLayout(value) {
 function prod(values) {
   return values.reduce((a, b) => a * b, 1);
 }
+function hasColorSamples(page) {
+  const S = page.samplesPerPixel;
+  return page.photometric === 2 && (S === 3 || S === 4);
+}
 function detectRank3Format(shape, page) {
   const [d1, d2, d3] = shape;
   if (d3 === 1 || d3 === 3) return "single_frame";
@@ -13739,12 +13745,12 @@ async function detectSeries(file, options = {}) {
       let axes = shaped.axes && shaped.axes.length === shaped.shape.length ? shaped.axes.toUpperCase() : "Q".repeat(shaped.shape.length);
       const r = shape.length;
       const planar = p0.planarConfig === 2 && S > 1 && r >= 3 && shape[r - 3] === S && shape[r - 2] === H && shape[r - 1] === W;
-      const planesFirst = planar && r === 3 && (rank3Given || !/^[SC]/.test(axes));
+      const planesFirst = planar && r === 3 && (rank3Given || !/^S/.test(axes));
       if (planar && !planesFirst) {
         shape = [...shape.slice(0, r - 3), H, W, S];
         axes = `${axes.slice(0, r - 3)}${axes.slice(r - 2)}${axes[r - 3]}`;
       }
-      const multiSeries2 = count === 1 && await file.hasPage(1);
+      const multiSeries2 = count === 1 && await nextPageIsAlike(file, p0);
       const series = {
         kind: "shaped",
         shape,
@@ -13760,7 +13766,7 @@ async function detectSeries(file, options = {}) {
       if (await available(0, count, format) === count) return series;
     }
   }
-  if (rank3Given && p0.planarConfig === 2 && S > 1 && !await file.hasPage(1)) {
+  if (p0.planarConfig === 2 && S > 1 && (rank3Given || !options.format && !hasColorSamples(p0)) && !await file.hasPage(1)) {
     return {
       kind: "generic",
       shape: [S, H, W],
@@ -13791,6 +13797,11 @@ async function detectSeries(file, options = {}) {
     order: "TZC",
     samples: S
   };
+}
+async function nextPageIsAlike(file, p0) {
+  if (!await file.hasPage(1)) return false;
+  const p1 = await file.page(1).catch(() => null);
+  return p1?.width === p0.width && p1.height === p0.height && p1.samplesPerPixel === p0.samplesPerPixel && p1.dtype === p0.dtype;
 }
 function axisSizes(axes, shape) {
   let sizeT = 1;
@@ -13853,21 +13864,29 @@ function detectLayout(series, page) {
     if (series.sizeZ > 1 || series.sizeC > 1) return "multi_page";
     return stackLayout();
   }
-  if (kind === "generic") return stackLayout();
+  const rank3 = () => {
+    const f = detectRank3Format(shape, page);
+    if (f === "HWT" && !fitsWhole(f, series, page)) return stackLayout();
+    return f === "single_frame" ? "multi_page" : f;
+  };
+  if (kind === "generic") {
+    const array = pageCount === 1 && shape.length === 3;
+    return array && !hasColorSamples(page) ? rank3() : stackLayout();
+  }
   const axes = series.axes;
   const m = axes.match(/^([A-Z]*?)YX(S?)$/);
   if (m && !/Q/.test(m[1])) {
     const leading = m[1].length;
-    if (leading === 0) return "multi_page";
+    if (leading === 0) {
+      const array = m[2] && page.planarConfig !== 2;
+      return array && !hasColorSamples(page) ? rank3() : "multi_page";
+    }
     if (leading === 1) return m[2] ? "THWC" : "THW";
     return "multi_page";
   }
   switch (shape.length) {
-    case 3: {
-      const f = detectRank3Format(shape, page);
-      if (f === "HWT" && !fitsWhole(f, series, page)) return stackLayout();
-      return f === "single_frame" ? "multi_page" : f;
-    }
+    case 3:
+      return rank3();
     case 4: {
       const f = detectRank4Format(shape, page);
       return f === "CHWT" && !fitsWhole(f, series, page) ? stackLayout() : f;
@@ -13885,7 +13904,8 @@ var TiffVideoBackend = class _TiffVideoBackend {
   filename;
   dataset = null;
   /**
-   * `[frames, height, width, channels]`; channels is 1 (gray) or 3 (color).
+   * `[frames, height, width, channels]`; channels is that of
+   * {@link getRawFrame} (1 for gray, 3 for RGB, 4 for RGBA, ...).
    * A frame count that came from metadata and was too costly to check at open
    * is corrected when a read runs past the last page.
    */
@@ -13901,6 +13921,8 @@ var TiffVideoBackend = class _TiffVideoBackend {
   keepOpen = true;
   /** Values per pixel in {@link getRawFrame} (e.g. 4 for RGBA). */
   rawChannels;
+  /** Channels that {@link getFrame} shows: 3 (color), or 1 (the first, gray). */
+  displayChannels;
   /**
    * Promise of the most recent read-ahead (resolves when it finishes or is
    * superseded). For coordination/tests; callers normally ignore it.
@@ -13939,11 +13961,12 @@ var TiffVideoBackend = class _TiffVideoBackend {
     this.fps = init.fps;
     this.dtype = init.page0.photometric === 3 ? "uint8" : init.page0.dtype;
     this.rawChannels = init.frameDims.channels;
+    this.displayChannels = init.rgb ? 3 : 1;
     this.shape = [
       init.frames,
       init.frameDims.height,
       init.frameDims.width,
-      init.rgb ? 3 : 1
+      init.frameDims.channels
     ];
     const budget = init.options.cacheBytes ?? DEFAULT_CACHE_BYTES;
     this.rawCache = new LruCache(budget, (f) => f.data.byteLength);
@@ -25520,11 +25543,13 @@ function embeddedVideoAttrs(video) {
   const shape = (inner ? inner.shape : video.shape) ?? video.backendMetadata?.source_shape;
   if (!shape) return null;
   const fps = (inner ? inner.fps : video.fps) ?? null;
+  const tiff = tiffBackendOf(video.backend);
+  const channels = tiff && shape[3] !== 1 && shape[3] !== 3 ? tiff.displayChannels : shape[3];
   return {
     frames: shape[0],
     height: shape[1],
     width: shape[2],
-    channels: shape[3],
+    channels,
     fps
   };
 }

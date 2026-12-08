@@ -3285,7 +3285,8 @@ declare class TiffVideoBackend implements VideoBackend {
     filename: string;
     dataset: string | null;
     /**
-     * `[frames, height, width, channels]`; channels is 1 (gray) or 3 (color).
+     * `[frames, height, width, channels]`; channels is that of
+     * {@link getRawFrame} (1 for gray, 3 for RGB, 4 for RGBA, ...).
      * A frame count that came from metadata and was too costly to check at open
      * is corrected when a read runs past the last page.
      */
@@ -3301,6 +3302,8 @@ declare class TiffVideoBackend implements VideoBackend {
     readonly keepOpen = true;
     /** Values per pixel in {@link getRawFrame} (e.g. 4 for RGBA). */
     readonly rawChannels: number;
+    /** Channels that {@link getFrame} shows: 3 (color), or 1 (the first, gray). */
+    readonly displayChannels: 1 | 3;
     /**
      * Promise of the most recent read-ahead (resolves when it finishes or is
      * superseded). For coordination/tests; callers normally ignore it.
@@ -3792,13 +3795,14 @@ declare class GrayscaleVideoBackend implements VideoBackend {
     probeFirstFrame(): Promise<boolean>;
     /**
      * Channel-forced shape `[F, H, W, C]`: `C` is `1` once `grayscale` has
-     * resolved `true`, `3` when explicitly `false`, and the inner's own
-     * declared channel count when unresolved (`null` — see the class-level note
+     * resolved `true`, `3` when explicitly `false` and the inner declares itself
+     * 1-channel, and the inner's own declared channel count otherwise, also when
+     * unresolved (`null` — see the class-level note
      * on autodetect timing).
      *
-     * Mirrors Python `VideoBackend.img_shape`, which unconditionally sets
-     * `channels = 1` for `grayscale is True` and `channels = 3` for
-     * `grayscale is False` — NOT the inner's own declared count in either case.
+     * Like Python `VideoBackend.img_shape`, which sets `channels = 1` for
+     * `grayscale is True` and `channels = 3` for `grayscale is False` (but a
+     * source of, say, RGBA frames keeps its 4).
      * This matters because `false` must positively override an inner that
      * independently declares itself 1-channel (e.g. `ImageVideoBackend`'s own
      * construction-time autodetection): `Video.grayscale`'s getter is
