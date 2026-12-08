@@ -677,13 +677,13 @@ export class TiffVideoBackend implements VideoBackend {
       const end = start + src.elems;
       const out = allocPixels(this.page0.dtype, src.elems);
       for (let p = Math.floor(start / pageElems); p * pageElems < end; p++) {
-        const page = await this.file.readPage(this.series.pageStart + p);
+        const page = await this.readArrayPage(p);
         if (!page) return this.endOfFile();
         const pStart = p * pageElems;
         const from = Math.max(start, pStart);
         const to = Math.min(end, pStart + pageElems);
         out.set(
-          page.data.subarray(from - pStart, to - pStart) as never,
+          page.subarray(from - pStart, to - pStart) as never,
           from - start,
         );
       }
@@ -749,6 +749,21 @@ export class TiffVideoBackend implements VideoBackend {
     return makeRawFrame(data, width, height, channels, dtype);
   }
 
+  /** Values of the series' page `k` in the order of the series array. */
+  private async readArrayPage(k: number): Promise<PixelTypedArray | null> {
+    const page = await this.file.readPage(this.series.pageStart + k);
+    if (!page || !this.series.planesFirst) return page?.data ?? null;
+    // Decoded pages are interleaved: put their planes back one after another.
+    const { data, samples, dtype } = page;
+    const plane = page.width * page.height;
+    const out = allocPixels(dtype, data.length);
+    for (let s = 0; s < samples; s++) {
+      for (let p = 0; p < plane; p++)
+        out[s * plane + p] = data[p * samples + s];
+    }
+    return out;
+  }
+
   /** Decode the whole series once (HWT/CHWT); kept when within budget. */
   private getFullArray(): Promise<PixelTypedArray | null> {
     if (this.fullArray) return this.fullArray;
@@ -758,13 +773,13 @@ export class TiffVideoBackend implements VideoBackend {
       const n = this.series.pageCount;
       const out = allocPixels(this.page0.dtype, n * pageElems);
       for (let k = 0; k < n; k++) {
-        const page = await this.file.readPage(this.series.pageStart + k);
+        const page = await this.readArrayPage(k);
         if (!page) {
           throw new TiffFormatError(
             `"${this.filename}" ends before page ${this.series.pageStart + k}.`,
           );
         }
-        out.set(page.data as never, k * pageElems);
+        out.set(page as never, k * pageElems);
       }
       return out;
     })();

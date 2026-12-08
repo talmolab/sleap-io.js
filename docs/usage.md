@@ -138,6 +138,10 @@ A tifffile array without axes is classified by its shape and first page:
 | `(1 or 3, d2, d3, d4)` | `CHWT`, unless each page is `d2` x `d3` with `d4` samples: then `THWC` |
 | any other `(d1, d2, d3, d4)` | `THWC` |
 
+tifffile saves an 8- or 16-bit `(3, H, W)` or `(4, H, W)` array as one page of 3 or
+4 color planes. It is read by its shape like any other, so each plane is a gray
+frame (`THW`), unless the file has axes that say `S` or `C`.
+
 The layout cannot always be told from these, so some arrays read as another one
 than was meant:
 

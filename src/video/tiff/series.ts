@@ -77,6 +77,11 @@ export interface TiffSeriesInfo {
   order: string;
   /** Samples per pixel of each page (3 for RGB). */
   samples: number;
+  /**
+   * The first axis of `shape` is the samples of the only page, stored one
+   * plane after another, which are not color channels.
+   */
+  planesFirst?: boolean;
   /** Frame rate from metadata (ImageJ `fps`/`finterval`, OME TimeIncrement). */
   fps?: number;
 }
@@ -176,6 +181,8 @@ export async function detectSeries(
       // Every frame of these reads every page, so count them all.
       format === "HWT" || format === "CHWT",
     );
+  /** A layout was given that reads the file as one array of three axes. */
+  const rank3Given = options.format === "THW" || options.format === "HWT";
   /** Axes of `n` pages that do not fill the ones the metadata describes. */
   const plainStack = (n: number) => ({
     shape: n > 1 ? [n, ...tail] : tail,
@@ -262,16 +269,22 @@ export async function detectSeries(
           ? shaped.axes.toUpperCase()
           : "Q".repeat(shaped.shape.length);
       // Pages decode to interleaved (H, W, S); tifffile lists planar pages as
-      // (S, H, W). Move the samples axis last so the shape matches the pixels.
+      // (S, H, W). One such page is how it saves an array of 3 or 4 planes, so
+      // unless the axes say that they are color (and no layout was given that
+      // counts them), they stay an axis of their own (as in Python) and the page
+      // is read plane by plane. Otherwise, move the samples axis last so the
+      // shape matches the pixels.
       const r = shape.length;
-      if (
+      const planar =
         p0.planarConfig === 2 &&
         S > 1 &&
         r >= 3 &&
         shape[r - 3] === S &&
         shape[r - 2] === H &&
-        shape[r - 1] === W
-      ) {
+        shape[r - 1] === W;
+      const planesFirst =
+        planar && r === 3 && (rank3Given || !/^[SC]/.test(axes));
+      if (planar && !planesFirst) {
         shape = [...shape.slice(0, r - 3), H, W, S];
         axes = `${axes.slice(0, r - 3)}${axes.slice(r - 2)}${axes[r - 3]}`;
       }
@@ -286,11 +299,36 @@ export async function detectSeries(
         multiSeries,
         ...axisSizes(axes, shape),
         samples: S,
+        planesFirst,
       };
       const format = options.format ?? detectLayout(series, p0);
       // An array larger than the file's pages is not what the file holds.
       if ((await available(0, count, format)) === count) return series;
     }
+  }
+
+  // No usable metadata, but a layout (as stored in a `.slp` file) for which the
+  // only page holds an array of planes (see above).
+  if (
+    rank3Given &&
+    p0.planarConfig === 2 &&
+    S > 1 &&
+    !(await file.hasPage(1))
+  ) {
+    return {
+      kind: "generic",
+      shape: [S, H, W],
+      axes: "IYX",
+      pageStart: 0,
+      pageCount: 1,
+      multiSeries: false,
+      sizeT: S,
+      sizeZ: 1,
+      sizeC: 1,
+      order: "TZC",
+      samples: S,
+      planesFirst: true,
+    };
   }
 
   // No usable metadata: the leading run of pages shaped like page 0.

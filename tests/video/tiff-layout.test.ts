@@ -201,6 +201,103 @@ describe("layout of an array without axes", () => {
   });
 });
 
+describe("an array that tifffile saves as one page of planes", () => {
+  /** (samples, 32, 48) as one planar page, elements in C order. */
+  function planarFile(
+    samples: number,
+    opts: { axes?: string; compression?: number; described?: boolean } = {},
+  ): File {
+    const [h, w] = [32, 48];
+    const page: PageSpec = {
+      width: w,
+      height: h,
+      samples,
+      dtype: "uint8",
+      planar: true,
+      photometric: 2,
+      extraSamples: samples === 4 ? [2] : undefined,
+      compression: opts.compression ?? 1,
+      data: fill(h * w * samples, (i) =>
+        value((i % samples) * h * w + Math.floor(i / samples)),
+      ),
+      description:
+        opts.described === false
+          ? undefined
+          : JSON.stringify({ shape: [samples, h, w], axes: opts.axes }),
+    };
+    return new File([makeTiff([page]).slice().buffer], "planar.tif");
+  }
+
+  for (const samples of [3, 4]) {
+    for (const compression of [1, 8]) {
+      it(`(${samples}, 32, 48): THW, each plane a gray frame (compression ${compression})`, async () => {
+        const v = await loadVideo(planarFile(samples, { compression }));
+        const be = v.backend as TiffVideoBackend;
+        expect(be.format).toBe("THW");
+        expect(v.shape as number[]).toEqual([samples, 32, 48, 1]);
+        expect(be.series.shape).toEqual([samples, 32, 48]);
+        for (let t = 0; t < samples; t++) {
+          const raw = (await v.getRawFrame(t))!;
+          const want = fill(32 * 48, (i) => value(t * 32 * 48 + i));
+          expect([raw.height, raw.width, raw.channels]).toEqual([32, 48, 1]);
+          expect(Array.from(raw.data)).toEqual(want);
+          const img = (await v.getFrame(t)) as ImageData;
+          expect(want.map((_, p) => img.data[p * 4 + 1])).toEqual(want);
+        }
+        expect(await v.getRawFrame(samples)).toBeNull();
+        v.close();
+      });
+    }
+
+    it(`(${samples}, 32, 48): HWT, when asked for, runs along the last axis`, async () => {
+      const v = await loadVideo(planarFile(samples), { tiffFormat: "HWT" });
+      expect(v.shape as number[]).toEqual([48, samples, 32, 1]);
+      expect(Array.from((await v.getRawFrame(7))!.data)).toEqual(
+        fill(samples * 32, (i) => value(i * 48 + 7)),
+      );
+      v.close();
+    });
+  }
+
+  for (const [name, opts] of [
+    ["axes that say color", { axes: "CYX" }],
+    ["no description", { described: false }],
+  ] as const) {
+    it(`a THW layout (as stored in a .slp) wins over ${name}`, async () => {
+      const v = await loadVideo(planarFile(3, opts), {
+        tiffFormat: "THW",
+        shape: [3, 32, 48, 1],
+      });
+      expect(v.shape as number[]).toEqual([3, 32, 48, 1]);
+      for (let t = 0; t < 3; t++) {
+        expect(Array.from((await v.getRawFrame(t))!.data)).toEqual(
+          fill(32 * 48, (i) => value(t * 32 * 48 + i)),
+        );
+      }
+      v.close();
+      const image = await loadVideo(planarFile(3, opts));
+      expect(image.shape as number[]).toEqual([1, 32, 48, 3]);
+      image.close();
+    });
+  }
+
+  it("axes that say the planes are color keep them one image", async () => {
+    for (const axes of ["SYX", "CYX"]) {
+      const v = await loadVideo(planarFile(3, { axes }));
+      expect(v.shape as number[]).toEqual([1, 32, 48, 3]);
+      expect(Array.from((await v.getRawFrame(0))!.data.slice(0, 3))).toEqual([
+        value(0),
+        value(32 * 48),
+        value(2 * 32 * 48),
+      ]);
+      v.close();
+    }
+    const t = await loadVideo(planarFile(3, { axes: "TYX" }));
+    expect(t.shape as number[]).toEqual([3, 32, 48, 1]);
+    t.close();
+  });
+});
+
 describe("detectRank3Format / detectRank4Format with a page", () => {
   const page = (height: number, width: number, samplesPerPixel = 1) => ({
     height,
