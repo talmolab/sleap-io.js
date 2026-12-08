@@ -3219,6 +3219,11 @@ interface TiffSeriesInfo {
     order: string;
     /** Samples per pixel of each page (3 for RGB). */
     samples: number;
+    /**
+     * The first axis of `shape` is the samples of the only page, stored one
+     * plane after another, which are not color channels.
+     */
+    planesFirst?: boolean;
     /** Frame rate from metadata (ImageJ `fps`/`finterval`, OME TimeIncrement). */
     fps?: number;
 }
@@ -3228,12 +3233,16 @@ type LayoutPage = Pick<TiffPage, "height" | "width" | "samplesPerPixel">;
  * Layout of a rank-3 array without axes, as Python sleap-io decides it: by its
  * shape, and where that does not say, by which of its axes the first `page`
  * holds. Without a page (or one that fits neither way), time comes first.
+ *
+ * Equal first axes are taken for a square frame with time last before the page
+ * is looked at, so a stack with as many frames as rows is too: 480 frames of
+ * 480 x 640 are `HWT`, 640 frames of 480 x 480. The two cannot be told apart.
  */
 declare function detectRank3Format(shape: number[], page?: LayoutPage): "single_frame" | "HWT" | "THW";
 /**
  * Layout of a rank-4 array without axes, as Python sleap-io decides it: 1 or 3
- * come first as channels (`CHWT`), unless each `page` is a whole gray, RGB or
- * RGBA frame, so that they count frames instead.
+ * come first as channels (`CHWT`), unless each `page` holds the other three
+ * axes (as rows, columns and samples), so that they count frames instead.
  */
 declare function detectRank4Format(shape: number[], page?: LayoutPage): "CHWT" | "THWC";
 
@@ -3393,6 +3402,8 @@ declare class TiffVideoBackend implements VideoBackend {
     private endOfFile;
     /** A frame cut out of the series array (slab / gather) as a raw frame. */
     private arrayFrame;
+    /** Values of the series' page `k` in the order of the series array. */
+    private readArrayPage;
     /** Decode the whole series once (HWT/CHWT); kept when within budget. */
     private getFullArray;
     /** Decode the next frame(s) in the direction of travel (fire-and-forget). */

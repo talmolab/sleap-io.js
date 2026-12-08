@@ -13640,7 +13640,7 @@ function detectRank3Format(shape, page) {
 function detectRank4Format(shape, page) {
   const [d1, d2, d3, d4] = shape;
   if (d1 !== 1 && d1 !== 3) return "THWC";
-  const pageIsFrame = d2 === page?.height && d3 === page.width && d4 === page.samplesPerPixel && (d4 === 1 || d4 === 3 || d4 === 4);
+  const pageIsFrame = d2 === page?.height && d3 === page.width && d4 === page.samplesPerPixel;
   return pageIsFrame ? "THWC" : "CHWT";
 }
 async function detectSeries(file, options = {}) {
@@ -13661,6 +13661,7 @@ async function detectSeries(file, options = {}) {
     // Every frame of these reads every page, so count them all.
     format === "HWT" || format === "CHWT"
   );
+  const rank3Given = options.format === "THW" || options.format === "HWT";
   const plainStack = (n) => ({
     shape: n > 1 ? [n, ...tail] : tail,
     axes: (n > 1 ? "T" : "") + tailAxes,
@@ -13737,7 +13738,9 @@ async function detectSeries(file, options = {}) {
       let shape = [...shaped.shape];
       let axes = shaped.axes && shaped.axes.length === shaped.shape.length ? shaped.axes.toUpperCase() : "Q".repeat(shaped.shape.length);
       const r = shape.length;
-      if (p0.planarConfig === 2 && S > 1 && r >= 3 && shape[r - 3] === S && shape[r - 2] === H && shape[r - 1] === W) {
+      const planar = p0.planarConfig === 2 && S > 1 && r >= 3 && shape[r - 3] === S && shape[r - 2] === H && shape[r - 1] === W;
+      const planesFirst = planar && r === 3 && (rank3Given || !/^[SC]/.test(axes));
+      if (planar && !planesFirst) {
         shape = [...shape.slice(0, r - 3), H, W, S];
         axes = `${axes.slice(0, r - 3)}${axes.slice(r - 2)}${axes[r - 3]}`;
       }
@@ -13750,11 +13753,28 @@ async function detectSeries(file, options = {}) {
         pageCount: count,
         multiSeries: multiSeries2,
         ...axisSizes(axes, shape),
-        samples: S
+        samples: S,
+        planesFirst
       };
       const format = options.format ?? detectLayout(series, p0);
       if (await available(0, count, format) === count) return series;
     }
+  }
+  if (rank3Given && p0.planarConfig === 2 && S > 1 && !await file.hasPage(1)) {
+    return {
+      kind: "generic",
+      shape: [S, H, W],
+      axes: "IYX",
+      pageStart: 0,
+      pageCount: 1,
+      multiSeries: false,
+      sizeT: S,
+      sizeZ: 1,
+      sizeC: 1,
+      order: "TZC",
+      samples: S,
+      planesFirst: true
+    };
   }
   const run = options.knownPageCount !== void 0 ? options.knownPageCount : await file.uniformRunLength();
   const multiSeries = options.knownPageCount !== void 0 ? false : run < await file.pageCount();
@@ -14323,13 +14343,13 @@ var TiffVideoBackend = class _TiffVideoBackend {
       const end = start + src.elems;
       const out2 = allocPixels(this.page0.dtype, src.elems);
       for (let p = Math.floor(start / pageElems); p * pageElems < end; p++) {
-        const page = await this.file.readPage(this.series.pageStart + p);
+        const page = await this.readArrayPage(p);
         if (!page) return this.endOfFile();
         const pStart = p * pageElems;
         const from = Math.max(start, pStart);
         const to = Math.min(end, pStart + pageElems);
         out2.set(
-          page.data.subarray(from - pStart, to - pStart),
+          page.subarray(from - pStart, to - pStart),
           from - start
         );
       }
@@ -14386,6 +14406,19 @@ var TiffVideoBackend = class _TiffVideoBackend {
     }
     return makeRawFrame(data, width, height, channels, dtype);
   }
+  /** Values of the series' page `k` in the order of the series array. */
+  async readArrayPage(k) {
+    const page = await this.file.readPage(this.series.pageStart + k);
+    if (!page || !this.series.planesFirst) return page?.data ?? null;
+    const { data, samples, dtype } = page;
+    const plane = page.width * page.height;
+    const out = allocPixels(dtype, data.length);
+    for (let s = 0; s < samples; s++) {
+      for (let p = 0; p < plane; p++)
+        out[s * plane + p] = data[p * samples + s];
+    }
+    return out;
+  }
   /** Decode the whole series once (HWT/CHWT); kept when within budget. */
   getFullArray() {
     if (this.fullArray) return this.fullArray;
@@ -14394,13 +14427,13 @@ var TiffVideoBackend = class _TiffVideoBackend {
       const n = this.series.pageCount;
       const out = allocPixels(this.page0.dtype, n * pageElems);
       for (let k = 0; k < n; k++) {
-        const page = await this.file.readPage(this.series.pageStart + k);
+        const page = await this.readArrayPage(k);
         if (!page) {
           throw new TiffFormatError(
             `"${this.filename}" ends before page ${this.series.pageStart + k}.`
           );
         }
-        out.set(page.data, k * pageElems);
+        out.set(page, k * pageElems);
       }
       return out;
     })();
