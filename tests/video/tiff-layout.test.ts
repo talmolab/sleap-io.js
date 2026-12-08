@@ -12,6 +12,9 @@ import {
 } from "../../src/video/tiff/series";
 import { type PageSpec, fill, makeTiff } from "./tiff-writer";
 
+const tiffFile = (pages: PageSpec[]) =>
+  new File([makeTiff(pages).slice().buffer], "x.tif");
+
 /** Value of element `i` of every array below. */
 const value = (i: number) => (i * 7) % 251;
 
@@ -41,7 +44,7 @@ function arrayFile(
     data: fill(elems, (i) => value(k * elems + i)),
   }));
   pages[0].description = JSON.stringify({ shape });
-  return new File([makeTiff(pages).slice().buffer], "array.tif");
+  return tiffFile(pages);
 }
 
 interface Case {
@@ -146,7 +149,7 @@ describe("layout of an array without axes", () => {
   it("a 3-frame RGBA stack is not three channels", async () => {
     const v = await loadVideo(arrayFile([3, 6, 8, 4], [6, 8, 4]));
     expect((v.backend as TiffVideoBackend).format).toBe("THWC");
-    expect(v.shape as number[]).toEqual([3, 6, 8, 3]);
+    expect(v.shape as number[]).toEqual([3, 6, 8, 4]);
     for (const t of [0, 2]) {
       const rgba = fill(6 * 8 * 4, (i) => value(t * 6 * 8 * 4 + i));
       const raw = (await v.getRawFrame(t))!;
@@ -164,8 +167,8 @@ describe("layout of an array without axes", () => {
   it("three pages of any number of samples are three frames", async () => {
     const v = await loadVideo(arrayFile([3, 6, 8, 5], [6, 8, 5]));
     expect((v.backend as TiffVideoBackend).format).toBe("THWC");
-    // Five channels: shown as gray, all of them raw.
-    expect(v.shape as number[]).toEqual([3, 6, 8, 1]);
+    // Five channels: the first is shown as gray.
+    expect(v.shape as number[]).toEqual([3, 6, 8, 5]);
     const raw = (await v.getRawFrame(2))!;
     expect(raw.channels).toBe(5);
     expect(Array.from(raw.data)).toEqual(
@@ -202,13 +205,15 @@ describe("layout of an array without axes", () => {
 });
 
 describe("an array that tifffile saves as one page of planes", () => {
+  interface PlanarOptions {
+    axes?: string;
+    compression?: number;
+    described?: boolean;
+  }
   /** (samples, 32, 48) as one planar page, elements in C order. */
-  function planarFile(
-    samples: number,
-    opts: { axes?: string; compression?: number; described?: boolean } = {},
-  ): File {
+  function planarPage(samples: number, opts: PlanarOptions): PageSpec {
     const [h, w] = [32, 48];
-    const page: PageSpec = {
+    return {
       width: w,
       height: h,
       samples,
@@ -225,8 +230,9 @@ describe("an array that tifffile saves as one page of planes", () => {
           ? undefined
           : JSON.stringify({ shape: [samples, h, w], axes: opts.axes }),
     };
-    return new File([makeTiff([page]).slice().buffer], "planar.tif");
   }
+  const planarFile = (samples: number, opts: PlanarOptions = {}) =>
+    tiffFile([planarPage(samples, opts)]);
 
   for (const samples of [3, 4]) {
     for (const compression of [1, 8]) {
@@ -260,7 +266,7 @@ describe("an array that tifffile saves as one page of planes", () => {
   }
 
   for (const [name, opts] of [
-    ["axes that say color", { axes: "CYX" }],
+    ["axes that say color", { axes: "SYX" }],
     ["no description", { described: false }],
   ] as const) {
     it(`a THW layout (as stored in a .slp) wins over ${name}`, async () => {
@@ -281,20 +287,163 @@ describe("an array that tifffile saves as one page of planes", () => {
     });
   }
 
-  it("axes that say the planes are color keep them one image", async () => {
-    for (const axes of ["SYX", "CYX"]) {
+  it("axes say whether the planes are color (S) or frames", async () => {
+    const color = await loadVideo(planarFile(3, { axes: "SYX" }));
+    expect(color.shape as number[]).toEqual([1, 32, 48, 3]);
+    const raw = (await color.getRawFrame(0))!;
+    expect(Array.from(raw.data.slice(0, 3))).toEqual([
+      value(0),
+      value(32 * 48),
+      value(2 * 32 * 48),
+    ]);
+    color.close();
+    for (const axes of ["TYX", "ZYX", "CYX"]) {
       const v = await loadVideo(planarFile(3, { axes }));
-      expect(v.shape as number[]).toEqual([1, 32, 48, 3]);
-      expect(Array.from((await v.getRawFrame(0))!.data.slice(0, 3))).toEqual([
-        value(0),
-        value(32 * 48),
-        value(2 * 32 * 48),
-      ]);
+      expect((v.backend as TiffVideoBackend).format).toBe("THW");
+      expect(v.shape as number[]).toEqual([3, 32, 48, 1]);
+      expect((await v.getRawFrame(2))!.data[5]).toBe(value(2 * 32 * 48 + 5));
       v.close();
     }
-    const t = await loadVideo(planarFile(3, { axes: "TYX" }));
-    expect(t.shape as number[]).toEqual([3, 32, 48, 1]);
-    t.close();
+    // As when each is a page of its own.
+    const pages = fill(3, (t) => ({
+      width: 48,
+      height: 32,
+      dtype: "uint8" as const,
+      data: fill(32 * 48, (i) => value(t * 32 * 48 + i)),
+      description:
+        t === 0
+          ? JSON.stringify({ shape: [3, 32, 48], axes: "CYX" })
+          : undefined,
+    }));
+    const v = await loadVideo(tiffFile(pages));
+    expect((v.backend as TiffVideoBackend).format).toBe("THW");
+    expect(v.shape as number[]).toEqual([3, 32, 48, 1]);
+    v.close();
+  });
+
+  it("a smaller page after it is not a frame, nor does it make it color", async () => {
+    const planar = planarPage(3, {});
+    const thumbnail: PageSpec = {
+      width: 16,
+      height: 16,
+      dtype: "uint8",
+      data: fill(256, () => 9),
+      description: JSON.stringify({ shape: [16, 16] }),
+    };
+    const v = await loadVideo(tiffFile([planar, thumbnail]));
+    expect((v.backend as TiffVideoBackend).format).toBe("THW");
+    expect(v.shape as number[]).toEqual([3, 32, 48, 1]);
+    for (let t = 0; t < 3; t++) {
+      expect((await v.getRawFrame(t))!.data[7]).toBe(value(t * 32 * 48 + 7));
+    }
+    v.close();
+    // Pages like the first are frames of their own.
+    const two = await loadVideo(tiffFile([planar, planarPage(3, {})]));
+    expect((two.backend as TiffVideoBackend).format).toBe("multi_page");
+    expect(two.shape as number[]).toEqual([2, 32, 48, 3]);
+    two.close();
+  });
+});
+
+describe("one page of several samples", () => {
+  const [h, w] = [6, 8];
+  /** Samples `s` of pixel `p` are `value(p * samples + s)`. */
+  const page = (
+    samples: number,
+    photometric: number,
+    extra: Partial<PageSpec> = {},
+  ): PageSpec => ({
+    width: w,
+    height: h,
+    samples,
+    dtype: "uint8",
+    photometric,
+    extraSamples:
+      samples > (photometric === 2 ? 3 : 1)
+        ? fill(samples - (photometric === 2 ? 3 : 1), () => 0)
+        : undefined,
+    data: fill(h * w * samples, value),
+    ...extra,
+  });
+  const BLACK = 1;
+  const RGB = 2;
+
+  const frames: [string, PageSpec, string][] = [
+    ["4 samples", page(4, BLACK), "HWT"],
+    ["5 samples", page(5, BLACK), "HWT"],
+    ["5 samples called RGB", page(5, RGB), "HWT"],
+    ["3 planes", page(3, BLACK, { planar: true }), "THW"],
+    ["4 planes", page(4, BLACK, { planar: true }), "THW"],
+    ["5 planes", page(5, BLACK, { planar: true }), "THW"],
+    [
+      "5 samples with axes YXS",
+      page(5, BLACK, {
+        description: JSON.stringify({ shape: [h, w, 5], axes: "YXS" }),
+      }),
+      "HWT",
+    ],
+    [
+      "4 samples with axes YXS",
+      page(4, BLACK, {
+        description: JSON.stringify({ shape: [h, w, 4], axes: "YXS" }),
+      }),
+      "HWT",
+    ],
+  ];
+  for (const [name, spec, format] of frames) {
+    it(`${name}: each is a gray frame (${format})`, async () => {
+      const n = spec.samples!;
+      const v = await loadVideo(tiffFile([spec]));
+      expect((v.backend as TiffVideoBackend).format).toBe(format);
+      expect(v.shape as number[]).toEqual([n, h, w, 1]);
+      for (let t = 0; t < n; t++) {
+        const raw = (await v.getRawFrame(t))!;
+        expect(raw.channels).toBe(1);
+        expect(Array.from(raw.data)).toEqual(
+          fill(h * w, (p) => value(p * n + t)),
+        );
+      }
+      v.close();
+    });
+  }
+
+  const images: [string, PageSpec][] = [
+    ["RGB", page(3, RGB)],
+    ["RGBA", page(4, RGB)],
+    ["planar RGB", page(3, RGB, { planar: true })],
+    ["planar RGBA", page(4, RGB, { planar: true })],
+    [
+      "RGB with axes YXS",
+      page(3, RGB, {
+        description: JSON.stringify({ shape: [h, w, 3], axes: "YXS" }),
+      }),
+    ],
+    [
+      "RGBA with axes YXS",
+      page(4, RGB, {
+        description: JSON.stringify({ shape: [h, w, 4], axes: "YXS" }),
+      }),
+    ],
+  ];
+  for (const [name, spec] of images) {
+    it(`${name}: one color image of all its channels`, async () => {
+      const n = spec.samples!;
+      const v = await loadVideo(tiffFile([spec]));
+      expect(v.shape as number[]).toEqual([1, h, w, n]);
+      expect((v.backend as TiffVideoBackend).displayChannels).toBe(3);
+      const raw = (await v.getRawFrame(0))!;
+      expect(raw.channels).toBe(n);
+      expect(Array.from(raw.data)).toEqual(spec.data as number[]);
+      v.close();
+    });
+  }
+
+  it("pages of 4 samples that are not color: shape counts all 4", async () => {
+    const v = await loadVideo(tiffFile(fill(3, () => page(4, BLACK))));
+    expect(v.shape as number[]).toEqual([3, h, w, 4]);
+    expect((v.backend as TiffVideoBackend).displayChannels).toBe(1);
+    expect((await v.getRawFrame(1))!.channels).toBe(4);
+    v.close();
   });
 });
 

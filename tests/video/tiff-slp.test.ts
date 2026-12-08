@@ -20,6 +20,8 @@ import * as path from "node:path";
 import { ready, File as H5File } from "h5wasm/node";
 import { loadSlp, saveSlp } from "../../src/io/main";
 import { Labels } from "../../src/model/labels";
+import { LabeledFrame } from "../../src/model/labeled-frame";
+import { Instance } from "../../src/model/instance";
 import { Skeleton } from "../../src/model/skeleton";
 import { Video } from "../../src/model/video";
 import { TiffVideoBackend } from "../../src/video/tiff-video";
@@ -256,6 +258,65 @@ describe("TiffVideo SLP round trip", () => {
       }
     });
   }
+
+  it("RGBA: shape keeps 4 channels; embedded images are RGB", async () => {
+    const dir = tmpDir();
+    const tif = posix(path.join(dir, "rgba.tif"));
+    try {
+      const pages = fill(2, (t) => ({
+        width: 8,
+        height: 6,
+        samples: 4,
+        dtype: "uint8" as const,
+        photometric: 2,
+        extraSamples: [2],
+        data: fill(192, (i) => t * 20 + i),
+      }));
+      fs.writeFileSync(tif, makeTiff(pages));
+      const video = new Video({
+        filename: tif,
+        backend: await TiffVideoBackend.create(tif),
+      });
+      expect(video.shape).toEqual([2, 6, 8, 4]);
+      const skeleton = new Skeleton({ name: "s", nodes: ["a"] });
+      const labels = new Labels({
+        skeletons: [skeleton],
+        videos: [video],
+        labeledFrames: [
+          new LabeledFrame({
+            video,
+            frameIdx: 1,
+            instances: [Instance.fromArray([[1, 2]], skeleton)],
+          }),
+        ],
+      });
+      const out = path.join(dir, "rgba.slp");
+      await saveSlp(labels, out, { embed: false });
+      expect((await videosJson(out))[0].backend.shape).toEqual([2, 6, 8, 4]);
+      const back = (await loadSlp(out)).videos[0];
+      expect(back.shape).toEqual([2, 6, 8, 4]);
+      expect(Array.from((await back.getRawFrame(1))!.data)).toEqual(
+        pages[1].data,
+      );
+      back.close();
+
+      const pkg = path.join(dir, "rgba.pkg.slp");
+      await saveSlp(labels, pkg, { embed: "user" });
+      const entry = (await videosJson(pkg))[0].backend;
+      expect(entry.shape).toEqual([1, 6, 8, 3]);
+      expect(entry.grayscale).toBe(false);
+      const embedded = (await loadSlp(pkg)).videos[0];
+      const raw = (await embedded.getRawFrame(1))!;
+      expect(raw.channels).toBe(3);
+      expect(Array.from(raw.data)).toEqual(
+        pages[1].data.filter((_, i) => i % 4 < 3),
+      );
+      embedded.close();
+      video.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
   it("a saved THW layout survives where detection would say HWT", async () => {
     const dir = tmpDir();

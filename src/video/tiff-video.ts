@@ -111,7 +111,8 @@ export class TiffVideoBackend implements VideoBackend {
   filename: string;
   dataset: string | null = null;
   /**
-   * `[frames, height, width, channels]`; channels is 1 (gray) or 3 (color).
+   * `[frames, height, width, channels]`; channels is that of
+   * {@link getRawFrame} (1 for gray, 3 for RGB, 4 for RGBA, ...).
    * A frame count that came from metadata and was too costly to check at open
    * is corrected when a read runs past the last page.
    */
@@ -127,6 +128,8 @@ export class TiffVideoBackend implements VideoBackend {
   readonly keepOpen = true;
   /** Values per pixel in {@link getRawFrame} (e.g. 4 for RGBA). */
   readonly rawChannels: number;
+  /** Channels that {@link getFrame} shows: 3 (color), or 1 (the first, gray). */
+  readonly displayChannels: 1 | 3;
   /**
    * Promise of the most recent read-ahead (resolves when it finishes or is
    * superseded). For coordination/tests; callers normally ignore it.
@@ -180,11 +183,12 @@ export class TiffVideoBackend implements VideoBackend {
     this.fps = init.fps;
     this.dtype = init.page0.photometric === 3 ? "uint8" : init.page0.dtype;
     this.rawChannels = init.frameDims.channels;
+    this.displayChannels = init.rgb ? 3 : 1;
     this.shape = [
       init.frames,
       init.frameDims.height,
       init.frameDims.width,
-      init.rgb ? 3 : 1,
+      init.frameDims.channels,
     ];
     const budget = init.options.cacheBytes ?? DEFAULT_CACHE_BYTES;
     this.rawCache = new LruCache(budget, (f) => f.data.byteLength);

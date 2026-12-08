@@ -289,7 +289,7 @@ const backend = await TiffVideoBackend.create(source, {
 ```
 
 - `source`: local path (Node, or any runtime with `setFileByteSourceFactory`), `http(s)`/`gs://` URL, `File`/`Blob`, `RangeSource`, or `ByteSource`.
-- `shape` `[T, H, W, C]` (`C` is 1 or 3), `fps` (ImageJ/OME metadata or the option), `format` (`TiffLayout`), `dtype` (`PixelDtype`), `rawChannels`, `series` (`TiffSeriesInfo`: `kind`, `shape`, `axes`, `sizeT`, `sizeZ`, `sizeC`, `order`, `samples`, `fps`), `keepOpen`.
+- `shape` `[T, H, W, C]` (`C` is that of the raw frames: 1 gray, 3 RGB, 4 RGBA, ...), `fps` (ImageJ/OME metadata or the option), `format` (`TiffLayout`), `dtype` (`PixelDtype`), `rawChannels`, `displayChannels` (3 when `getFrame` shows color, else 1: the first channel, gray), `series` (`TiffSeriesInfo`: `kind`, `shape`, `axes`, `sizeT`, `sizeZ`, `sizeC`, `order`, `samples`, `fps`), `keepOpen`.
 - `getFrame(i, opts?)`: 8-bit RGBA `ImageData`; non-uint8 data is mapped with `displayRange` (auto: min/max of the first, middle and last frames that can be read, estimated once). MinIsWhite is shown inverted. `opts.signal` aborts (resolves `null`); `opts.prefetch: false` / `opts.scrub` skip read-ahead.
 - `getRawFrame(i, opts?)`: native values (`RawPixelFrame`), as a copy that the caller may modify; palette images are expanded to 8-bit RGB.
 - `displayRange` (get/set, `null` = automatic), `getDisplayRange()`, `computeAutoDisplayRange()`.

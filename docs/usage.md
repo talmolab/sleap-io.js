@@ -86,7 +86,7 @@ import { loadVideo, TiffVideoBackend } from "@talmolab/sleap-io.js";
 const video = await loadVideo(fileFromInput);          // File ending in .tif
 // or: await loadVideo(rangeSource, { filename: "/data/stack.tif" })
 
-video.shape;  // [frames, height, width, channels]; channels is 1 or 3
+video.shape;  // [frames, height, width, channels]: 1 gray, 3 RGB, 4 RGBA, ...
 video.dtype;  // "uint8" | "uint16" | "int16" | "uint32" | "int32" | "int8" | "float32" | "float64"
 
 // 8-bit RGBA for display, mapped with ONE display range for the whole video
@@ -140,7 +140,7 @@ A tifffile array without axes is classified by its shape and first page:
 
 tifffile saves an 8- or 16-bit `(3, H, W)` or `(4, H, W)` array as one page of 3 or
 4 color planes. It is read by its shape like any other, so each plane is a gray
-frame (`THW`), unless the file has axes that say `S` or `C`.
+frame (`THW`), unless the file has axes that say `S` (samples).
 
 The layout cannot always be told from these, so some arrays read as another one
 than was meant:
@@ -149,7 +149,8 @@ than was meant:
   480 x 640 saved as shape `(480, 480, 640)` open as 640 frames of 480 x 480:
   nothing tells them from square frames with time last, which is how they have
   always been read. Pass `tiffFormat: "THW"`, or save the file with axes metadata
-  (`tifffile.imwrite(..., metadata={"axes": "TYX"})`).
+  (`tifffile.imwrite(..., metadata={"axes": "TYX"})`). Over 2 GiB it cannot be
+  read as `HWT` and is read as `THW` here, but still as `HWT` in Python.
 - A non-square `(H, W, T)` array reads as `THW`. tifffile saves one by default as
   `H` pages of `W` x `T`, just like a stack of `H` frames, so in practice this
   holds for every such file. Pass `tiffFormat: "HWT"`.
@@ -160,7 +161,9 @@ than was meant:
 
 Pass `tiffFormat` to `loadVideo`/`createVideoBackend` (or `format` to
 `TiffVideoBackend.create`). A layout given that way, or stored in a `.slp` file,
-always wins. A TIFF without any metadata reads one page per frame (`THW`).
+always wins. A TIFF without any metadata reads one page per frame (`THW`), or, if
+it is a single page, by the shape of its samples like an array without axes
+(`HWT`, or `THW` when stored as planes), unless they are RGB or RGBA.
 
 A `.slp` file stores the layout and shape with the video, so a stack reopens with
 the ones it was saved with. The tests check this against Python sleap-io (when

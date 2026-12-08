@@ -207,13 +207,14 @@ export class GrayscaleVideoBackend implements VideoBackend {
 
   /**
    * Channel-forced shape `[F, H, W, C]`: `C` is `1` once `grayscale` has
-   * resolved `true`, `3` when explicitly `false`, and the inner's own
-   * declared channel count when unresolved (`null` — see the class-level note
+   * resolved `true`, `3` when explicitly `false` and the inner declares itself
+   * 1-channel, and the inner's own declared channel count otherwise, also when
+   * unresolved (`null` — see the class-level note
    * on autodetect timing).
    *
-   * Mirrors Python `VideoBackend.img_shape`, which unconditionally sets
-   * `channels = 1` for `grayscale is True` and `channels = 3` for
-   * `grayscale is False` — NOT the inner's own declared count in either case.
+   * Like Python `VideoBackend.img_shape`, which sets `channels = 1` for
+   * `grayscale is True` and `channels = 3` for `grayscale is False` (but a
+   * source of, say, RGBA frames keeps its 4).
    * This matters because `false` must positively override an inner that
    * independently declares itself 1-channel (e.g. `ImageVideoBackend`'s own
    * construction-time autodetection): `Video.grayscale`'s getter is
@@ -229,7 +230,8 @@ export class GrayscaleVideoBackend implements VideoBackend {
       return [innerShape[0], innerShape[1], innerShape[2], 1];
     }
     if (this.grayscale === false) {
-      return [innerShape[0], innerShape[1], innerShape[2], 3];
+      const channels = innerShape[3] > 1 ? innerShape[3] : 3;
+      return [innerShape[0], innerShape[1], innerShape[2], channels];
     }
     return innerShape;
   }
