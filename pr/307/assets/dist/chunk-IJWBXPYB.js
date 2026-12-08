@@ -148,7 +148,7 @@ import {
   warnDropped,
   warnDroppedCarry,
   writePreviewH5
-} from "./chunk-CS27FCPN.js";
+} from "./chunk-VMMPBA4B.js";
 import {
   openGdrive
 } from "./chunk-RC2FIFDH.js";
@@ -13751,7 +13751,7 @@ async function detectSeries(file, options = {}) {
         shape = [...shape.slice(0, r - 3), H, W, S];
         axes = `${axes.slice(0, r - 3)}${axes.slice(r - 2)}${axes[r - 3]}`;
       }
-      const multiSeries2 = count === 1 && await nextPageIsAlike(file, p0);
+      const multiSeries2 = (!options.format || options.format === "multi_page") && await continuesPast(file, p0, count, options);
       const series = {
         kind: "shaped",
         shape,
@@ -13763,6 +13763,7 @@ async function detectSeries(file, options = {}) {
         samples: S,
         planesFirst
       };
+      if (multiSeries2) return series;
       const format = options.format ?? detectLayout(series, p0);
       if (await available(0, count, format) === count) return series;
     }
@@ -13798,6 +13799,15 @@ async function detectSeries(file, options = {}) {
     order: "TZC",
     samples: S
   };
+}
+async function continuesPast(file, p0, count, { format, knownPageCount }) {
+  const pages = format === "multi_page";
+  if (pages && knownPageCount !== void 0) return knownPageCount > count;
+  if (count === 1) return nextPageIsAlike(file, p0);
+  const next = await file.contiguousPagesContinue(count);
+  if (next !== null) return next;
+  const run = pages ? await file.uniformRunLength() : await file.uniformRunWithin(MAX_COUNT_READS);
+  return run !== null && run > count;
 }
 async function nextPageIsAlike(file, p0) {
   if (!await file.hasPage(1)) return false;

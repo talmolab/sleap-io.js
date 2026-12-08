@@ -44,7 +44,7 @@ import {
   unreadMembers,
   unreadMetadataMembers,
   unreadTableMembers
-} from "./chunk-CS27FCPN.js";
+} from "./chunk-VMMPBA4B.js";
 import "./chunk-3UBNQTMV.js";
 
 // src/lite.ts

@@ -3106,12 +3106,22 @@ declare class TiffFile {
      */
     contiguousCapacity(): Promise<number>;
     /**
-     * Whether the file lists pages `0..count-1` with contiguous data, checked
-     * without walking to the last one: IFDs of such a series are evenly spaced
-     * after page 0's, so the last one's place is predicted, and it must point at
-     * the last page's data.
+     * Whether the file lists pages `0..count-1` with contiguous data (see
+     * {@link lastContiguousIfd}).
      */
     listsContiguousPages(count: number): Promise<boolean>;
+    /**
+     * Whether a page like page 0 follows the contiguous pages `0..count-1`; null
+     * when the file does not list those (see {@link listsContiguousPages}).
+     */
+    contiguousPagesContinue(count: number): Promise<boolean | null>;
+    /**
+     * The IFD of page `count - 1` of a series with contiguous data, found without
+     * walking to it: IFDs of such a series are evenly spaced after page 0's, so
+     * the last one's place is predicted, and it must point at the last page's
+     * data. Null when it is not there.
+     */
+    private lastContiguousIfd;
     /** Whether {@link setContiguousPages} is in effect. */
     get contiguous(): boolean;
     /**
@@ -3121,7 +3131,7 @@ declare class TiffFile {
     pageCount(): Promise<number>;
     /**
      * {@link pageCount} if it can be found in about `maxReads` reads of the
-     * source, else null. (Reads, not IFDs: a compact IFD table of thousands of
+     * source since it was opened, else null. (Reads, not IFDs: a compact IFD table of thousands of
      * pages takes a few, IFDs spread among the image data one each.)
      */
     pageCountWithin(maxReads: number): Promise<number | null>;
