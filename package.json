@@ -1,6 +1,6 @@
 {
   "name": "@talmolab/sleap-io.js",
-  "version": "0.6.0-alpha.3",
+  "version": "0.6.0-alpha.4",
   "private": false,
   "type": "module",
   "exports": {

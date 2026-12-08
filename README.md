@@ -126,7 +126,7 @@ import { loadVideo, TiffVideoBackend } from "@talmolab/sleap-io.js";
 
 // A path (Node), URL, File/Blob (browser) or RangeSource; read lazily.
 const video = await loadVideo("/data/stack.tif");
-video.shape;                              // [frames, height, width, 1 | 3]
+video.shape;                              // [frames, height, width, channels]
 video.dtype;                              // e.g. "uint16"
 const img = await video.getFrame(0);      // 8-bit RGBA ImageData
 const raw = await video.getRawFrame(0);   // { data: Uint16Array, min, max, ... }
