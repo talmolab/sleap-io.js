@@ -14,7 +14,12 @@
  * @module
  */
 
-import type { VideoBackend, VideoFrame, GetFrameOptions } from "./backend.js";
+import type {
+  VideoBackend,
+  VideoCacheOptions,
+  VideoFrame,
+  GetFrameOptions,
+} from "./backend.js";
 import {
   type Mp4ParseResult,
   type Mp4Sample,
@@ -24,6 +29,7 @@ import {
   markViewed,
   nextUncached,
   pickEvictionVictim,
+  trimViewed,
   viewedFrameCapacity,
   shouldDecodeAhead,
 } from "./mp4-decode-core.js";
@@ -33,6 +39,18 @@ import {
   type WorkerOutMessage,
   createDecodeWorker,
 } from "./mp4box-decode-worker.js";
+import {
+  checkCacheOptions,
+  closeBitmap,
+  evictableKeys,
+  frameCount,
+  readAcrossClears,
+} from "./frame-cache.js";
+import {
+  type FrameCacheBudget,
+  type FrameCacheShare,
+  bitmapBytes,
+} from "./frame-cache-budget.js";
 
 const DEFAULT_CACHE_SIZE = 120;
 const DEFAULT_LOOKAHEAD = 60;
@@ -71,6 +89,8 @@ export interface WorkerBackendParams {
   lookahead?: number;
   /** Injectable worker factory (defaults to the real blob worker). For tests. */
   createWorker?: () => WorkerLike;
+  /** Memory budget shared with other backends' frame caches. */
+  cacheBudget?: FrameCacheBudget;
 }
 
 interface PendingRead {
@@ -111,6 +131,14 @@ export class WorkerMp4BoxBackend implements VideoBackend {
   private aheadReqId: number | null;
   private aheadInFlight: boolean;
   private closed: boolean;
+  /** Bumped by {@link clearCache}; lets a read notice its frame was closed. */
+  private cacheEpoch = 0;
+  /** `samples` index of the newest non-pinned read that missed the cache. */
+  private latestDemand: number | null = null;
+  /** This backend's part of a shared {@link FrameCacheBudget}, if any. */
+  private share: FrameCacheShare | null;
+  /** `samples` index of the frame {@link getFrame} returned last. */
+  private lastReturned: number | null = null;
 
   /** Resolves once the worker reports `ready`; rejects on `unsupported`. */
   readonly ready: Promise<void>;
@@ -135,6 +163,10 @@ export class WorkerMp4BoxBackend implements VideoBackend {
     this.aheadReqId = null;
     this.aheadInFlight = false;
     this.closed = false;
+    this.share =
+      params.cacheBudget?.join({
+        evictForBudget: (bytes) => this.evictForBudget(bytes),
+      }) ?? null;
 
     this.ready = new Promise<void>((resolve, reject) => {
       this.resolveReady = resolve;
@@ -234,6 +266,26 @@ export class WorkerMp4BoxBackend implements VideoBackend {
     frameIndex: number,
     opts?: GetFrameOptions,
   ): Promise<VideoFrame | null> {
+    const index = frameIndex + this.hiddenLeadingFrames;
+    this.share?.touch();
+    // A clearCache() between the target bitmap's arrival and this read
+    // returning closes it: read it again unless a newer read took over.
+    return readAcrossClears(
+      () => this.readFrame(frameIndex, opts),
+      () => this.cacheEpoch,
+      (frame) => this.cache.get(index) === frame,
+      () =>
+        !this.closed &&
+        !opts?.signal?.aborted &&
+        (opts?.pinned === true || this.latestDemand === index),
+    );
+  }
+
+  /** One attempt of {@link getFrame} (public frame index). */
+  private async readFrame(
+    frameIndex: number,
+    opts?: GetFrameOptions,
+  ): Promise<VideoFrame | null> {
     await this.ready;
     // Public frame index → samples index (skips edit-list-hidden frames, #274).
     if (frameIndex < 0) return null;
@@ -245,6 +297,7 @@ export class WorkerMp4BoxBackend implements VideoBackend {
       return this.noteReturned(frameIndex, this.cache.get(frameIndex), opts);
     }
 
+    if (!opts?.pinned) this.latestDemand = frameIndex;
     // A demand read preempts speculative decode-ahead (frees the worker queue).
     if (this.aheadInFlight && this.aheadReqId != null) {
       this.worker.postMessage({ type: "abort", reqId: this.aheadReqId });
@@ -343,6 +396,7 @@ export class WorkerMp4BoxBackend implements VideoBackend {
     if (cached === frame) {
       this.cache.delete(frameIndex);
       this.cache.set(frameIndex, cached);
+      this.lastReturned = frameIndex;
       if (!opts?.pinned) {
         markViewed(
           this.viewed,
@@ -359,6 +413,7 @@ export class WorkerMp4BoxBackend implements VideoBackend {
     // Public frame index → samples index (#274).
     fromFrame = Math.max(0, fromFrame) + this.hiddenLeadingFrames;
     if (opts?.signal?.aborted) return;
+    this.share?.touch();
     if (this.aheadInFlight) return; // coalesce: one ahead task at a time
     const has = (i: number) => this.cache.has(i);
     if (
@@ -427,31 +482,96 @@ export class WorkerMp4BoxBackend implements VideoBackend {
   private addToCache(frameIndex: number, bitmap: ImageBitmap): void {
     const existing = this.cache.get(frameIndex);
     if (existing && existing !== bitmap) {
-      try {
-        existing.close();
-      } catch {
-        // ignore
-      }
+      this.share?.remove(this.frameBytes(existing));
+      closeBitmap(existing);
       this.cache.delete(frameIndex);
     }
     if (!this.cache.has(frameIndex) && this.cache.size >= this.cacheSize) {
       // Evict the oldest speculative frame first; frames a caller was shown
       // are evicted only when nothing else is left (issue #242).
       const victim = pickEvictionVictim(this.cache.keys(), this.viewed);
-      if (victim !== undefined) {
-        const evicted = this.cache.get(victim);
-        if (evicted) {
-          try {
-            evicted.close();
-          } catch {
-            // ignore
-          }
-        }
-        this.cache.delete(victim);
-        this.viewed.delete(victim);
-      }
+      if (victim !== undefined) this.dropFrame(victim);
     }
+    const added = existing !== bitmap;
     this.cache.set(frameIndex, bitmap);
+    if (added) this.share?.add(this.frameBytes(bitmap));
+  }
+
+  /** Close and forget one cached frame; returns the bytes it held. */
+  private dropFrame(frameIndex: number): number {
+    const bitmap = this.cache.get(frameIndex);
+    if (!bitmap) return 0;
+    const bytes = this.frameBytes(bitmap);
+    this.share?.remove(bytes);
+    closeBitmap(bitmap);
+    this.cache.delete(frameIndex);
+    this.viewed.delete(frameIndex);
+    return bytes;
+  }
+
+  /** Decoded size of a cached frame (read it before closing the bitmap). */
+  private frameBytes(bitmap: ImageBitmap): number {
+    return bitmapBytes(bitmap, this.shape?.[2], this.shape?.[1]);
+  }
+
+  /**
+   * Evict for the shared budget, in the order a full cache evicts (frames
+   * never returned first, oldest first), sparing the frame returned last.
+   */
+  private evictForBudget(bytes: number): number {
+    let freed = 0;
+    while (freed < bytes) {
+      const victim = pickEvictionVictim(
+        evictableKeys(this.cache.keys(), this.lastReturned),
+        this.viewed,
+      );
+      if (victim === undefined) break;
+      freed += this.dropFrame(victim);
+    }
+    // A read waiting on an evicted frame reads it again.
+    if (freed > 0) this.cacheEpoch += 1;
+    return freed;
+  }
+
+  /**
+   * Change `cacheSize` and/or `lookahead` (see
+   * {@link VideoBackend.setCacheOptions}); other options are ignored. They
+   * apply to reads posted from now on; a smaller cache evicts at once,
+   * speculative frames before viewed ones, as a full cache does.
+   */
+  setCacheOptions(options: VideoCacheOptions): void {
+    checkCacheOptions(options);
+    if (options.lookahead !== undefined) {
+      this.lookahead = frameCount(options.lookahead);
+    }
+    if (options.cacheSize !== undefined) {
+      this.cacheSize = frameCount(options.cacheSize);
+      if (this.cache.size > this.cacheSize) this.cacheEpoch += 1;
+      while (this.cache.size > this.cacheSize) {
+        const victim = pickEvictionVictim(this.cache.keys(), this.viewed);
+        if (victim === undefined) break;
+        this.dropFrame(victim);
+      }
+      trimViewed(this.viewed, viewedFrameCapacity(this.cacheSize));
+    }
+  }
+
+  /**
+   * Close and drop every cached frame; the worker keeps its decoder and byte
+   * source (see {@link VideoBackend.clearCache}). Decode-ahead in flight is
+   * aborted. Bitmaps the worker still sends for reads in flight are cached
+   * as usual, and a pending {@link getFrame} whose frame this closed reads it
+   * again.
+   */
+  clearCache(): void {
+    if (this.closed) return;
+    if (this.aheadInFlight && this.aheadReqId != null) {
+      this.worker.postMessage({ type: "abort", reqId: this.aheadReqId });
+    }
+    this.cacheEpoch += 1;
+    for (const index of [...this.cache.keys()]) this.dropFrame(index);
+    this.viewed.clear();
+    this.lastReturned = null;
   }
 
   close(): void {
@@ -475,6 +595,7 @@ export class WorkerMp4BoxBackend implements VideoBackend {
     });
     this.cache.clear();
     this.viewed.clear();
+    this.share?.leave();
     this.pending.forEach((pending) => {
       if (!pending.settled) {
         pending.settled = true;

@@ -176,6 +176,14 @@ export function markViewed(
 ): void {
   viewed.delete(frame);
   if (capacity > 0) viewed.add(frame);
+  trimViewed(viewed, capacity);
+}
+
+/**
+ * Drop the oldest entries of the `viewed` set beyond `capacity` (after the
+ * cache shrank). Dropped frames stay cached, unprotected.
+ */
+export function trimViewed(viewed: Set<number>, capacity: number): void {
   while (viewed.size > capacity) {
     const oldest = viewed.values().next();
     if (oldest.done) break;

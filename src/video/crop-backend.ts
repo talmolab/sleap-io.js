@@ -16,6 +16,7 @@
 
 import type {
   VideoBackend,
+  VideoCacheOptions,
   VideoFrame,
   GetFrameOptions,
   GetRawFrameOptions,
@@ -321,6 +322,23 @@ export class CropVideoBackend implements VideoBackend {
     points: FlatPoints | PointPairs,
   ): FlatPoints | [number, number][] {
     return uncropPoints(points as FlatPoints, this.crop);
+  }
+
+  /**
+   * Forward to the wrapped backend's `clearCache` (a no-op when it has
+   * none). An inner shared by several crops (`shareDecode`) is cleared for
+   * all of them.
+   */
+  clearCache(): void {
+    this.inner.clearCache?.();
+  }
+
+  /**
+   * Forward to the wrapped backend's `setCacheOptions` (a no-op when it has
+   * none).
+   */
+  setCacheOptions(options: VideoCacheOptions): void {
+    this.inner.setCacheOptions?.(options);
   }
 
   /**

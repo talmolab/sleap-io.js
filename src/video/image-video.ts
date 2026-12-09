@@ -23,8 +23,16 @@ import type {
   PixelDtype,
   RawPixelFrame,
   VideoBackend,
+  VideoCacheOptions,
   VideoFrame,
 } from "./backend.js";
+import { checkCacheOptions, frameCount } from "./frame-cache.js";
+import {
+  type FrameCacheBudget,
+  type FrameCacheShare,
+  leaveOnFailure,
+  reportTo,
+} from "./frame-cache-budget.js";
 import { decodeEncoded } from "./image-decode.js";
 import { getImageBytesReader, type ImageBytesReader } from "./image-source.js";
 import { LruCache } from "./lru-cache.js";
@@ -137,6 +145,8 @@ export interface ImageVideoOptions {
    * {@link ImageVideoBackend.displayRange}).
    */
   displayRange?: DisplayRange;
+  /** Memory budget shared with other backends' frame caches. */
+  cacheBudget?: FrameCacheBudget;
 }
 
 /**
@@ -204,6 +214,8 @@ export class ImageVideoBackend implements VideoBackend {
    * callers normally ignore it.
    */
   lastPrefetch: Promise<void> = Promise.resolve();
+  /** This backend's part of a shared {@link FrameCacheBudget}, if any. */
+  private share: FrameCacheShare | null;
 
   private constructor(
     filename: string[],
@@ -216,16 +228,27 @@ export class ImageVideoBackend implements VideoBackend {
       prefetchConcurrency: number;
       prefetchAhead: number;
       prefetchBehind: number;
+      cacheBudget?: FrameCacheBudget;
     },
   ) {
     this.filename = filename;
     this.reader = reader;
     this.files = files;
     this.shape = shape;
-    this.bytesCache = new LruCache(cfg.bytesCacheBytes, (b) => b.byteLength);
+    this.share =
+      cfg.cacheBudget?.join({
+        evictForBudget: (bytes) => this.evictForBudget(bytes),
+      }) ?? null;
+    const report = reportTo(() => this.share);
+    this.bytesCache = new LruCache(
+      cfg.bytesCacheBytes,
+      (b) => b.byteLength,
+      report,
+    );
     this.decodedCache = new LruCache(
       cfg.decodedCacheBytes,
       (f) => f.data.byteLength,
+      report,
     );
     this.prefetchConcurrency = cfg.prefetchConcurrency;
     this.prefetchAhead = cfg.prefetchAhead;
@@ -285,13 +308,17 @@ export class ImageVideoBackend implements VideoBackend {
           opts.prefetchConcurrency ?? DEFAULT_PREFETCH_CONCURRENCY,
         prefetchAhead: opts.prefetchAhead ?? DEFAULT_PREFETCH_AHEAD,
         prefetchBehind: opts.prefetchBehind ?? DEFAULT_PREFETCH_BEHIND,
+        cacheBudget: opts.cacheBudget,
       },
     );
     if (opts.displayRange) be.explicitRange = [...opts.displayRange];
     // Seed the cache with frame 0 (decoded up front when no shape was given).
     if (seedBytes) {
       be.bytesCache.set(0, seedBytes);
-      const seedFrame = await be.decodeFrame(0, seedBytes);
+      const seedFrame = await leaveOnFailure(
+        be.share,
+        be.decodeFrame(0, seedBytes),
+      );
       be.decodedCache.set(0, seedFrame);
       be.shape = [
         frames,
@@ -416,6 +443,7 @@ export class ImageVideoBackend implements VideoBackend {
   ): Promise<RawPixelFrame | null> {
     if (frameIndex < 0 || frameIndex >= this.filename.length) return null;
     if (opts?.signal?.aborted) return null;
+    this.share?.touch();
     const bytes = await this.startRead(frameIndex);
     if (opts?.signal?.aborted) return null;
     if (isTiffBytes(bytes)) {
@@ -433,6 +461,7 @@ export class ImageVideoBackend implements VideoBackend {
     opts?: GetFrameOptions,
   ): Promise<VideoFrame | null> {
     if (frameIndex < 0 || frameIndex >= this.filename.length) return null;
+    this.share?.touch();
     // Kick off read-ahead before serving (so cache hits still prefetch ahead),
     // unless the caller opted out (e.g. while scrubbing, where read-ahead frames
     // are scrubbed past and just saturate I/O — slowing the requested frame).
@@ -551,9 +580,60 @@ export class ImageVideoBackend implements VideoBackend {
     }
   }
 
+  /**
+   * Drop both cache tiers (read bytes and decoded frames), keeping the file
+   * list and reader (see {@link VideoBackend.clearCache}). Read-ahead stops
+   * starting new reads; reads already in flight still land in the bytes tier.
+   * Frames returned earlier stay usable (`ImageData` is never closed).
+   */
+  clearCache(): void {
+    this.prefetchGen++;
+    this.bytesCache.clear();
+    this.decodedCache.clear();
+  }
+
+  /**
+   * Change `bytesCacheBytes`, `decodedCacheBytes`, `prefetchAhead` and/or
+   * `prefetchBehind` (see {@link VideoBackend.setCacheOptions}); other
+   * options are ignored. A smaller tier evicts its least recently used
+   * entries at once; read-ahead sizes apply from the next `getFrame`.
+   */
+  setCacheOptions(options: VideoCacheOptions): void {
+    checkCacheOptions(options);
+    if (options.bytesCacheBytes !== undefined) {
+      this.bytesCache.setMaxBytes(options.bytesCacheBytes);
+    }
+    if (options.decodedCacheBytes !== undefined) {
+      this.decodedCache.setMaxBytes(options.decodedCacheBytes);
+    }
+    if (options.prefetchAhead !== undefined) {
+      this.prefetchAhead = frameCount(options.prefetchAhead);
+    }
+    if (options.prefetchBehind !== undefined) {
+      this.prefetchBehind = frameCount(options.prefetchBehind);
+    }
+  }
+
+  /**
+   * Evict for the shared budget: decoded frames first (rebuilt from the bytes
+   * tier without a read), then read bytes, least recently used first.
+   * `ImageData` is never closed, so frames returned earlier stay usable.
+   */
+  private evictForBudget(bytes: number): number {
+    let freed = 0;
+    while (freed < bytes && this.decodedCache.size > 0) {
+      freed += this.decodedCache.evictOldest();
+    }
+    while (freed < bytes && this.bytesCache.size > 0) {
+      freed += this.bytesCache.evictOldest();
+    }
+    return freed;
+  }
+
   close(): void {
     this.bytesCache.clear();
     this.decodedCache.clear();
     this.inflight.clear();
+    this.share?.leave();
   }
 }

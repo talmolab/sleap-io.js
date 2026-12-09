@@ -108,6 +108,7 @@ import {
   createVideoBackend,
   UnsupportedVideoFormatError,
   isImageSource,
+  type VideoBackendCacheOptions,
 } from "../../video/factory.js";
 import { type TiffLayout, isTiffLayout } from "../../video/tiff/series.js";
 import {
@@ -245,6 +246,12 @@ export async function readSlp(
      * drop. Files before 3.0 ignore it.
      */
     format3?: Format3Option;
+    /**
+     * Frame-cache sizes and a shared `FrameCacheBudget` for the video
+     * backends this read opens (see `VideoBackendCacheOptions`). Default: each
+     * backend's own defaults.
+     */
+    videoCache?: VideoBackendCacheOptions;
   } & LegacyPointsOptions,
 ): Promise<Labels> {
   // `total` is derived from the stage list (single source of truth) so the
@@ -262,6 +269,7 @@ export async function readSlp(
   // `.slp` with headers.
   const remote = {
     urlHeaders: options?.h5?.headers,
+    videoCache: options?.videoCache,
   };
   try {
     report(0); // Reading metadata
@@ -701,6 +709,12 @@ export async function readSlpLazy(
      * drop. Files before 3.0 ignore it.
      */
     format3?: Format3Option;
+    /**
+     * Frame-cache sizes and a shared `FrameCacheBudget` for the video
+     * backends this read opens (see `VideoBackendCacheOptions`). Default: each
+     * backend's own defaults.
+     */
+    videoCache?: VideoBackendCacheOptions;
   } & LegacyPointsOptions,
 ): Promise<Labels> {
   // `total` is derived from the stage list (single source of truth) so the
@@ -715,6 +729,7 @@ export async function readSlpLazy(
   const { file, close } = await openH5File(source, options?.h5);
   const remote = {
     urlHeaders: options?.h5?.headers,
+    videoCache: options?.videoCache,
   };
   try {
     report(0); // Reading metadata
@@ -1199,6 +1214,7 @@ async function readVideos(
   onVideoProgress?: (current: number, total: number) => void,
   remote?: {
     urlHeaders?: Record<string, string>;
+    videoCache?: VideoBackendCacheOptions;
   },
 ): Promise<Video[]> {
   if (!dataset) return [];
@@ -1375,6 +1391,7 @@ async function readVideos(
             // factory only uses them for URL-backed backends; embedded/local
             // backends ignore them.
             headers: urlHeaders,
+            ...remote?.videoCache,
           });
         } catch (err) {
           // Resilient load: a single video whose backend can't be built — an

@@ -74,4 +74,34 @@ describe("LruCache", () => {
     expect(c.size).toBe(0);
     expect(c.totalBytes).toBe(0);
   });
+
+  it("setMaxBytes evicts least-recently-used entries at once (#311)", () => {
+    const c = new LruCache<string, number>(100, sizeIsValue);
+    c.set("a", 30);
+    c.set("b", 30);
+    c.set("c", 30);
+    c.get("a"); // a is now the most recent
+    c.setMaxBytes(50);
+    expect([...c.keys()]).toEqual(["a"]);
+    expect(c.totalBytes).toBe(30);
+    expect(c.budget).toBe(50);
+    // Unlike eviction on set, the last entry goes too when it alone is over.
+    c.setMaxBytes(10);
+    expect(c.size).toBe(0);
+    expect(c.totalBytes).toBe(0);
+    // The new budget governs later sets.
+    c.set("d", 8);
+    c.set("e", 8);
+    expect([...c.keys()]).toEqual(["e"]);
+  });
+
+  it("evictOldest drops the least-recently-used entry and returns its size", () => {
+    const c = new LruCache<string, number>(100, sizeIsValue);
+    expect(c.evictOldest()).toBe(0);
+    c.set("a", 10);
+    c.set("b", 20);
+    expect(c.evictOldest()).toBe(10);
+    expect([...c.keys()]).toEqual(["b"]);
+    expect(c.totalBytes).toBe(20);
+  });
 });

@@ -195,4 +195,119 @@ describe("AviVideoBackend", () => {
     backend.close();
     expect(await backend.getFrame(0)).toBeNull(); // frameCount reset → out of range
   });
+
+  describe("clearCache (#311)", () => {
+    type TrackedBitmap = { width: number; closed: boolean; close(): void };
+    function trackBitmaps(onMake?: (count: number) => void) {
+      const made: TrackedBitmap[] = [];
+      (globalThis as any).createImageBitmap = async () => {
+        const bitmap: TrackedBitmap = {
+          width: 384,
+          closed: false,
+          close() {
+            this.closed = true;
+          },
+        };
+        made.push(bitmap);
+        onMake?.(made.length);
+        return bitmap;
+      };
+      return made;
+    }
+
+    it("closes cached frames and keeps the backend usable", async () => {
+      const made = trackBitmaps();
+      const { AviVideoBackend } = await loadBackend();
+      const backend = await AviVideoBackend.fromBlob(
+        new Blob(["x"]),
+        "clip.avi",
+      );
+      await backend.getFrame(3);
+      expect(made.length).toBeGreaterThan(1);
+      backend.clearCache();
+      expect(made.every((b) => b.closed)).toBe(true);
+      const again = (await backend.getFrame(3)) as unknown as TrackedBitmap;
+      expect(again.closed).toBe(false);
+      backend.close();
+    });
+
+    it("a clear during a decode leaks nothing and the read gets an open frame", async () => {
+      let backend: any;
+      let cleared = false;
+      // getFrame(3) decodes 3..9; frame 3 is the first bitmap. Clear at the
+      // 5th, after it was cached.
+      const made = trackBitmaps((count) => {
+        if (count === 5 && !cleared) {
+          cleared = true;
+          backend.clearCache();
+        }
+      });
+      const { AviVideoBackend } = await loadBackend();
+      backend = await AviVideoBackend.fromBlob(new Blob(["x"]), "clip.avi");
+      const frame = (await backend.getFrame(3)) as TrackedBitmap;
+      expect(cleared).toBe(true);
+      expect(frame).not.toBeNull();
+      expect(frame.closed).toBe(false);
+      const cached = new Set(backend.cache.values());
+      expect(made.every((b) => b.closed || cached.has(b))).toBe(true);
+      backend.close();
+    });
+  });
+
+  it("setCacheOptions shrinks the cache at once (#311)", async () => {
+    const made: Array<{ width: number; closed: boolean; close(): void }> = [];
+    (globalThis as any).createImageBitmap = async () => {
+      const bitmap = {
+        width: 384,
+        closed: false,
+        close() {
+          this.closed = true;
+        },
+      };
+      made.push(bitmap);
+      return bitmap;
+    };
+    const { AviVideoBackend } = await loadBackend();
+    const backend = await AviVideoBackend.fromBlob(new Blob(["x"]), "clip.avi");
+    await backend.getFrame(0); // caches 0..8
+    expect(made.length).toBe(9);
+    backend.setCacheOptions({ cacheSize: 2 });
+    expect(made.filter((b) => !b.closed)).toHaveLength(2);
+    expect(() => backend.setCacheOptions({ cacheSize: -2 })).toThrow(
+      RangeError,
+    );
+    backend.close();
+  });
+
+  it("shares a cacheBudget: the other video is evicted, sparing its last frame (#311)", async () => {
+    (globalThis as any).createImageBitmap = async () => ({
+      width: 384,
+      height: 384,
+      closed: false,
+      close() {
+        this.closed = true;
+      },
+    });
+    const FRAME = 384 * 384 * 4;
+    const { AviVideoBackend } = await loadBackend();
+    const { FrameCacheBudget } = await import(
+      "../../src/video/frame-cache-budget.js"
+    );
+    const budget = new FrameCacheBudget(10 * FRAME);
+    const a = await AviVideoBackend.fromBlob(new Blob(["x"]), "a.avi", {
+      cacheBudget: budget,
+    });
+    const b = await AviVideoBackend.fromBlob(new Blob(["x"]), "b.avi", {
+      cacheBudget: budget,
+    });
+    const shown = (await a.getFrame(1)) as any; // caches 1..9
+    expect(budget.totalBytes).toBe(9 * FRAME);
+    await b.getFrame(0); // caches 0..8: a gives up 8, keeps frame 1
+    expect(budget.totalBytes).toBe(10 * FRAME);
+    expect([...(a as any).cache.keys()]).toEqual([1]);
+    expect(shown.closed).toBe(false);
+    a.close();
+    b.close();
+    expect(budget.totalBytes).toBe(0);
+  });
 });

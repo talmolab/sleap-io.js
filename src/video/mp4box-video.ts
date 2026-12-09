@@ -3,6 +3,7 @@ import {
   type VideoFrame,
   type GetFrameOptions,
   type RangeSource,
+  type VideoCacheOptions,
   isRangeSource,
 } from "./backend.js";
 import {
@@ -17,8 +18,21 @@ import {
   computeCacheWindow,
   markViewed,
   pickEvictionVictim,
+  trimViewed,
   viewedFrameCapacity,
 } from "./mp4-decode-core.js";
+import {
+  checkCacheOptions,
+  closeBitmap,
+  frameCount,
+  evictableKeys,
+  readAcrossClears,
+} from "./frame-cache.js";
+import {
+  type FrameCacheBudget,
+  type FrameCacheShare,
+  bitmapBytes,
+} from "./frame-cache-budget.js";
 
 // Environment/capability probes, evaluated at call time rather than captured in
 // module-level consts. A module-level capture is frozen at first import, which
@@ -135,12 +149,20 @@ export class Mp4BoxVideoBackend implements VideoBackend {
   private aheadScheduled: boolean;
   /** Extra HTTP headers (e.g. Authorization) applied to every byte fetch. */
   private headers: Record<string, string>;
+  /** Bumped by {@link clearCache}; lets a read notice its frame was closed. */
+  private cacheEpoch = 0;
+  /** This backend's part of a shared {@link FrameCacheBudget}, if any. */
+  private share: FrameCacheShare | null;
+  /** `samples` index of the frame {@link getFrame} returned last. */
+  private lastReturned: number | null = null;
 
   constructor(
     source: string | File | Blob | RangeSource,
     options?: {
       cacheSize?: number;
       lookahead?: number;
+      /** Memory budget shared with other backends' frame caches. */
+      cacheBudget?: FrameCacheBudget;
       headers?: Record<string, string>;
       /** Display name when the source carries none (e.g. a {@link RangeSource}). */
       filename?: string;
@@ -188,6 +210,11 @@ export class Mp4BoxVideoBackend implements VideoBackend {
       this.supportsRangeRequests = false;
     }
 
+    this.share =
+      options?.cacheBudget?.join({
+        evictForBudget: (bytes) => this.evictForBudget(bytes),
+      }) ?? null;
+
     this.ready = this.init();
   }
 
@@ -200,7 +227,25 @@ export class Mp4BoxVideoBackend implements VideoBackend {
     if (frameIndex < 0) return null;
     frameIndex += this.hiddenLeadingFrames;
     if (frameIndex < 0 || frameIndex >= this.samples.length) return null;
+    this.share?.touch();
+    const index = frameIndex;
+    // A clearCache() while the decode runs can close the frame before it is
+    // returned: decode it again unless a newer read took over.
+    return readAcrossClears(
+      () => this.readFrame(index, opts),
+      () => this.cacheEpoch,
+      (frame) => this.cache.get(index) === frame,
+      () =>
+        !opts?.signal?.aborted &&
+        (opts?.pinned === true || this.latestRequestedFrame === index),
+    );
+  }
 
+  /** One attempt of {@link getFrame}, for a `samples` index. */
+  private async readFrame(
+    frameIndex: number,
+    opts?: GetFrameOptions,
+  ): Promise<ImageBitmap | null> {
     if (this.cache.has(frameIndex)) {
       return this.takeFromCache(frameIndex, opts);
     }
@@ -246,6 +291,7 @@ export class Mp4BoxVideoBackend implements VideoBackend {
     if (!bitmap) return null;
     this.cache.delete(frameIndex);
     this.cache.set(frameIndex, bitmap);
+    this.lastReturned = frameIndex;
     if (!opts?.pinned) {
       markViewed(this.viewed, frameIndex, viewedFrameCapacity(this.cacheSize));
     }
@@ -267,6 +313,7 @@ export class Mp4BoxVideoBackend implements VideoBackend {
     // Public frame index → samples index (#274).
     fromFrame = Math.max(0, fromFrame) + this.hiddenLeadingFrames;
     if (opts?.signal?.aborted) return;
+    this.share?.touch();
     // Coalesce: one ahead task at a time. Repeat calls during playback no-op
     // until the current one finishes (which re-checks coverage next call).
     if (this.aheadScheduled) return;
@@ -355,6 +402,44 @@ export class Mp4BoxVideoBackend implements VideoBackend {
     return Math.max(0, this.findKeyframeBefore(clamped) - hidden);
   }
 
+  /**
+   * Close and drop every cached frame, keeping the parsed sample table, the
+   * decoder config and the byte source (see {@link VideoBackend.clearCache}).
+   * Decode-ahead in flight is cancelled; a demand decode in flight caches the
+   * frames it still produces, and its {@link getFrame} decodes its frame again
+   * if this closed it.
+   */
+  clearCache(): void {
+    this.aheadAbort?.abort();
+    this.cacheEpoch += 1;
+    for (const index of [...this.cache.keys()]) this.dropFrame(index);
+    this.viewed.clear();
+    this.lastReturned = null;
+  }
+
+  /**
+   * Change `cacheSize` and/or `lookahead` (see
+   * {@link VideoBackend.setCacheOptions}); other options are ignored. A
+   * smaller cache evicts at once, speculative frames before viewed ones, as
+   * a full cache does.
+   */
+  setCacheOptions(options: VideoCacheOptions): void {
+    checkCacheOptions(options);
+    if (options.lookahead !== undefined) {
+      this.lookahead = frameCount(options.lookahead);
+    }
+    if (options.cacheSize !== undefined) {
+      this.cacheSize = frameCount(options.cacheSize);
+      if (this.cache.size > this.cacheSize) this.cacheEpoch += 1;
+      while (this.cache.size > this.cacheSize) {
+        const victim = pickEvictionVictim(this.cache.keys(), this.viewed);
+        if (victim === undefined) break;
+        this.dropFrame(victim);
+      }
+      trimViewed(this.viewed, viewedFrameCapacity(this.cacheSize));
+    }
+  }
+
   close(): void {
     if (this.decoder) {
       try {
@@ -369,6 +454,7 @@ export class Mp4BoxVideoBackend implements VideoBackend {
     });
     this.cache.clear();
     this.viewed.clear();
+    this.share?.leave();
     this.fileBlob = null;
     this.rangeSource = null;
   }
@@ -783,18 +869,54 @@ export class Mp4BoxVideoBackend implements VideoBackend {
   private addToCache(frameIndex: number, bitmap: ImageBitmap): void {
     const existing = this.cache.get(frameIndex);
     if (existing) {
-      if (existing !== bitmap) existing.close();
+      if (existing !== bitmap) {
+        this.share?.remove(this.frameBytes(existing));
+        existing.close();
+      }
       this.cache.delete(frameIndex);
     } else if (this.cache.size >= this.cacheSize) {
       // Evict the oldest speculative frame first; frames a caller was shown
       // are evicted only when nothing else is left (issue #242).
       const victim = pickEvictionVictim(this.cache.keys(), this.viewed);
-      if (victim !== undefined) {
-        this.cache.get(victim)?.close();
-        this.cache.delete(victim);
-        this.viewed.delete(victim);
-      }
+      if (victim !== undefined) this.dropFrame(victim);
     }
     this.cache.set(frameIndex, bitmap);
+    if (existing !== bitmap) this.share?.add(this.frameBytes(bitmap));
+  }
+
+  /** Close and forget one cached frame; returns the bytes it held. */
+  private dropFrame(frameIndex: number): number {
+    const bitmap = this.cache.get(frameIndex);
+    if (!bitmap) return 0;
+    const bytes = this.frameBytes(bitmap);
+    this.share?.remove(bytes);
+    closeBitmap(bitmap);
+    this.cache.delete(frameIndex);
+    this.viewed.delete(frameIndex);
+    return bytes;
+  }
+
+  /** Decoded size of a cached frame (read it before closing the bitmap). */
+  private frameBytes(bitmap: ImageBitmap): number {
+    return bitmapBytes(bitmap, this.shape?.[2], this.shape?.[1]);
+  }
+
+  /**
+   * Evict for the shared budget, in the order a full cache evicts (frames
+   * never returned first, oldest first), sparing the frame returned last.
+   */
+  private evictForBudget(bytes: number): number {
+    let freed = 0;
+    while (freed < bytes) {
+      const victim = pickEvictionVictim(
+        evictableKeys(this.cache.keys(), this.lastReturned),
+        this.viewed,
+      );
+      if (victim === undefined) break;
+      freed += this.dropFrame(victim);
+    }
+    // A read waiting on an evicted frame decodes it again.
+    if (freed > 0) this.cacheEpoch += 1;
+    return freed;
   }
 }
