@@ -182,10 +182,13 @@ export interface VideoBackend {
    * it. An `ImageBitmap` (the mp4, MediaBunny and AVI backends) stays open
    * until the caller's code next yields (an `await`, or returning to the event
    * loop), unless the caller itself calls {@link clearCache},
-   * {@link setCacheOptions} or {@link close} on this backend before then; after that, any call into the backend may
-   * close it. Copy it (e.g. `drawImage` onto your own canvas) before your
-   * next `await` if you need it longer. `ImageData` frames (image sequences,
-   * TIFF) are never closed, only dropped from the cache.
+   * {@link setCacheOptions} or {@link close} on this backend before then.
+   * After that, any call into the backend may close it, and so may another
+   * video's read when they share a `FrameCacheBudget` (which spares only each
+   * backend's most recently returned frame). Copy it (e.g. `drawImage` onto
+   * your own canvas) before your next `await` if you need it longer.
+   * `ImageData` frames (image sequences, TIFF) are never closed, only dropped
+   * from the cache.
    */
   getFrame(
     frameIndex: number,

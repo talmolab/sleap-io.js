@@ -1004,4 +1004,64 @@ describe("Mp4BoxVideoBackend", () => {
       backend.close();
     });
   });
+
+  describe("cacheBudget (#311)", () => {
+    it("two videos share a budget; the other one is evicted, sparing its last frame", async () => {
+      (globalThis as any).MP4Box = createMp4BoxMockWithSamples(
+        makeSamples(100),
+      );
+      const made: Array<{
+        width: number;
+        height: number;
+        closed: boolean;
+        close(): void;
+      }> = [];
+      (globalThis as any).createImageBitmap = async () => {
+        const bitmap = {
+          width: 16,
+          height: 8,
+          closed: false,
+          close() {
+            this.closed = true;
+          },
+        };
+        made.push(bitmap);
+        return bitmap;
+      };
+      const FRAME = 16 * 8 * 4;
+      const { Mp4BoxVideoBackend } = await import(
+        "../../src/video/mp4box-video.js"
+      );
+      const { FrameCacheBudget } = await import(
+        "../../src/video/frame-cache-budget.js"
+      );
+      const budget = new FrameCacheBudget(70 * FRAME);
+      const blob = new Blob([new Uint8Array(16)]);
+      const a = new Mp4BoxVideoBackend(blob, { cacheBudget: budget });
+      const b = new Mp4BoxVideoBackend(blob, { cacheBudget: budget });
+      const cacheA = (a as any).cache as Map<number, unknown>;
+      const cacheB = (b as any).cache as Map<number, unknown>;
+
+      const shownA = (await a.getFrame(20)) as any; // caches 15..80
+      expect(cacheA.size).toBe(66);
+      expect(budget.totalBytes).toBe(66 * FRAME);
+
+      await b.getFrame(20);
+      expect(cacheB.size).toBe(66);
+      expect(budget.totalBytes).toBe(70 * FRAME);
+      expect(cacheA.size).toBe(4);
+      expect(cacheA.get(20)).toBe(shownA);
+      expect(shownA.closed).toBe(false);
+      // Every bitmap is either cached or closed.
+      const cached = new Set([...cacheA.values(), ...cacheB.values()]);
+      expect(made.every((bm) => bm.closed !== cached.has(bm))).toBe(true);
+
+      b.close();
+      expect(budget.totalBytes).toBe(4 * FRAME);
+      a.clearCache();
+      expect(budget.totalBytes).toBe(0);
+      a.close();
+      expect(budget.memberCount).toBe(0);
+    });
+  });
 });

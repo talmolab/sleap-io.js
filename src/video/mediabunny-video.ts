@@ -32,9 +32,15 @@ import {
 import {
   checkCacheOptions,
   closeBitmap,
+  evictableKeys,
   frameCount,
   readAcrossClears,
 } from "./frame-cache.js";
+import {
+  type FrameCacheBudget,
+  type FrameCacheShare,
+  bitmapBytes,
+} from "./frame-cache-budget.js";
 
 /** MIME types of MediaBunny's ISOBMFF formats (MP4, MOV), which have edit lists. */
 const ISOBMFF_MIME_TYPES = new Set(["video/mp4", "video/quicktime"]);
@@ -50,6 +56,8 @@ async function isIsobmff(input: Input): Promise<boolean> {
 
 export interface MediaBunnyOptions {
   cacheSize?: number;
+  /** Memory budget shared with other backends' frame caches. */
+  cacheBudget?: FrameCacheBudget;
 }
 
 export class MediaBunnyVideoBackend implements VideoBackend {
@@ -69,10 +77,18 @@ export class MediaBunnyVideoBackend implements VideoBackend {
   private decodingPromise: Promise<void> | null = null;
   /** Bumped by {@link clearCache}; lets a read notice its frame was closed. */
   private cacheEpoch = 0;
+  /** This backend's part of a shared {@link FrameCacheBudget}, if any. */
+  private share: FrameCacheShare | null;
+  /** Index of the frame {@link getFrame} returned last. */
+  private lastReturned: number | null = null;
 
   constructor(filename: string | string[], options: MediaBunnyOptions = {}) {
     this.filename = filename;
     this.cacheSize = options.cacheSize ?? 120;
+    this.share =
+      options.cacheBudget?.join({
+        evictForBudget: (bytes) => this.evictForBudget(bytes),
+      }) ?? null;
   }
 
   static async fromUrl(
@@ -217,6 +233,7 @@ export class MediaBunnyVideoBackend implements VideoBackend {
     if (frameIndex < 0 || frameIndex >= this.frameCount) {
       return null;
     }
+    this.share?.touch();
     // A clearCache() while the read runs can close its frame: read it again.
     return readAcrossClears(
       () => this.readFrame(frameIndex),
@@ -232,13 +249,13 @@ export class MediaBunnyVideoBackend implements VideoBackend {
     if (cached) {
       this.cache.delete(frameIndex);
       this.cache.set(frameIndex, cached);
-      return cached;
+      return this.returned(frameIndex, cached);
     }
 
     if (this.decodingPromise) {
       await this.decodingPromise;
       if (this.cache.has(frameIndex)) {
-        return this.cache.get(frameIndex) ?? null;
+        return this.returned(frameIndex, this.cache.get(frameIndex) ?? null);
       }
     }
 
@@ -260,8 +277,7 @@ export class MediaBunnyVideoBackend implements VideoBackend {
     const bitmap = await createImageBitmap(videoFrame);
     videoFrame.close();
 
-    this.cacheFrame(frameIndex, bitmap);
-    return bitmap;
+    return this.returned(frameIndex, this.cacheFrame(frameIndex, bitmap));
   }
 
   async prefetch(startIndex: number, endIndex: number): Promise<void> {
@@ -368,10 +384,8 @@ export class MediaBunnyVideoBackend implements VideoBackend {
    */
   clearCache(): void {
     this.cacheEpoch += 1;
-    this.cache.forEach((bitmap) => {
-      closeBitmap(bitmap);
-    });
-    this.cache.clear();
+    for (const index of [...this.cache.keys()]) this.dropFrame(index);
+    this.lastReturned = null;
   }
 
   close(): void {
@@ -379,6 +393,7 @@ export class MediaBunnyVideoBackend implements VideoBackend {
       bitmap.close();
     });
     this.cache.clear();
+    this.share?.leave();
 
     this.sink = null;
     this.input = null;
@@ -396,22 +411,69 @@ export class MediaBunnyVideoBackend implements VideoBackend {
     this.cacheSize = frameCount(options.cacheSize);
     if (this.cache.size > this.cacheSize) this.cacheEpoch += 1;
     while (this.cache.size > this.cacheSize) {
-      const oldest = this.cache.keys().next().value as number;
-      closeBitmap(this.cache.get(oldest));
-      this.cache.delete(oldest);
+      this.dropFrame(this.cache.keys().next().value as number);
     }
   }
 
-  private cacheFrame(frameIndex: number, bitmap: ImageBitmap): void {
+  /** Close and forget one cached frame; returns the bytes it held. */
+  private dropFrame(frameIndex: number): number {
+    const bitmap = this.cache.get(frameIndex);
+    if (!bitmap) return 0;
+    const bytes = this.frameBytes(bitmap);
+    this.share?.remove(bytes);
+    closeBitmap(bitmap);
+    this.cache.delete(frameIndex);
+    return bytes;
+  }
+
+  /** Decoded size of a cached frame (read it before closing the bitmap). */
+  private frameBytes(bitmap: ImageBitmap): number {
+    return bitmapBytes(bitmap, this.shape?.[2], this.shape?.[1]);
+  }
+
+  /** Record `frameIndex` as the frame returned last (see evictForBudget). */
+  private returned(
+    frameIndex: number,
+    frame: ImageBitmap | null,
+  ): ImageBitmap | null {
+    if (frame) this.lastReturned = frameIndex;
+    return frame;
+  }
+
+  /**
+   * Evict for the shared budget, oldest frames first, sparing the frame
+   * returned last.
+   */
+  private evictForBudget(bytes: number): number {
+    let freed = 0;
+    while (freed < bytes) {
+      const victim = evictableKeys(this.cache.keys(), this.lastReturned).next();
+      if (victim.done) break;
+      freed += this.dropFrame(victim.value);
+    }
+    // A read waiting on an evicted frame decodes it again.
+    if (freed > 0) this.cacheEpoch += 1;
+    return freed;
+  }
+
+  /**
+   * Cache a decoded frame and return the cached one: when the frame is
+   * already cached (decoded twice by concurrent reads), the copy already
+   * there stays (a caller may hold it) and the new one is closed.
+   */
+  private cacheFrame(frameIndex: number, bitmap: ImageBitmap): ImageBitmap {
+    const existing = this.cache.get(frameIndex);
+    if (existing) {
+      if (existing !== bitmap) closeBitmap(bitmap);
+      return existing;
+    }
     if (this.cache.size >= this.cacheSize) {
       const oldestKey = this.cache.keys().next().value;
-      if (oldestKey !== undefined) {
-        const evicted = this.cache.get(oldestKey);
-        evicted?.close();
-        this.cache.delete(oldestKey);
-      }
+      if (oldestKey !== undefined) this.dropFrame(oldestKey);
     }
 
     this.cache.set(frameIndex, bitmap);
+    this.share?.add(this.frameBytes(bitmap));
+    return bitmap;
   }
 }

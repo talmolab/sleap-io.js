@@ -260,11 +260,39 @@ Backends keep decoded frames in a cache for as long as they are open:
     video.backend?.setCacheOptions?.({ cacheSize: 60, lookahead: 30, cacheBytes: 128 << 20 });
   }
   ```
+- `FrameCacheBudget` bounds the total across videos. Pass one instance as
+  `cacheBudget` to every backend (constructor option of all six backends
+  above, `WorkerMp4BoxBackend` included). Each backend still evicts within its
+  own size. When a backend's cache grows and the members' total is over
+  `maxBytes`, the budget evicts from the *other* members, least recently used
+  video first (a video is used when `getFrame` or `decodeAhead` is called on
+  it), until the total fits. Nothing is closed or reopened: an evicted video
+  just decodes again when it is next read.
+
+  ```ts
+  const cacheBudget = new FrameCacheBudget(1024 ** 3); // 1 GiB for all videos
+  const a = new Mp4BoxVideoBackend(fileA, { cacheBudget });
+  const b = await TiffVideoBackend.create(fileB, { cacheBudget });
+  cacheBudget.totalBytes; // bytes held by a and b together
+  cacheBudget.setMaxBytes(512 * 1024 ** 2); // evicts at once if over
+  ```
+
+  The video being read is never evicted by the budget (a decode would lose
+  the frame it is decoding); it is bounded by its own size. Nor is each
+  video's most recently returned frame. So the total can exceed `maxBytes`
+  by the part of the active video's own cache above the budget, plus one
+  frame per other video; keep per-video sizes below the budget for a tight
+  bound. Bytes counted: 4 per pixel for an `ImageBitmap`, the buffer size of
+  `ImageData`, decoded TIFF pixels and read image bytes. `close()` and
+  `clearCache()` give a video's bytes back. Members: `maxBytes`,
+  `totalBytes`, `memberCount`, `setMaxBytes(n)`.
 - **Lifetime of a returned frame.** `getFrame` returns the cached object
   itself: don't close or modify it. An `ImageBitmap` stays open until your
   code next yields (an `await`), unless you call `clearCache()`,
-  `setCacheOptions()` or `close()` on that backend before then; after that any call into the backend may close
-  it, so copy it (e.g. `drawImage` onto your own canvas) before your next
+  `setCacheOptions()` or `close()` on that backend before then (a shared
+  budget never closes a video's most recently returned frame); after that
+  any call into the backend, or another video's read under a shared budget,
+  may close it, so copy it (e.g. `drawImage` onto your own canvas) before your next
   `await` if you need it longer. `ImageData` frames (image sequences, TIFF)
   are never closed.
 

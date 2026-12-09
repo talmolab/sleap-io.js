@@ -278,4 +278,36 @@ describe("AviVideoBackend", () => {
     );
     backend.close();
   });
+
+  it("shares a cacheBudget: the other video is evicted, sparing its last frame (#311)", async () => {
+    (globalThis as any).createImageBitmap = async () => ({
+      width: 384,
+      height: 384,
+      closed: false,
+      close() {
+        this.closed = true;
+      },
+    });
+    const FRAME = 384 * 384 * 4;
+    const { AviVideoBackend } = await loadBackend();
+    const { FrameCacheBudget } = await import(
+      "../../src/video/frame-cache-budget.js"
+    );
+    const budget = new FrameCacheBudget(10 * FRAME);
+    const a = await AviVideoBackend.fromBlob(new Blob(["x"]), "a.avi", {
+      cacheBudget: budget,
+    });
+    const b = await AviVideoBackend.fromBlob(new Blob(["x"]), "b.avi", {
+      cacheBudget: budget,
+    });
+    const shown = (await a.getFrame(1)) as any; // caches 1..9
+    expect(budget.totalBytes).toBe(9 * FRAME);
+    await b.getFrame(0); // caches 0..8: a gives up 8, keeps frame 1
+    expect(budget.totalBytes).toBe(10 * FRAME);
+    expect([...(a as any).cache.keys()]).toEqual([1]);
+    expect(shown.closed).toBe(false);
+    a.close();
+    b.close();
+    expect(budget.totalBytes).toBe(0);
+  });
 });

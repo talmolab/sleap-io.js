@@ -198,4 +198,46 @@ describe("MediaBunnyVideoBackend", () => {
     expect(made.map((b) => b.closed)).toEqual([true, true, false]);
     backend.close();
   });
+
+  it("shares a cacheBudget and keeps the cached copy of a frame decoded twice (#311)", async () => {
+    const made: Array<{ closed: boolean; close(): void }> = [];
+    (globalThis as any).createImageBitmap = async () => {
+      const bitmap = {
+        closed: false,
+        close() {
+          this.closed = true;
+        },
+      };
+      made.push(bitmap);
+      return bitmap;
+    };
+    const FRAME = 1024 * 1024 * 4; // fake bitmaps report no size: the shape's
+    const { MediaBunnyVideoBackend } = await import(
+      "../../src/video/mediabunny-video.js"
+    );
+    const { FrameCacheBudget } = await import(
+      "../../src/video/frame-cache-budget.js"
+    );
+    const budget = new FrameCacheBudget(4 * FRAME);
+    const a = await MediaBunnyVideoBackend.fromUrl("a.webm", {
+      cacheBudget: budget,
+    });
+    const b = await MediaBunnyVideoBackend.fromUrl("b.webm", {
+      cacheBudget: budget,
+    });
+    // Two concurrent reads of one frame decode it twice; the second copy is
+    // closed and both callers get the cached one.
+    const [x, y] = await Promise.all([a.getFrame(1), a.getFrame(1)]);
+    expect(x).toBe(y);
+    expect(made.filter((bm) => bm.closed)).toHaveLength(1);
+    await a.getFrame(2);
+    expect(budget.totalBytes).toBe(2 * FRAME);
+
+    await b.prefetch(0, 2); // 3 frames: a gives up frame 1, keeps 2
+    expect(budget.totalBytes).toBe(4 * FRAME);
+    expect([...(a as any).cache.keys()]).toEqual([2]);
+    a.close();
+    b.close();
+    expect(budget.totalBytes).toBe(0);
+  });
 });

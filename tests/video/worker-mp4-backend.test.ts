@@ -8,6 +8,7 @@ import type {
   Mp4Sample,
 } from "../../src/video/mp4-decode-core";
 import type { ByteSourceDescriptor } from "../../src/video/mp4box-decode-worker";
+import { FrameCacheBudget } from "../../src/video/frame-cache-budget";
 
 /** A controllable stand-in for the decode Worker. */
 class FakeWorker implements WorkerLike {
@@ -560,5 +561,120 @@ describe("WorkerMp4BoxBackend setCacheOptions (#311)", () => {
     expect(() => backend.setCacheOptions({ lookahead: Number.NaN })).toThrow(
       RangeError,
     );
+  });
+});
+
+describe("WorkerMp4BoxBackend in a FrameCacheBudget (#311)", () => {
+  // Fake bitmaps report no size: 64x64 from the parse result, 4 bytes/pixel.
+  const FRAME = 64 * 64 * 4;
+
+  async function sharedPair(maxBytes: number) {
+    const budget = new FrameCacheBudget(maxBytes);
+    const make = async () => {
+      const fake = new FakeWorker();
+      const backend = new WorkerMp4BoxBackend({
+        parseResult: makeParseResult(1000),
+        byteSource: BYTE_SOURCE,
+        filename: "x.mp4",
+        createWorker: () => fake,
+        cacheBudget: budget,
+      });
+      fake.emit({ type: "ready" });
+      await backend.ready;
+      return { fake, backend };
+    };
+    return { budget, a: await make(), b: await make() };
+  }
+
+  /** Read `target`, the worker sending frames `from..to`. */
+  async function read(
+    { fake, backend }: { fake: FakeWorker; backend: WorkerMp4BoxBackend },
+    target: number,
+    from: number,
+    to: number,
+    tag: string,
+  ) {
+    const gp = backend.getFrame(target);
+    await tick();
+    const reqId = fake.lastOfType("decode")?.reqId as number;
+    const sent = new Map<number, ImageBitmap>();
+    for (let f = from; f <= to; f += 1) {
+      sent.set(f, fakeBitmap(`${tag}${f}`));
+      fake.emit({ type: "bitmap", reqId, frame: f, bitmap: sent.get(f) });
+    }
+    fake.emit({ type: "decodeDone", reqId, aborted: false });
+    return { frame: await gp, sent };
+  }
+
+  const cacheOf = (backend: WorkerMp4BoxBackend) =>
+    (backend as unknown as { cache: Map<number, ImageBitmap> }).cache;
+
+  it("evicts the other video, sparing the frame it returned last", async () => {
+    const { budget, a, b } = await sharedPair(8 * FRAME);
+    const ra = await read(a, 50, 48, 53, "a");
+    expect(budget.totalBytes).toBe(6 * FRAME);
+    const rb = await read(b, 10, 10, 14, "b");
+    // b added 5 frames: a (least recent) gave up 3, never frame 50.
+    expect(budget.totalBytes).toBe(8 * FRAME);
+    expect(cacheOf(b.backend).size).toBe(5);
+    expect([...cacheOf(a.backend).keys()].sort()).toContain(50);
+    expect(cacheOf(a.backend).size).toBe(3);
+    expect((ra.frame as unknown as FakeBitmap).closed).toBe(false);
+    expect((rb.frame as unknown as FakeBitmap).closed).toBe(false);
+    // Evicted frames were closed, kept ones not.
+    for (const [f, bmp] of ra.sent) {
+      expect((bmp as unknown as FakeBitmap).closed).toBe(
+        !cacheOf(a.backend).has(f),
+      );
+    }
+
+    // When nothing else is left, a keeps the frame it returned last.
+    await read(b, 400, 400, 409, "b");
+    expect([...cacheOf(a.backend).keys()]).toEqual([50]);
+    expect(budget.totalBytes).toBe(
+      (cacheOf(a.backend).size + cacheOf(b.backend).size) * FRAME,
+    );
+  });
+
+  it("a frame evicted before its read returned is read again", async () => {
+    const { a, b } = await sharedPair(2 * FRAME);
+    const gp = a.backend.getFrame(50);
+    await tick();
+    const reqId = a.fake.lastOfType("decode")?.reqId as number;
+    b.backend.getFrame(10); // b is now the most recently used
+    await tick();
+    const bReq = b.fake.lastOfType("decode")?.reqId as number;
+    // a's frame arrives and, before a's caller gets it, b's frames fill the
+    // budget: a's frame (not yet returned, so not spared) is evicted.
+    const first = fakeBitmap("first");
+    a.fake.emit({ type: "bitmap", reqId, frame: 50, bitmap: first });
+    for (let f = 10; f <= 11; f += 1) {
+      const bitmap = fakeBitmap(`b${f}`);
+      b.fake.emit({ type: "bitmap", reqId: bReq, frame: f, bitmap });
+    }
+    expect((first as unknown as FakeBitmap).closed).toBe(true);
+    await tick();
+    const retry = a.fake.lastOfType("decode") as Record<string, number>;
+    expect(retry.reqId).not.toBe(reqId);
+    expect(retry.target).toBe(50);
+    const second = fakeBitmap("second");
+    a.fake.emit({
+      type: "bitmap",
+      reqId: retry.reqId,
+      frame: 50,
+      bitmap: second,
+    });
+    expect(await gp).toBe(second);
+  });
+
+  it("close() and clearCache() give the bytes back", async () => {
+    const { budget, a, b } = await sharedPair(100 * FRAME);
+    await read(a, 50, 48, 53, "a");
+    await read(b, 10, 10, 14, "b");
+    a.backend.clearCache();
+    expect(budget.totalBytes).toBe(5 * FRAME);
+    b.backend.close();
+    expect(budget.totalBytes).toBe(0);
+    expect(budget.memberCount).toBe(1);
   });
 });

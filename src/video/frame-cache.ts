@@ -74,6 +74,17 @@ export function frameCount(value: number): number {
   return Math.floor(value);
 }
 
+/**
+ * A frame cache's keys (in its recency order) without `spared`: the frame a
+ * shared budget must not evict.
+ */
+export function* evictableKeys(
+  keys: Iterable<number>,
+  spared: number | null,
+): Generator<number> {
+  for (const key of keys) if (key !== spared) yield key;
+}
+
 /** Close an `ImageBitmap`, ignoring one that is already closed or detached. */
 export function closeBitmap(bitmap: ImageBitmap | undefined): void {
   try {

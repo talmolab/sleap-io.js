@@ -30,6 +30,11 @@ import type {
 } from "./backend.js";
 import { type ByteSource, openByteSource } from "./byte-source.js";
 import { checkCacheOptions, frameCount } from "./frame-cache.js";
+import {
+  type FrameCacheBudget,
+  type FrameCacheShare,
+  reportTo,
+} from "./frame-cache-budget.js";
 import { LruCache } from "./lru-cache.js";
 import {
   type DisplayRange,
@@ -88,6 +93,8 @@ export interface TiffVideoOptions {
   cacheBytes?: number;
   /** Frames to decode ahead of a `getFrame` in the direction of travel (default 1; 0 disables). */
   prefetchAhead?: number;
+  /** Memory budget shared with other backends' frame caches. */
+  cacheBudget?: FrameCacheBudget;
 }
 
 /** Inputs {@link TiffVideoBackend.create} accepts. */
@@ -166,6 +173,8 @@ export class TiffVideoBackend implements VideoBackend {
   private prefetchGen = 0;
   private lastIndex: number | null = null;
   private closed = false;
+  /** This backend's part of a shared {@link FrameCacheBudget}, if any. */
+  private share: FrameCacheShare | null;
 
   private constructor(init: {
     filename: string;
@@ -201,10 +210,16 @@ export class TiffVideoBackend implements VideoBackend {
       init.frameDims.channels,
     ];
     const budget = init.options.cacheBytes ?? DEFAULT_CACHE_BYTES;
-    this.rawCache = new LruCache(budget, (f) => f.data.byteLength);
+    this.share =
+      init.options.cacheBudget?.join({
+        evictForBudget: (bytes) => this.evictForBudget(bytes),
+      }) ?? null;
+    const report = reportTo(() => this.share);
+    this.rawCache = new LruCache(budget, (f) => f.data.byteLength, report);
     this.rgbaCache = new LruCache(
       Math.min(RGBA_CACHE_BYTES, budget),
       (f) => f.data.byteLength,
+      report,
     );
     this.fullArrayBudget = fullArrayBudget(budget);
     this.explicitRange = init.options.displayRange
@@ -541,6 +556,7 @@ export class TiffVideoBackend implements VideoBackend {
       return null;
     }
     if (opts?.signal?.aborted) return null;
+    this.share?.touch();
     if (opts?.prefetch !== false && !opts?.scrub)
       this.triggerPrefetch(frameIndex);
     const cached = this.rgbaCache.get(frameIndex);
@@ -582,6 +598,7 @@ export class TiffVideoBackend implements VideoBackend {
       return null;
     }
     if (opts?.signal?.aborted) return null;
+    this.share?.touch();
     if (opts?.prefetch === true) this.triggerPrefetch(frameIndex);
     // Shared decode: the signal is checked once it settles (see getFrame).
     const raw = await this.readRaw(frameIndex);
@@ -639,7 +656,28 @@ export class TiffVideoBackend implements VideoBackend {
   /** Forget the kept whole-stack array (a decode in flight keeps running). */
   private dropFullArray(): void {
     this.fullArray = null;
+    this.share?.remove(this.fullArrayBytes);
     this.fullArrayBytes = 0;
+  }
+
+  /**
+   * Evict for the shared budget: display frames first, then native frames,
+   * least recently used first, then a kept whole-stack array. `ImageData`
+   * and raw frames are never closed, so frames returned earlier stay usable.
+   */
+  private evictForBudget(bytes: number): number {
+    let freed = 0;
+    while (freed < bytes && this.rgbaCache.size > 0) {
+      freed += this.rgbaCache.evictOldest();
+    }
+    while (freed < bytes && this.rawCache.size > 0) {
+      freed += this.rawCache.evictOldest();
+    }
+    if (freed < bytes && this.fullArrayBytes > 0) {
+      freed += this.fullArrayBytes;
+      this.dropFullArray();
+    }
+    return freed;
   }
 
   /**
@@ -655,6 +693,7 @@ export class TiffVideoBackend implements VideoBackend {
     this.rgbaCache.clear();
     this.inflight.clear();
     this.fullArray = null;
+    this.share?.leave();
     this.file.close();
   }
 
@@ -839,7 +878,10 @@ export class TiffVideoBackend implements VideoBackend {
       (arr) => {
         if (this.fullArray !== p) return;
         if (!arr || arr.byteLength > this.fullArrayBudget) this.dropFullArray();
-        else this.fullArrayBytes = arr.byteLength;
+        else {
+          this.fullArrayBytes = arr.byteLength;
+          this.share?.add(arr.byteLength);
+        }
       },
       () => {
         if (this.fullArray === p) this.dropFullArray();
