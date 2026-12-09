@@ -1,30 +1,110 @@
 import {
+  BlobByteSource,
+  CARRIED_TABLES,
   Camera,
   CameraGroup,
+  CarrySession,
+  ColumnCarry,
   Edge,
+  FORMAT3_TABLES,
   FrameGroup,
   Instance,
+  Instance3D,
   InstanceGroup,
+  MAX_ARRAY_BYTES,
+  MAX_PAGE_BYTES,
+  METADATA_SUBGROUP,
+  METADATA_TABLES,
   Node,
+  PARTLY_READ_GROUPS,
+  POSE_TABLES,
   PredictedInstance,
   PredictedInstance3D,
+  PreviewFrame,
+  RangeByteSource,
   RecordingSession,
   Skeleton,
   SlpFormatError,
+  SlpViewOnlyError,
   Symmetry,
+  TABLE_SPECS,
+  TiffFile,
+  TiffFormatError,
   Track,
+  UnsupportedTiffError,
+  UnsupportedVideoFormatError,
+  VIDEO_IS_INDEX,
   _registerBboxFactory,
   _registerCentroidFactory,
+  allocPixels,
   attrToNumber,
   attrToString,
+  buildColumnCarry,
+  buildFormat3Summary,
+  carriedColumn,
+  checkFormat3Option,
+  checkMetadataColumns,
+  checkPoseTables,
+  checkPreviewOption,
   checkSlpFormat,
+  chooseFormat3Access,
   clonePoint,
   cloneRecordingSession,
+  copySourceMark,
+  countUnlabeledPoints,
+  createFileByteSource,
+  cropRawFrame,
   datasetValueToString,
+  decodeEmbeddedImage,
+  decodeEmbeddedRaw,
+  decodeEncoded,
   decodeEntryText,
+  decodeTiffImage,
+  decodedPageToRaw,
+  decodedSampleBytes,
+  displayHints,
+  encodeBitmapToPng,
+  encodeImageDataToPng,
+  encodeJpegPixels,
+  encodePngPixels,
+  encodedChannelCount,
+  expandPalette,
+  hasSkippedInstanceRows,
+  imageDataToRawFrame,
   injectSessionFrameResolver,
+  isCarriable,
+  isColumnarTable,
+  isEncodedBytes,
+  isFormat3,
+  isImageBitmapLike,
+  isImageDataLike,
+  isKnownPoseColumn,
+  isKnownTableColumn,
+  isRangeSource,
+  isTiffBytes,
+  isUnknownColumn,
+  keepSourceMark,
+  labelImageProblems,
+  linkProblems,
+  makeImageData,
+  makeRawFrame,
+  markFrameSource,
+  markFromSources,
+  markSessionSource,
+  markSource,
+  maskProblems,
+  metadataColumn,
+  metadataKeys,
+  metadataKeysOf,
+  metadataKindFromH5,
+  metadataKindsOf,
+  metadataRecord,
   missingMetadataJsonError,
+  needsRedBlueSwap,
+  negativeFrameKeysFromFrames,
   normalizeCameraSize,
+  openByteSource,
+  pageDataBytes,
   parseJsonEntry,
   parseMetadataJson,
   parseSkeletons,
@@ -32,14 +112,43 @@ import {
   parseTracks,
   parseVideosMetadata,
   pointsFromArray,
+  poseTableFromColumns,
   predictedPointsFromArray,
+  rawToRgba,
+  readPreviewH5,
+  readPreviewStreaming,
   reconstructColumnarFrameGroups,
   reconstructInstance3D,
+  reportTableProblems,
   resolveCameraKey,
   resolveIdentity,
+  resolvePreviewFrames,
   resolveVideoFilename,
-  sessionsReadError
-} from "./chunk-Y4L5NRYY.js";
+  roiProblems,
+  scoreMapProblems,
+  selectRawChannel,
+  sessionCarryOwners,
+  sessionMetadataFromJson,
+  sessionProblems,
+  sessionRecords,
+  sessionsReadError,
+  skipsInstanceRow,
+  sourceMarkOf,
+  streamingUnreadMembers,
+  tableFromColumns,
+  tableRows,
+  takeViewMark,
+  toReadableFrame,
+  unknownColumns,
+  unknownTableColumns,
+  unknownTableGroups,
+  unreadMembers,
+  unreadMetadataMembers,
+  unreadTableMembers,
+  warnDropped,
+  warnDroppedCarry,
+  writePreviewH5
+} from "./chunk-AI3CFAJN.js";
 import {
   openGdrive
 } from "./chunk-RC2FIFDH.js";
@@ -145,21 +254,20 @@ var Centroid = class _Centroid {
       complete: true,
       name: skel.nodeNames[0]
     };
-    if (this instanceof PredictedCentroid) {
-      return new PredictedInstance({
-        points: [{ ...point, score: this.score }],
-        skeleton: skel,
-        track: this.track,
-        score: this.score,
-        trackingScore: this.trackingScore ?? void 0
-      });
-    }
-    return new Instance({
+    const out = this instanceof PredictedCentroid ? new PredictedInstance({
+      points: [{ ...point, score: this.score }],
+      skeleton: skel,
+      track: this.track,
+      score: this.score,
+      trackingScore: this.trackingScore ?? void 0
+    }) : new Instance({
       points: [point],
       skeleton: skel,
       track: this.track,
       trackingScore: this.trackingScore ?? void 0
     });
+    copySourceMark(this, out);
+    return out;
   }
   /**
    * Create a centroid from an Instance.
@@ -233,13 +341,12 @@ var Centroid = class _Centroid {
       source: method === "anchor" ? `anchor:${options?.node}` : method,
       ...extraOptions
     };
-    if ("score" in instance && typeof instance.score === "number") {
-      return new PredictedCentroid({
-        ...centroidOptions,
-        score: instance.score
-      });
-    }
-    return new UserCentroid(centroidOptions);
+    const out = "score" in instance && typeof instance.score === "number" ? new PredictedCentroid({
+      ...centroidOptions,
+      score: instance.score
+    }) : new UserCentroid(centroidOptions);
+    copySourceMark(instance, out);
+    return out;
   }
 };
 var UserCentroid = class extends Centroid {
@@ -362,6 +469,9 @@ var ROI = class _ROI {
     return false;
   }
   explode() {
+    return keepSourceMark(this, this._explodeUnmarked());
+  }
+  _explodeUnmarked() {
     const Ctor = this.constructor;
     const copyFields = {
       name: this.name,
@@ -475,6 +585,9 @@ var ROI = class _ROI {
     return { x: (b.minX + b.maxX) / 2, y: (b.minY + b.maxY) / 2 };
   }
   toMask(height, width) {
+    return keepSourceMark(this, this._toMaskUnmarked(height, width));
+  }
+  _toMaskUnmarked(height, width) {
     if (!_maskFactory) {
       throw new Error(
         "SegmentationMask not available. Import mask.ts before calling toMask()."
@@ -859,6 +972,12 @@ var BoundingBox = class _BoundingBox {
   category;
   name;
   source;
+  /**
+   * Per-box values (bool, number or string), stored by SLP format 3.0 in
+   * `/bboxes/metadata`. The 2.x layout cannot store them, so a save writes
+   * format 3.0 for them (see `slpVersion` on `saveSlpToBytes`).
+   */
+  metadata;
   /** @internal Deferred instance index for lazy resolution. */
   _instanceIdx = null;
   constructor(options) {
@@ -878,6 +997,7 @@ var BoundingBox = class _BoundingBox {
     this.category = options.category ?? "";
     this.name = options.name ?? "";
     this.source = options.source ?? "";
+    this.metadata = options.metadata ? { ...options.metadata } : {};
   }
   /** Create from corner coordinates [x1, y1, x2, y2]. */
   static fromXyxy(x1, y1, x2, y2, options) {
@@ -971,6 +1091,9 @@ var BoundingBox = class _BoundingBox {
   }
   /** Convert to a Polygon ROI. */
   toRoi() {
+    return keepSourceMark(this, this._toRoiUnmarked());
+  }
+  _toRoiUnmarked() {
     const c = this.corners;
     const ring = [...c, c[0]];
     const roi = ROI.fromPolygon(ring, {
@@ -1019,7 +1142,8 @@ var BoundingBox = class _BoundingBox {
       instance: this.instance,
       category: this.category,
       name: this.name,
-      source: this.source
+      source: this.source,
+      metadata: this.metadata
     };
     const out = this instanceof PredictedBoundingBox ? new PredictedBoundingBox({ ...opts, score: this.score }) : new UserBoundingBox(opts);
     copyDetectionMetadata(this, out);
@@ -1144,6 +1268,7 @@ function copyDetectionMetadata(from, to) {
   to.identityEmbedding = from.identityEmbedding ?? null;
   to.categoryScore = from.categoryScore ?? null;
   to.categoryEmbedding = from.categoryEmbedding ?? null;
+  copySourceMark(from, to);
 }
 function centerOf(instance, options) {
   if (instance.isEmpty) return null;
@@ -1502,6 +1627,12 @@ var SegmentationMask = class _SegmentationMask {
    * The returned mask has scale=[1,1] and offset=[0,0].
    */
   resampled(targetHeight, targetWidth) {
+    return keepSourceMark(
+      this,
+      this._resampledUnmarked(targetHeight, targetWidth)
+    );
+  }
+  _resampledUnmarked(targetHeight, targetWidth) {
     const srcData = this.data;
     const resized = resizeNearest(
       srcData,
@@ -1596,6 +1727,7 @@ var SegmentationMask = class _SegmentationMask {
     };
     const bb = this instanceof PredictedSegmentationMask ? new PredictedBoundingBox({ ...opts, score: this.score }) : new UserBoundingBox(opts);
     bb._instanceIdx = this._instanceIdx;
+    copySourceMark(this, bb);
     return bb;
   }
   /**
@@ -1632,6 +1764,9 @@ var SegmentationMask = class _SegmentationMask {
    * Use {@link toBbox} or the `bbox` getter for the axis-aligned bounding box.
    */
   toPolygon() {
+    return keepSourceMark(this, this._toPolygonUnmarked());
+  }
+  _toPolygonUnmarked() {
     const rings = this.contours();
     let geometry;
     if (rings.length === 0) {
@@ -1710,6 +1845,9 @@ var PredictedSegmentationMask = class extends SegmentationMask {
    *   `fromPredicted` to this predicted mask. When `false`, leave it `null`.
    */
   toUser(link = true) {
+    return keepSourceMark(this, this._toUserUnmarked(link));
+  }
+  _toUserUnmarked(link = true) {
     const user = new UserSegmentationMask({
       rleCounts: this.rleCounts.slice(),
       height: this.height,
@@ -1831,6 +1969,12 @@ var LabelImage = class _LabelImage {
    * The returned label image has scale=[1,1] and offset=[0,0].
    */
   resampled(targetHeight, targetWidth) {
+    return keepSourceMark(
+      this,
+      this._resampledUnmarked(targetHeight, targetWidth)
+    );
+  }
+  _resampledUnmarked(targetHeight, targetWidth) {
     const resizedData = resizeNearest(
       this.data,
       this.height,
@@ -2011,7 +2155,10 @@ var LabelImage = class _LabelImage {
       source: options?.source ?? ""
     });
   }
-  /** Create a LabelImage by compositing an array of SegmentationMasks. */
+  /**
+   * Create a LabelImage by compositing an array of SegmentationMasks. The
+   * result takes the strictest format 3.0 source mark of its masks.
+   */
   static fromMasks(masks, options) {
     if (masks.length === 0) {
       throw new Error("Cannot create LabelImage from empty mask list.");
@@ -2052,7 +2199,7 @@ var LabelImage = class _LabelImage {
         instance: masks[i].instance
       });
     }
-    return new UserLabelImage({
+    const image = new UserLabelImage({
       data,
       height,
       width,
@@ -2061,6 +2208,8 @@ var LabelImage = class _LabelImage {
       scale,
       offset
     });
+    markFromSources(image, masks);
+    return image;
   }
   /**
    * Create a list of LabelImages from a stack of 2D arrays (one per frame).
@@ -2297,6 +2446,9 @@ var LabelImage = class _LabelImage {
   // --- Conversion ---
   /** Decompose this LabelImage into individual SegmentationMask objects. */
   toMasks() {
+    return keepSourceMark(this, this._toMasksUnmarked());
+  }
+  _toMasksUnmarked() {
     const ids = this.labelIds;
     const maskMap = /* @__PURE__ */ new Map();
     for (const lid of ids) {
@@ -2351,6 +2503,9 @@ var LabelImage = class _LabelImage {
    * Label IDs present in `objects` but with no pixels in the data are skipped.
    */
   toBboxes() {
+    return keepSourceMark(this, this._toBboxesUnmarked());
+  }
+  _toBboxesUnmarked() {
     const data = this.data;
     const h = this.height;
     const w = this.width;
@@ -3643,6 +3798,11 @@ function _shallowCopy(item) {
 }
 function _copyWithMemo(item, memo) {
   const itemCopy = _shallowCopy(item);
+  copySourceMark(item, itemCopy);
+  const meta = itemCopy.metadata;
+  if (meta !== null && typeof meta === "object" && !Array.isArray(meta)) {
+    itemCopy.metadata = { ...meta };
+  }
   memo.set(item, itemCopy);
   return itemCopy;
 }
@@ -3778,8 +3938,12 @@ function _resolveAnnotationUpdateTracks(selfList, otherList, attr, threshold) {
     }
   }
   selfToOther.forEach(({ otherIdx }, selfIdx) => {
-    selfList[selfIdx].track = otherList[otherIdx].track;
-    selfList[selfIdx].trackingScore = otherList[otherIdx].trackingScore;
+    const own = selfList[selfIdx];
+    const theirs = otherList[otherIdx];
+    const changed = own.track !== theirs.track || !Object.is(own.trackingScore, theirs.trackingScore);
+    own.track = theirs.track;
+    own.trackingScore = theirs.trackingScore;
+    if (changed) takeViewMark(own, theirs);
   });
 }
 function _resolveMergedIsNegative(selfNeg, otherNeg, merged) {
@@ -3797,6 +3961,12 @@ var LabeledFrame = class {
   masks;
   labelImages;
   rois;
+  /**
+   * Per-frame values (bool, number or string), stored by SLP format 3.0 in
+   * `/frames/metadata`. The 2.x layout cannot store them, so a save writes
+   * format 3.0 for them (see `slpVersion` on `saveSlpToBytes`).
+   */
+  metadata;
   constructor(options) {
     this.video = options.video;
     this.frameIdx = options.frameIdx;
@@ -3807,6 +3977,7 @@ var LabeledFrame = class {
     this.masks = options.masks ?? [];
     this.labelImages = options.labelImages ?? [];
     this.rois = options.rois ?? [];
+    this.metadata = options.metadata ? { ...options.metadata } : {};
   }
   get length() {
     return this.instances.length;
@@ -4024,6 +4195,22 @@ var LabeledFrame = class {
     const instanceMatcher = opts.instance ?? new InstanceMatcher(InstanceMatchMethod.SPATIAL, { threshold: 5 });
     const frame = opts.frame ?? "auto";
     const conflicts = [];
+    const takesMetadata = Object.keys(other.metadata).some(
+      (key) => !(key in this.metadata)
+    );
+    const wasNegative = this.isNegative;
+    this.metadata = { ...other.metadata, ...this.metadata };
+    if (takesMetadata) takeViewMark(this, other);
+    try {
+      return this._mergeInstances(other, frame, instanceMatcher, conflicts);
+    } finally {
+      if (!wasNegative && this.isNegative && other.isNegative) {
+        takeViewMark(this, other);
+      }
+    }
+  }
+  /** The strategy part of {@link merge}. */
+  _mergeInstances(other, frame, instanceMatcher, conflicts) {
     if (frame === "keep_original") {
       this.mergeAnnotations(other, "keep_original");
       [this.isNegative] = _resolveMergedIsNegative(
@@ -4054,8 +4241,12 @@ var LabeledFrame = class {
         other.instances
       );
       for (const [selfIdx, otherIdx] of matches2) {
-        this.instances[selfIdx].track = other.instances[otherIdx].track;
-        this.instances[selfIdx].trackingScore = other.instances[otherIdx].trackingScore;
+        const own = this.instances[selfIdx];
+        const theirs = other.instances[otherIdx];
+        const changed = own.track !== theirs.track || !Object.is(own.trackingScore, theirs.trackingScore);
+        own.track = theirs.track;
+        own.trackingScore = theirs.trackingScore;
+        if (changed) takeViewMark(own, theirs);
       }
       this.mergeAnnotations(other, "update_tracks", instanceMatcher.threshold);
       [this.isNegative] = _resolveMergedIsNegative(
@@ -4350,238 +4541,12 @@ function isPairs(points) {
   return Array.isArray(points) && points.length > 0 && Array.isArray(points[0]);
 }
 
-// src/video/png-encode.ts
-import { deflate } from "pako";
-var COLOR_TYPE = { 1: 0, 2: 4, 3: 2, 4: 6 };
-function encodePngPixels(pixels, width, height, channels, compressLevel = null) {
-  const colorType = COLOR_TYPE[channels];
-  if (colorType === void 0) {
-    throw new Error(
-      `Cannot PNG-encode a frame with ${channels} channels (expected 1\u20134).`
-    );
-  }
-  const stride = width * channels;
-  if (pixels.length !== stride * height) {
-    throw new Error(
-      `Cannot PNG-encode a ${width}x${height} frame with ${channels} channel(s): expected ${stride * height} bytes, got ${pixels.length}.`
-    );
-  }
-  const raw = subFilterScanlines(pixels, width, height, channels);
-  const compressed = deflate(
-    raw,
-    compressLevel == null ? { level: 1, strategy: Z_RLE } : {
-      level: Math.min(9, Math.max(0, compressLevel))
-    }
-  );
-  const ihdr = new Uint8Array(13);
-  const dv = new DataView(ihdr.buffer);
-  dv.setUint32(0, width);
-  dv.setUint32(4, height);
-  ihdr[8] = 8;
-  ihdr[9] = colorType;
-  ihdr[10] = 0;
-  ihdr[11] = 0;
-  ihdr[12] = 0;
-  const signature = new Uint8Array([
-    137,
-    80,
-    78,
-    71,
-    13,
-    10,
-    26,
-    10
-  ]);
-  const chunks = [
-    signature,
-    pngChunk("IHDR", ihdr),
-    pngChunk("IDAT", compressed),
-    pngChunk("IEND", new Uint8Array(0))
-  ];
-  const total = chunks.reduce((sum, c) => sum + c.length, 0);
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (const c of chunks) {
-    out.set(c, off);
-    off += c.length;
-  }
-  return out;
-}
-var Z_RLE = 3;
-function subFilterScanlines(pixels, width, height, channels) {
-  const stride = width * channels;
-  const out = new Uint8Array((stride + 1) * height);
-  for (let y = 0; y < height; y++) {
-    const o = y * (stride + 1);
-    const r = y * stride;
-    out[o] = 1;
-    for (let i = 0; i < channels; i++) out[o + 1 + i] = pixels[r + i];
-    for (let i = channels; i < stride; i++) {
-      out[o + 1 + i] = pixels[r + i] - pixels[r + i - channels] & 255;
-    }
-  }
-  return out;
-}
-function pngChunk(type, data) {
-  const typeBytes = new Uint8Array([
-    type.charCodeAt(0),
-    type.charCodeAt(1),
-    type.charCodeAt(2),
-    type.charCodeAt(3)
-  ]);
-  const out = new Uint8Array(12 + data.length);
-  const dv = new DataView(out.buffer);
-  dv.setUint32(0, data.length);
-  out.set(typeBytes, 4);
-  out.set(data, 8);
-  const crcInput = new Uint8Array(4 + data.length);
-  crcInput.set(typeBytes, 0);
-  crcInput.set(data, 4);
-  dv.setUint32(8 + data.length, crc32(crcInput));
-  return out;
-}
-var CRC_TABLE = null;
-function crc32(bytes) {
-  if (CRC_TABLE === null) {
-    CRC_TABLE = new Uint32Array(256);
-    for (let n = 0; n < 256; n++) {
-      let c = n;
-      for (let k = 0; k < 8; k++) {
-        c = c & 1 ? 3988292384 ^ c >>> 1 : c >>> 1;
-      }
-      CRC_TABLE[n] = c >>> 0;
-    }
-  }
-  let crc = 4294967295;
-  for (let i = 0; i < bytes.length; i++) {
-    crc = CRC_TABLE[(crc ^ bytes[i]) & 255] ^ crc >>> 8;
-  }
-  return (crc ^ 4294967295) >>> 0;
-}
-
-// src/video/image-decode.ts
-async function rasterizeBitmap(bitmap) {
-  if (typeof OffscreenCanvas !== "undefined") {
-    const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
-    const ctx = canvas.getContext("2d");
-    if (!ctx) {
-      throw new Error("Failed to get 2D context to rasterize a frame");
-    }
-    ctx.drawImage(bitmap, 0, 0);
-    return ctx.getImageData(0, 0, bitmap.width, bitmap.height);
-  }
-  try {
-    const sc = await import("skia-canvas");
-    const Canvas = sc.Canvas;
-    const canvas = new Canvas(bitmap.width, bitmap.height);
-    const ctx = canvas.getContext("2d");
-    ctx.drawImage(bitmap, 0, 0);
-    return ctx.getImageData(0, 0, bitmap.width, bitmap.height);
-  } catch (err) {
-    throw new Error(
-      `Rasterizing a frame returned as an ImageBitmap requires an image rasterizer (a browser with OffscreenCanvas, or the optional \`skia-canvas\` package on Node). Original error: ${err.message}`
-    );
-  }
-}
-function isImageBitmapLike(value) {
-  if (typeof ImageBitmap !== "undefined" && value instanceof ImageBitmap) {
-    return true;
-  }
-  const v = value;
-  return v != null && typeof v.width === "number" && typeof v.height === "number" && typeof v.close === "function" && v.data === void 0;
-}
-function isImageDataLike(value) {
-  const v = value;
-  return v != null && typeof v.width === "number" && typeof v.height === "number" && (v.data instanceof Uint8ClampedArray || v.data instanceof Uint8Array);
-}
-async function encodeImageDataToPng(img) {
-  const { data, width, height } = img;
-  const explicit = "channels" in img ? img.channels : void 0;
-  const pixels = width * height;
-  if (explicit === void 0 && data.length === pixels * 4) {
-    const rgb = new Uint8Array(pixels * 3);
-    for (let p = 0, i = 0, o = 0; p < pixels; p++, i += 4, o += 3) {
-      rgb[o] = data[i];
-      rgb[o + 1] = data[i + 1];
-      rgb[o + 2] = data[i + 2];
-    }
-    return encodePngPixels(rgb, width, height, 3);
-  }
-  return encodePngPixels(data, width, height, explicit ?? data.length / pixels);
-}
-async function encodeBitmapToPng(bitmap) {
-  return encodeImageDataToPng(await rasterizeBitmap(bitmap));
-}
-function isEncodedBytes(bytes) {
-  if (bytes.length < 4) return false;
-  const jpeg = bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255;
-  const png = bytes[0] === 137 && bytes[1] === 80 && bytes[2] === 78 && bytes[3] === 71;
-  return jpeg || png;
-}
-async function toReadableFrame(frame, rawShape) {
-  if (isImageBitmapLike(frame)) {
-    return rasterizeBitmap(frame);
-  }
-  if (isImageDataLike(frame)) {
-    return frame;
-  }
-  const bytes = frame instanceof ArrayBuffer ? new Uint8Array(frame) : frame;
-  if (isEncodedBytes(bytes)) {
-    return decodeEncoded(bytes);
-  }
-  if (!rawShape) {
-    throw new Error(
-      "toReadableFrame received raw pixel bytes but no shape was given to interpret them. Provide the producing backend's resolved shape."
-    );
-  }
-  const [, height, width, channels] = rawShape;
-  return { data: bytes, width, height, channels };
-}
-async function decodeEncoded(bytes) {
-  if (typeof createImageBitmap !== "undefined" && typeof OffscreenCanvas !== "undefined") {
-    const safe = new Uint8Array(bytes);
-    const bitmap = await createImageBitmap(new Blob([safe.buffer]));
-    return rasterizeBitmap(bitmap);
-  }
-  try {
-    const sc = await import("skia-canvas");
-    const src = typeof Buffer !== "undefined" ? Buffer.from(bytes) : bytes;
-    const img = await sc.loadImage(src);
-    const Canvas = sc.Canvas;
-    const canvas = new Canvas(img.width, img.height);
-    const ctx = canvas.getContext("2d");
-    ctx.drawImage(img, 0, 0);
-    return ctx.getImageData(0, 0, img.width, img.height);
-  } catch (err) {
-    throw new Error(
-      `Decoding undecoded JPEG/PNG image bytes requires an image decoder (a browser, or the optional \`skia-canvas\` package on Node). Original error: ${err.message}`
-    );
-  }
-}
-
 // src/video/crop-backend.ts
 function normFill(fill) {
   if (Array.isArray(fill)) {
     return "[" + fill.map((v) => String(Math.trunc(v))).join(",") + "]";
   }
   return String(Math.trunc(fill));
-}
-function isImageBitmap2(value) {
-  if (typeof ImageBitmap !== "undefined" && value instanceof ImageBitmap) {
-    return true;
-  }
-  const v = value;
-  return v != null && typeof v.width === "number" && typeof v.height === "number" && typeof v.close === "function" && v.data === void 0;
-}
-function isImageDataLike2(value) {
-  const v = value;
-  return v != null && typeof v.width === "number" && typeof v.height === "number" && (v.data instanceof Uint8ClampedArray || v.data instanceof Uint8Array);
-}
-function isEncodedBytes2(bytes) {
-  if (bytes.length < 4) return false;
-  const jpeg = bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255;
-  const png = bytes[0] === 137 && bytes[1] === 80 && bytes[2] === 78 && bytes[3] === 71;
-  return jpeg || png;
 }
 var CropVideoBackend = class _CropVideoBackend {
   /** Derived from `inner.filename`. */
@@ -4604,6 +4569,12 @@ var CropVideoBackend = class _CropVideoBackend {
    */
   ownsInner;
   /**
+   * Native-unit frame read, present only when the inner backend has one: the
+   * inner raw frame cropped/padded exactly like {@link getFrame} (same clamp
+   * arithmetic; out-of-bounds pixels take `fill` in native units).
+   */
+  getRawFrame;
+  /**
    * Private-by-convention constructor: prefer {@link CropVideoBackend.wrap},
    * which enforces the flatten law and the "inner is never a crop" invariant.
    */
@@ -4618,6 +4589,16 @@ var CropVideoBackend = class _CropVideoBackend {
     this.fill = Array.isArray(fill) ? fill.map((v) => Math.trunc(v)) : fill;
     this.ownsInner = ownsInner;
     this.filename = inner.filename;
+    if (typeof inner.getRawFrame === "function") {
+      this.getRawFrame = async (frameIndex, opts) => {
+        const raw = await inner.getRawFrame(frameIndex, opts);
+        return raw ? cropRawFrame(raw, this.crop, this.fill) : null;
+      };
+    }
+  }
+  /** Inner backend's native sample type (delegated; a crop is spatial). */
+  get dtype() {
+    return this.inner.dtype;
   }
   /**
    * Wrap `inner` in a crop view, flattening crop-of-crop when safe.
@@ -4723,10 +4704,11 @@ var CropVideoBackend = class _CropVideoBackend {
    * returned as-is. `null` (the default for every shipping backend — encoded
    * blobs / per-frame rows cannot be spatially hyperslabbed) means fall back.
    *
-   * Fallback: decode the inner full frame, normalize it to readable pixels
+   * Fallback: decode the inner full frame, normalize it to readable RGB pixels
    * (rasterizing an opaque `ImageBitmap`, decoding undecoded encoded bytes, or
-   * wrapping raw pixel bytes), then apply {@link cropFrame} with this wrapper's
-   * crop/fill. Returns `null` when the inner returns `null` (no such frame).
+   * wrapping raw pixel bytes, in the inner's `embeddedChannelOrder`), then
+   * apply {@link cropFrame} with this wrapper's crop/fill. Returns `null` when
+   * the inner returns `null` (no such frame).
    */
   async getFrame(frameIndex, opts) {
     if (typeof this.inner.readCrop === "function") {
@@ -4739,44 +4721,12 @@ var CropVideoBackend = class _CropVideoBackend {
     }
     const src = await this.inner.getFrame(frameIndex, opts);
     if (src == null) return null;
-    const readable = await this.toReadable(src);
+    const readable = await toReadableFrame(
+      src,
+      this.inner.shape,
+      this.inner.embeddedChannelOrder
+    );
     return cropFrame(readable, this.crop, this.fill);
-  }
-  /**
-   * Normalize any {@link VideoFrame} into something {@link cropFrame} can read
-   * pixels from synchronously: an `ImageData` or a {@link RawFrame}.
-   *
-   * - `ImageData`-shaped: returned as-is.
-   * - `ImageBitmap`: rasterized to `ImageData` (OffscreenCanvas / skia-canvas).
-   * - Encoded bytes (PNG/JPEG): decoded to `ImageData`.
-   * - Raw pixel bytes: wrapped as a {@link RawFrame} using the inner shape's
-   *   width/height/channels.
-   */
-  async toReadable(frame) {
-    if (isImageBitmap2(frame)) {
-      return rasterizeBitmap(frame);
-    }
-    if (isImageDataLike2(frame)) {
-      return frame;
-    }
-    const bytes = frame instanceof ArrayBuffer ? new Uint8Array(frame) : frame;
-    if (isEncodedBytes2(bytes)) {
-      return decodeEncoded(bytes);
-    }
-    const innerShape = this.inner.shape;
-    if (!innerShape) {
-      throw new Error(
-        "CropVideoBackend.getFrame received raw pixel bytes but the inner backend has no resolved shape to interpret them. Provide a shape on the inner backend, or use a backend that returns decoded frames."
-      );
-    }
-    const [, height, width, channels] = innerShape;
-    const raw = {
-      data: bytes,
-      width,
-      height,
-      channels
-    };
-    return raw;
   }
   /** Inner backend's per-frame presentation times (delegated; a crop is spatial). */
   async getFrameTimes() {
@@ -4822,6 +4772,14 @@ var GrayscaleVideoBackend = class _GrayscaleVideoBackend {
    */
   grayscale;
   /**
+   * Native-unit frame read, present only when the inner backend has one.
+   * With `grayscale === true` a multi-channel frame keeps its first channel
+   * (Python's `img[..., [0]]`, values untouched); otherwise the inner raw
+   * frame is returned as is (while `grayscale` is still unresolved, `null`,
+   * that matches the inner's own shape).
+   */
+  getRawFrame;
+  /**
    * Private-by-convention constructor: prefer {@link GrayscaleVideoBackend.wrap},
    * which enforces the "inner is never a GrayscaleVideoBackend" invariant.
    */
@@ -4829,6 +4787,17 @@ var GrayscaleVideoBackend = class _GrayscaleVideoBackend {
     this.inner = inner;
     this.grayscale = grayscale;
     this.filename = inner.filename;
+    if (typeof inner.getRawFrame === "function") {
+      this.getRawFrame = async (frameIndex, opts) => {
+        const raw = await inner.getRawFrame(frameIndex, opts);
+        if (!raw || this.grayscale !== true) return raw;
+        return selectRawChannel(raw, 0);
+      };
+    }
+  }
+  /** Inner backend's native sample type (delegated; channel selection keeps it). */
+  get dtype() {
+    return this.inner.dtype;
   }
   /**
    * Wrap `inner` in a grayscale-forcing view.
@@ -4895,13 +4864,14 @@ var GrayscaleVideoBackend = class _GrayscaleVideoBackend {
   }
   /**
    * Channel-forced shape `[F, H, W, C]`: `C` is `1` once `grayscale` has
-   * resolved `true`, `3` when explicitly `false`, and the inner's own
-   * declared channel count when unresolved (`null` — see the class-level note
+   * resolved `true`, `3` when explicitly `false` and the inner declares itself
+   * 1-channel, and the inner's own declared channel count otherwise, also when
+   * unresolved (`null` — see the class-level note
    * on autodetect timing).
    *
-   * Mirrors Python `VideoBackend.img_shape`, which unconditionally sets
-   * `channels = 1` for `grayscale is True` and `channels = 3` for
-   * `grayscale is False` — NOT the inner's own declared count in either case.
+   * Like Python `VideoBackend.img_shape`, which sets `channels = 1` for
+   * `grayscale is True` and `channels = 3` for `grayscale is False` (but a
+   * source of, say, RGBA frames keeps its 4).
    * This matters because `false` must positively override an inner that
    * independently declares itself 1-channel (e.g. `ImageVideoBackend`'s own
    * construction-time autodetection): `Video.grayscale`'s getter is
@@ -4917,7 +4887,8 @@ var GrayscaleVideoBackend = class _GrayscaleVideoBackend {
       return [innerShape[0], innerShape[1], innerShape[2], 1];
     }
     if (this.grayscale === false) {
-      return [innerShape[0], innerShape[1], innerShape[2], 3];
+      const channels = innerShape[3] > 1 ? innerShape[3] : 3;
+      return [innerShape[0], innerShape[1], innerShape[2], channels];
     }
     return innerShape;
   }
@@ -4943,7 +4914,11 @@ var GrayscaleVideoBackend = class _GrayscaleVideoBackend {
       this.grayscale = await this.resolveAutodetect(frameIndex, opts, src);
     }
     if (!this.grayscale) return src;
-    const readable = await toReadableFrame(src, this.inner.shape);
+    const readable = await toReadableFrame(
+      src,
+      this.inner.shape,
+      this.inner.embeddedChannelOrder
+    );
     return grayscaleFrame(readable);
   }
   /**
@@ -4964,12 +4939,17 @@ var GrayscaleVideoBackend = class _GrayscaleVideoBackend {
       if (fullSrc != null) {
         const fullReadable = await toReadableFrame(
           fullSrc,
-          this.inner.inner.shape
+          this.inner.inner.shape,
+          this.inner.inner.embeddedChannelOrder
         );
         return detectGrayscale(fullReadable);
       }
     }
-    const readable = await toReadableFrame(frameSrc, this.inner.shape);
+    const readable = await toReadableFrame(
+      frameSrc,
+      this.inner.shape,
+      this.inner.embeddedChannelOrder
+    );
     return detectGrayscale(readable);
   }
   /** Release this wrapper's handle by releasing the inner's (always cascades). */
@@ -5092,6 +5072,61 @@ var Video = class _Video {
   async getFrame(frameIndex, opts) {
     if (!this.backend) return null;
     return this.backend.getFrame(frameIndex, opts);
+  }
+  /**
+   * Native sample type of this video's pixels: the backend's `dtype` (e.g.
+   * `"uint16"` for a 16-bit TIFF stack), `"uint8"` for backends that only
+   * produce 8-bit frames, or `null` without an open backend — or while it is
+   * not known yet (an image sequence opened with a stored `shape` learns its
+   * type from the first frame it reads).
+   */
+  get dtype() {
+    const backend = this.backend;
+    if (!backend) return null;
+    if (backend.dtype) return backend.dtype;
+    return typeof backend.getRawFrame === "function" ? null : "uint8";
+  }
+  /**
+   * One frame's pixels in native units (not rescaled to 8 bits),
+   * channel-interleaved, with min/max — for contrast adjustment or analysis.
+   * Uses the backend's `getRawFrame` when it has one (TIFF stacks, image
+   * sequences, and crop/grayscale wrappers of them); for any other backend
+   * the 8-bit frame from {@link getFrame} is returned as `uint8` with
+   * `shape[3]` channels (1 or 3). `null` without a backend, past the last
+   * frame, or when aborted.
+   */
+  async getRawFrame(frameIndex, opts) {
+    const backend = this.backend;
+    if (!backend) return null;
+    if (typeof backend.getRawFrame === "function") {
+      return backend.getRawFrame(frameIndex, opts);
+    }
+    const frame = await backend.getFrame(frameIndex, {
+      signal: opts?.signal,
+      prefetch: opts?.prefetch
+    });
+    if (frame == null || opts?.signal?.aborted) return null;
+    const readable = await toReadableFrame(
+      frame,
+      backend.shape,
+      backend.embeddedChannelOrder
+    );
+    const channels = backend.shape?.[3] === 1 ? 1 : 3;
+    if (!("channels" in readable) || readable.channels === void 0) {
+      return imageDataToRawFrame(readable, channels);
+    }
+    const data = readable.data instanceof Uint8Array ? readable.data : new Uint8Array(
+      readable.data.buffer,
+      readable.data.byteOffset,
+      readable.data.byteLength
+    );
+    return makeRawFrame(
+      data,
+      readable.width,
+      readable.height,
+      readable.channels,
+      "uint8"
+    );
   }
   /**
    * Raw stored encoded blob for `frameNumber` on an embedded video, WITHOUT
@@ -5623,6 +5658,157 @@ function hdf5SourceFilename(video) {
 }
 function backendTypeName(video) {
   return video.backend?.constructor?.name ?? "";
+}
+
+// src/model/identity.ts
+var Identity = class {
+  name;
+  color;
+  metadata;
+  constructor(options) {
+    this.name = options?.name ?? "";
+    this.color = options?.color;
+    this.metadata = options?.metadata ?? {};
+  }
+};
+
+// src/model/embedding.ts
+var Embedding = class {
+  /** The 1-D feature vector. */
+  vector;
+  constructor(vector) {
+    this.vector = Array.from(vector, Number);
+  }
+  /** Dimensionality `D` of the vector. */
+  get dim() {
+    return this.vector.length;
+  }
+};
+
+// src/codecs/slp/legacy-points.ts
+var LEGACY_HIDDEN_MODES = [
+  "absent",
+  "unlabeled"
+];
+function checkLegacyPointsOptions(options) {
+  const clean = options?.cleanLegacyPoints;
+  const hidden = options?.legacyHidden;
+  if (clean !== void 0 && clean !== null && typeof clean !== "boolean") {
+    throw new TypeError(
+      `cleanLegacyPoints must be a boolean, got ${JSON.stringify(clean)}.`
+    );
+  }
+  if (hidden !== void 0 && !LEGACY_HIDDEN_MODES.includes(hidden)) {
+    throw new TypeError(
+      `legacyHidden must be "absent" or "unlabeled", got ${JSON.stringify(hidden)}.`
+    );
+  }
+  if (clean === false && hidden === "unlabeled") {
+    throw new TypeError(
+      `cleanLegacyPoints: false can't be combined with legacyHidden: "unlabeled".`
+    );
+  }
+  return {
+    clean: clean !== false,
+    hidden: hidden ?? "absent"
+  };
+}
+function isLegacyPointTable(table) {
+  return !!table && !isColumnarTable(table) && Object.keys(table).includes("x");
+}
+function loadedRawLegacyPoints(formatId, choice) {
+  return formatId < 3 && !choice.clean;
+}
+function needsCleanup(x, y, visible, unlabeled, located) {
+  const n = x.length;
+  if (ArrayBuffer.isView(x) && ArrayBuffer.isView(y) && ArrayBuffer.isView(visible) && !(x instanceof BigInt64Array || x instanceof BigUint64Array) && !(y instanceof BigInt64Array || y instanceof BigUint64Array) && !(visible instanceof BigInt64Array || visible instanceof BigUint64Array)) {
+    const xs = x;
+    const ys = y;
+    const vs = visible;
+    for (let i = 0; i < n; i += 1) {
+      const xi = xs[i];
+      const yi = ys[i];
+      const here = !Number.isNaN(xi) && !Number.isNaN(yi);
+      if (vs[i] !== 0 ? !here : unlabeled || here) return true;
+    }
+    return false;
+  }
+  for (let i = 0; i < n; i += 1) {
+    const shown = !!Number(visible[i]);
+    if (shown ? !located(i) : unlabeled || located(i)) return true;
+  }
+  return false;
+}
+function countLegacyCleanup(table, unlabeled) {
+  if (!isLegacyPointTable(table)) return 0;
+  const x = table.x;
+  const y = table.y ?? [];
+  const visible = table.visible ?? [];
+  const labeled = table.labeled;
+  let changed = 0;
+  for (let i = 0; i < x.length; i += 1) {
+    const located = !Number.isNaN(Number(x[i])) && !Number.isNaN(Number(y[i]));
+    const stored = !!Number(visible[i]);
+    const shown = stored && located;
+    const stale = !shown && located;
+    const unlabel = unlabeled && !shown && (labeled ? !!Number(labeled[i]) : true);
+    if (shown !== stored || stale || unlabel) changed += 1;
+  }
+  return changed;
+}
+function copyColumn(column) {
+  const sliceable = column;
+  return typeof sliceable.slice === "function" ? sliceable.slice() : Array.from(column);
+}
+function cleanLegacyPointTable(table, choice) {
+  if (!choice.clean || !isLegacyPointTable(table)) return table;
+  const x = table.x;
+  const y = table.y ?? [];
+  const visible = table.visible ?? [];
+  const n = x.length;
+  const unlabeled = choice.hidden === "unlabeled";
+  const located = (i) => !Number.isNaN(Number(x[i])) && !Number.isNaN(Number(y[i]));
+  if (!needsCleanup(x, y, visible, unlabeled, located)) return table;
+  const outX = copyColumn(x);
+  const outY = copyColumn(y);
+  const outVisible = copyColumn(visible);
+  const labeled = unlabeled ? new Uint8Array(n).fill(1) : null;
+  const typedVisible = ArrayBuffer.isView(outVisible);
+  for (let i = 0; i < n; i += 1) {
+    const shown = !!Number(visible[i]) && located(i);
+    if (shown) continue;
+    outVisible[i] = typedVisible ? 0 : typeof visible[i] === "boolean" ? false : 0;
+    outX[i] = Number.NaN;
+    outY[i] = Number.NaN;
+    if (labeled) labeled[i] = 0;
+  }
+  const out = { ...table, x: outX, y: outY, visible: outVisible };
+  if (labeled) out.labeled = labeled;
+  return out;
+}
+function cleanInstanceLegacyPoints(inst, unlabeled) {
+  const xy = inst._xy;
+  const visible = inst._visible;
+  let labeled = inst._labeled;
+  let changed = 0;
+  for (let i = 0; i < inst._n; i += 1) {
+    const located = !Number.isNaN(xy[2 * i]) && !Number.isNaN(xy[2 * i + 1]);
+    const shown = !!visible[i] && located;
+    const stale = !shown && located;
+    const unlabel = unlabeled && !shown && (labeled ? !!labeled[i] : true);
+    if (shown !== !!visible[i] || stale || unlabel) changed += 1;
+    visible[i] = shown ? 1 : 0;
+    if (stale) {
+      xy[2 * i] = Number.NaN;
+      xy[2 * i + 1] = Number.NaN;
+    }
+    if (unlabel) {
+      labeled ??= new Uint8Array(inst._n).fill(1);
+      labeled[i] = 0;
+    }
+  }
+  inst._labeled = labeled;
+  return changed;
 }
 
 // src/video/edit-list.ts
@@ -6433,8 +6619,57 @@ function resolveSkeleton(options) {
   throw new Error("fromNumpy requires a skeleton.");
 }
 
+// src/model/loaded-links.ts
+var recorded = /* @__PURE__ */ new WeakMap();
+function stateOf(det) {
+  return {
+    category: det.category || null,
+    categoryScore: det.categoryScore ?? null,
+    identity: det.identity ?? null,
+    identityScore: det.identityScore ?? null
+  };
+}
+var hasLink = (s) => s.category !== null || s.identity !== null;
+function recordLinks(det, row) {
+  const state = stateOf(det);
+  if (row !== void 0) state.row = row;
+  if (hasLink(state)) recorded.set(det, state);
+  else recorded.delete(det);
+}
+function linkedRowMoved(det, row) {
+  const was = recorded.get(det)?.row;
+  return was !== void 0 && was !== row;
+}
+function linksChanged(det) {
+  const now = stateOf(det);
+  const was = recorded.get(det);
+  if (!was) return hasLink(now);
+  const same = (a, b) => a === b || a !== null && b !== null && Number.isNaN(a) && Number.isNaN(b);
+  return now.category !== was.category || now.identity !== was.identity || !same(now.categoryScore, was.categoryScore) || !same(now.identityScore, was.identityScore);
+}
+function snapshotLinks(det, row) {
+  const state = stateOf(det);
+  if (row !== void 0) state.row = row;
+  return hasLink(state) ? state : null;
+}
+function applyLinks(det, snapshot) {
+  if (snapshot) recorded.set(det, { ...snapshot });
+  else recorded.delete(det);
+}
+function linkedRowsOf(instances) {
+  const rows = /* @__PURE__ */ new Map();
+  for (const inst of instances) {
+    const row = recorded.get(inst)?.row;
+    if (row !== void 0) rows.set(row, inst);
+  }
+  return rows;
+}
+
 // src/model/video-id-map.ts
 function buildVideoIdMap(framesData, videos) {
+  if (framesData[VIDEO_IS_INDEX]) {
+    return /* @__PURE__ */ new Map();
+  }
   const videoIds = /* @__PURE__ */ new Set();
   for (const value of framesData.video ?? []) {
     videoIds.add(Number(value));
@@ -6467,6 +6702,15 @@ function parseVideoIdFromDataset(dataset) {
   return Number.isNaN(id) ? null : id;
 }
 
+// src/model/stored-nan.ts
+var nanTrackingScores = /* @__PURE__ */ new WeakSet();
+function markNanTrackingScore(instance) {
+  nanTrackingScores.add(instance);
+}
+function hadNanTrackingScore(instance) {
+  return nanTrackingScores.has(instance);
+}
+
 // src/model/lazy.ts
 var LazyDataStore = class _LazyDataStore {
   framesData;
@@ -6478,6 +6722,38 @@ var LazyDataStore = class _LazyDataStore {
   videos;
   formatId;
   negativeFrames;
+  /**
+   * Per-instance and per-frame metadata columns of a format 3.0 file, by
+   * `/instances` and `/frames` row. Attached to each record as it
+   * materializes. `null` for 1.x/2.x files.
+   */
+  instanceMetadata;
+  frameMetadata;
+  /**
+   * The source format of the labels this store was loaded with (see
+   * `Labels.sourceFormat`), so writers given the store alone can refuse a
+   * view-only file.
+   */
+  sourceFormat;
+  /**
+   * Unknown columns of the format 3.0 pose tables, by table and column, one
+   * value per raw row. A lazy format 3.0 save writes them back with the raw
+   * rows (see `codecs/slp/column-carry.ts`). Read-only after loading.
+   */
+  unknownColumns = null;
+  /**
+   * Unknown columns of the other format 3.0 tables (ROIs, masks, label
+   * images, links, session tables), written back while the store's
+   * annotations are the ones loaded. Read-only after loading.
+   */
+  annotationCarry = null;
+  /**
+   * The `/instances` row of each instance this store has materialized, so
+   * links to instances by row resolve when some rows are skipped (see
+   * `Labels.materialize`).
+   * @internal
+   */
+  _instanceRow = /* @__PURE__ */ new WeakMap();
   /**
    * Memoized raw-`frames.video`-id -> `videos` index map (see
    * {@link buildVideoIdMap}). Lazily built on first frame access; rebuilt from
@@ -6506,6 +6782,9 @@ var LazyDataStore = class _LazyDataStore {
     this.videos = options.videos;
     this.formatId = options.formatId;
     this.negativeFrames = options.negativeFrames ?? /* @__PURE__ */ new Set();
+    this.instanceMetadata = options.instanceMetadata ?? null;
+    this.frameMetadata = options.frameMetadata ?? null;
+    this.sourceFormat = options.sourceFormat ?? null;
     this.identities = options.identities;
     this._instanceIdentityLinks = options.instanceIdentityLinks;
     this._instanceEmbeddings = options.instanceEmbeddings;
@@ -6513,6 +6792,23 @@ var LazyDataStore = class _LazyDataStore {
     this._instanceCategoryLinks = options.instanceCategoryLinks;
     this._instanceCategoryEmbeddings = options.instanceCategoryEmbeddings;
   }
+  /**
+   * Recording sessions of the file the store was read from (they are kept on
+   * the labels, not in the store), so writers of stores alone can tell they
+   * would drop them. @internal
+   */
+  sourceSessionCount = 0;
+  /**
+   * The store was read from an SLP file older than format 3.0 with
+   * `cleanLegacyPoints: false`, so its hidden coordinates are the file's
+   * stale positions (see `Labels._rawLegacyPoints`). @internal
+   */
+  rawLegacyPoints = false;
+  /**
+   * The linked instances materialized so far, by `/instances` row (see
+   * `Labels._linkedRows`). @internal
+   */
+  _linkedRows = /* @__PURE__ */ new Map();
   /** Identity catalog for resolving per-instance identity links (SLP 2.5). @internal */
   identities;
   /** owner_id (global instance_id) → [identity_idx, score|null], OWNER_INSTANCE. @internal */
@@ -6536,6 +6832,9 @@ var LazyDataStore = class _LazyDataStore {
       for (const key of Object.keys(rec)) {
         out[key] = rec[key].slice();
       }
+      for (const mark of Object.getOwnPropertySymbols(rec)) {
+        out[mark] = rec[mark];
+      }
       return out;
     };
     const copyAnnMap = (map) => {
@@ -6555,6 +6854,10 @@ var LazyDataStore = class _LazyDataStore {
       videos: this.videos,
       formatId: this.formatId,
       negativeFrames: new Set(this.negativeFrames),
+      // Read-only after loading, so shared like the identity maps below.
+      instanceMetadata: this.instanceMetadata,
+      frameMetadata: this.frameMetadata,
+      sourceFormat: this.sourceFormat,
       identities: this.identities,
       instanceIdentityLinks: this._instanceIdentityLinks,
       instanceEmbeddings: this._instanceEmbeddings,
@@ -6562,6 +6865,10 @@ var LazyDataStore = class _LazyDataStore {
       instanceCategoryLinks: this._instanceCategoryLinks,
       instanceCategoryEmbeddings: this._instanceCategoryEmbeddings
     });
+    newStore.sourceSessionCount = this.sourceSessionCount;
+    newStore.rawLegacyPoints = this.rawLegacyPoints;
+    newStore.unknownColumns = this.unknownColumns;
+    newStore.annotationCarry = this.annotationCarry;
     newStore._centroidByFrame = copyAnnMap(this._centroidByFrame);
     newStore._bboxByFrame = copyAnnMap(this._bboxByFrame);
     newStore._maskByFrame = copyAnnMap(this._maskByFrame);
@@ -6607,6 +6914,7 @@ var LazyDataStore = class _LazyDataStore {
     const instanceById = /* @__PURE__ */ new Map();
     const fromPredictedPairs = [];
     for (let instIdx = instStart; instIdx < instEnd; instIdx++) {
+      if (skipsInstanceRow(this.instancesData, instIdx)) continue;
       const instanceType = Number(
         this.instancesData.instance_type?.[instIdx] ?? 0
       );
@@ -6618,20 +6926,23 @@ var LazyDataStore = class _LazyDataStore {
       const pointEnd = Number(this.instancesData.point_id_end?.[instIdx] ?? 0);
       const score = Number(this.instancesData.score?.[instIdx] ?? 0);
       const rawTrackingScore = this.formatId < 1.2 ? 0 : Number(this.instancesData.tracking_score?.[instIdx] ?? 0);
-      const trackingScore = Number.isNaN(rawTrackingScore) ? 0 : rawTrackingScore;
+      const trackingScore = Number.isNaN(rawTrackingScore) && this.formatId < 3 ? 0 : rawTrackingScore;
       const fromPredicted = Number(
         this.instancesData.from_predicted?.[instIdx] ?? -1
       );
       const skeleton = this.skeletons[skeletonId] ?? this.skeletons[0];
       const track = trackId >= 0 ? this.tracks[trackId] : null;
+      const metadata = metadataRecord(this.instanceMetadata, instIdx);
       let instance;
       if (instanceType === 0) {
-        const points = this.slicePoints(this.pointsData, pointStart, pointEnd);
-        instance = new Instance({
-          points: pointsFromArray(points, skeleton.nodeNames),
+        instance = Instance._fromColumns({
+          columns: this.pointsData,
+          start: pointStart,
+          end: pointEnd,
           skeleton,
           track,
-          trackingScore
+          trackingScore,
+          metadata
         });
         if (this.formatId < 1.1) {
           instance.points.forEach((point) => {
@@ -6642,18 +6953,15 @@ var LazyDataStore = class _LazyDataStore {
           fromPredictedPairs.push([instIdx, fromPredicted]);
         }
       } else {
-        const points = this.slicePoints(
-          this.predPointsData,
-          pointStart,
-          pointEnd,
-          true
-        );
-        instance = new PredictedInstance({
-          points: predictedPointsFromArray(points, skeleton.nodeNames),
+        instance = PredictedInstance._fromColumns({
+          columns: this.predPointsData,
+          start: pointStart,
+          end: pointEnd,
           skeleton,
           track,
           score,
-          trackingScore
+          trackingScore,
+          metadata
         });
         if (this.formatId < 1.1) {
           instance.points.forEach((point) => {
@@ -6675,7 +6983,15 @@ var LazyDataStore = class _LazyDataStore {
       }
       const catEmb = this._instanceCategoryEmbeddings?.get(instIdx);
       if (catEmb) instance.categoryEmbedding = catEmb;
+      if (link || catLink) {
+        recordLinks(instance, instIdx);
+        this._linkedRows.set(instIdx, instance);
+      }
       instanceById.set(instIdx, instance);
+      this._instanceRow.set(instance, instIdx);
+      if (Number.isNaN(rawTrackingScore) && this.formatId < 3) {
+        markNanTrackingScore(instance);
+      }
       instances.push(instance);
     }
     for (const [instanceId, fromPredictedId] of fromPredictedPairs) {
@@ -6699,11 +7015,14 @@ var LazyDataStore = class _LazyDataStore {
       bboxes,
       masks,
       labelImages,
-      rois
+      rois,
+      metadata: metadataRecord(this.frameMetadata, frameIdx)
     });
     if (this.negativeFrames.has(`${rawVideoId}:${frameIndex}`)) {
       frame.isNegative = true;
     }
+    markSource(frame, this.sourceFormat);
+    for (const instance of instances) markSource(instance, this.sourceFormat);
     return frame;
   }
   /**
@@ -6787,6 +7106,7 @@ var LazyDataStore = class _LazyDataStore {
       const iEnd = Number(instEnds[fi]);
       let localIdx = 0;
       for (let instIdx = iStart; instIdx < iEnd; instIdx++) {
+        if (skipsInstanceRow(this.instancesData, instIdx)) continue;
         const isPredicted = Number(instTypes[instIdx]) === 1;
         const trackId = Number(instTracks[instIdx]);
         const trackIndex = trackId >= 0 && this.tracks.length ? trackId : localIdx;
@@ -6829,22 +7149,6 @@ var LazyDataStore = class _LazyDataStore {
       if (frame) frames.push(frame);
     }
     return frames;
-  }
-  slicePoints(data, start, end, predicted = false) {
-    const xs = data.x ?? [];
-    const ys = data.y ?? [];
-    const visible = data.visible ?? [];
-    const complete = data.complete ?? [];
-    const scores = data.score ?? [];
-    const points = [];
-    for (let i = start; i < end; i++) {
-      if (predicted) {
-        points.push([xs[i], ys[i], scores[i], visible[i], complete[i]]);
-      } else {
-        points.push([xs[i], ys[i], visible[i], complete[i]]);
-      }
-    }
-    return points;
   }
 };
 var LazyFrameList = class {
@@ -6895,6 +7199,10 @@ var LazyFrameList = class {
   /** Drop cached frames in the half-open range `[start, end)`. */
   releaseWindow(start, end) {
     for (let i = start; i < end; i++) this.cache.delete(i);
+  }
+  /** @internal The frames materialized so far. */
+  _cachedFrames() {
+    return this.cache.values();
   }
   /** Drop all cached frames (keeps the underlying store). */
   clearCache() {
@@ -6976,6 +7284,10 @@ var LabelsSet = class _LabelsSet {
 };
 
 // src/model/labels.ts
+function withSourceMark(from, to) {
+  copySourceMark(from, to);
+  return to;
+}
 var SLEAP_IO_VERSION = "0.3.1";
 function pathBasename(path) {
   const parts = path.split(/[/\\]/);
@@ -7032,6 +7344,21 @@ function filenameRepr(filename) {
   }
   return reprStr(filename);
 }
+function copyIdentity(identity) {
+  return new Identity({
+    name: identity.name,
+    color: identity.color,
+    metadata: structuredClone(identity.metadata ?? {})
+  });
+}
+function copyDetectionLinks(from, to, identityMap) {
+  to.identity = from.identity ? identityMap?.get(from.identity) ?? from.identity : from.identity ?? null;
+  to.identityScore = from.identityScore ?? null;
+  to.identityEmbedding = from.identityEmbedding ? new Embedding(from.identityEmbedding.vector) : null;
+  to.category = from.category ?? null;
+  to.categoryScore = from.categoryScore ?? null;
+  to.categoryEmbedding = from.categoryEmbedding ? new Embedding(from.categoryEmbedding.vector) : null;
+}
 var Labels = class _Labels {
   labeledFrames;
   videos;
@@ -7041,12 +7368,173 @@ var Labels = class _Labels {
   sessions;
   provenance;
   identities;
+  /**
+   * The category catalog, in order, with each category's metadata (Python
+   * sleap-io's `Labels.categories`). Detections name their category with a
+   * string (`instance.category`); a string matches the first entry of that
+   * name. The SLP and analysis HDF5 readers fill it from the file, and the
+   * writers write it first, then any other category a detection names, so
+   * metadata and categories no detection uses survive a round trip.
+   */
+  categories;
+  previewFrames;
+  /**
+   * The signature of `categories` as read from a file (or as a full save
+   * marked as written to that file recorded it, see `markSavedToSource`),
+   * for the in-place save's check that the catalog did not change (see
+   * `buildExpectedSidecars`); `undefined` for labels not read from a file.
+   * Carried by {@link copy} and {@link extract}.
+   * @internal
+   */
+  _loadedCategories = void 0;
+  /**
+   * The linked instances of the labels' source file by `/instances` row, as
+   * read (or as a marked eager save to the source wrote them): the in-place
+   * check refuses when one of them is no longer at its row (moved, replaced
+   * or removed). @internal
+   */
+  _linkedRows = void 0;
+  /**
+   * Set when a save of lazy labels with links was marked as written to the
+   * source: the lazy writer copies the store's links, not edits of frames
+   * already read, so what the file's links hold is unknown and the in-place
+   * check refuses until an eager save to the source is marked or the labels
+   * are read again. @internal
+   */
+  _sourceLinksUnknown = false;
   // Static ROIs: not tied to any specific frame (e.g., arena boundaries).
   _staticRois;
   /** @internal Lazy frame list for on-demand materialization. */
   _lazyFrameList = null;
   /** @internal Lazy data store holding raw HDF5 data. */
   _lazyDataStore = null;
+  /**
+   * Set when the labels were loaded from a file in SLP format 3.0: its format,
+   * what it holds that the 2.x layout cannot store, and the caller's
+   * `format3` choice. With `access: "keep"` (the default) a save keeps format
+   * 3.0; with `"view"` every SLP writer refuses the labels; with `"edit"`
+   * writers save the 2.x layout and drop those fields. `null` for labels from
+   * 1.x/2.x files or built in memory. Carried by {@link copy} and
+   * {@link extract}. The choice also travels with each frame, instance and
+   * annotation read from the file (see `model/source-mark.ts`); writers decide
+   * record by record.
+   *
+   * After saving edit-loaded labels over their source file, set this to
+   * `null`: the file is now in the 2.x layout, and the in-place save functions
+   * then patch it as a 2.x file.
+   */
+  sourceFormat = null;
+  /**
+   * The SLP layout these labels were last saved to their source file in
+   * (`"v2"` or `"v3"`), or `null` (updated only by a save marked with
+   * `savedToSource: true` or via `markSavedToSource`). A later save with
+   * `slpVersion: "auto"` keeps that layout: labels saved to their source in
+   * format 3.0 stay in format 3.0, and labels saved to their source in the 2.x
+   * layout go back to the content rule. Carried by {@link copy} and
+   * {@link extract}.
+   * @internal
+   */
+  _slpLayout = null;
+  /**
+   * Set when the labels were loaded from an SLP file older than format 3.0
+   * with `cleanLegacyPoints: false`: their hidden points with coordinates are
+   * the file's stale positions, not occluded estimates, so a save with
+   * `slpVersion: "auto"` keeps the 2.x layout for them (as Python sleap-io's
+   * `Labels._raw_legacy_points`). Carried by {@link copy}, {@link extract} and
+   * {@link materialize}; cleared by {@link cleanLegacyPoints} or a format 3.0
+   * save to the source (`savedToSource: true` / `markSavedToSource`).
+   * @internal
+   */
+  _rawLegacyPoints = false;
+  /** @internal See {@link sourceFormatId}. */
+  _sourceFormatId = null;
+  /**
+   * The SLP `format_id` of the file the labels were loaded from or last saved
+   * to as their source (`savedToSource: true` / `markSavedToSource`), as
+   * Python sleap-io's `Labels.source_format_id`. `null` for labels built in
+   * memory or loaded from another format. Below 3.0, the labels came from a
+   * file older than format 3.0 (a file without a `format_id` counts as 1.0),
+   * whose hidden coordinates the readers clear by default (see
+   * {@link cleanLegacyPoints}); the value stays below 3.0 after a clean-up.
+   *
+   * It follows the labels through {@link copy}, {@link extract} and
+   * {@link materialize}; {@link merge} keeps the value of the labels merged
+   * into. New `Labels` built from the frames of loaded labels start with
+   * `null`. A save to the source in format 3.0 sets it to 3.0; a save to the
+   * source in the 2.x layout keeps a value below 3.0 and otherwise leaves
+   * `null`, so labels built in memory are never taken for an old file. Copies
+   * saved without `savedToSource: true` leave it unchanged.
+   */
+  get sourceFormatId() {
+    return this._sourceFormatId;
+  }
+  /**
+   * Clean up, in memory, the points of labels loaded from an SLP file older
+   * than format 3.0, as the readers do on load by default and as Python
+   * sleap-io's `Labels.clean_legacy_points`: hidden points lose their stale
+   * coordinates (SLEAP keeps the last position of a node it hides) and visible
+   * points without coordinates become hidden. With `legacyHidden: "absent"`
+   * (the default) hidden points stay labelled (`PointState.ABSENT`); with
+   * `"unlabeled"` they become not labelled (`PointState.UNLABELED`).
+   *
+   * Labels read with the default cleanup have nothing left to clean (with
+   * `"absent"`, this returns 0); labels read with `cleanLegacyPoints: false`
+   * are cleaned now, and a later `slpVersion: "auto"` save no longer treats
+   * their hidden coordinates as an old file's stale positions.
+   *
+   * Does nothing, and returns 0, unless {@link sourceFormatId} is below 3.0:
+   * labels loaded from (or last saved to their source in) format 3.0, and
+   * labels built in memory, are left as they are, since their hidden points
+   * with coordinates are occluded estimates.
+   *
+   * @param legacyHidden `"absent"` (default) or `"unlabeled"`.
+   * @returns The number of points changed. For lazy labels the store's point
+   *   tables are cleaned, and so are the frames already read from them.
+   * @throws {TypeError} If `legacyHidden` is not `"absent"` or `"unlabeled"`.
+   */
+  cleanLegacyPoints(legacyHidden = "absent") {
+    const { hidden } = checkLegacyPointsOptions({ legacyHidden });
+    const source = this._sourceFormatId;
+    if (source === null || source >= 3) return 0;
+    this._rawLegacyPoints = false;
+    const unlabeled = hidden === "unlabeled";
+    const store = this.isLazy ? this._lazyDataStore : null;
+    if (store) {
+      store.rawLegacyPoints = false;
+      let changed2 = 0;
+      for (const key of ["pointsData", "predPointsData"]) {
+        changed2 += countLegacyCleanup(store[key], unlabeled);
+        store[key] = cleanLegacyPointTable(store[key], { clean: true, hidden });
+      }
+      const frames = this._lazyFrameList;
+      if (frames) {
+        for (const frame of [
+          ...frames._cachedFrames(),
+          ...frames._supplementary
+        ]) {
+          for (const inst of frame.instances) {
+            cleanInstanceLegacyPoints(inst, unlabeled);
+          }
+        }
+      }
+      return changed2;
+    }
+    let changed = 0;
+    for (const frame of this.labeledFrames) {
+      for (const inst of frame.instances) {
+        changed += cleanInstanceLegacyPoints(inst, unlabeled);
+      }
+    }
+    return changed;
+  }
+  /**
+   * Unknown table columns kept from a format 3.0 file, which a format 3.0
+   * save writes back while their rows line up with the records (see
+   * `codecs/slp/column-carry.ts`). Carried by {@link copy} and
+   * {@link extract}, where a save then drops them with a warning.
+   * @internal
+   */
+  _carriedColumns = null;
   // Index caches (excluded from serialization, rebuilt on demand)
   _frameIndex = null;
   _frameIndexLen = -1;
@@ -7062,6 +7550,8 @@ var Labels = class _Labels {
     this.provenance = options?.provenance ?? {};
     this._staticRois = options?.rois ?? [];
     this.identities = options?.identities ?? [];
+    this.categories = options?.categories ?? [];
+    this.previewFrames = options?.previewFrames ?? [];
     if (!this.videos.length && this.labeledFrames.length) {
       const uniqueVideos = /* @__PURE__ */ new Map();
       for (const frame of this.labeledFrames) {
@@ -7445,10 +7935,24 @@ To use, first materialize:
   materialize() {
     if (!this._lazyFrameList) return;
     const store = this._lazyDataStore;
+    const rowFrames = store?.unknownColumns || store?.annotationCarry ? Array.from(
+      { length: store.frameCount },
+      (_, i) => this._lazyFrameList?.at(i)
+    ) : null;
     this.labeledFrames = this._lazyFrameList.toArray();
     this._lazyFrameList = null;
     this._lazyDataStore = null;
-    const allInstances = this.labeledFrames.flatMap((f) => f.instances);
+    if (store?._linkedRows.size) this._linkedRows = new Map(store._linkedRows);
+    let allInstances = this.labeledFrames.flatMap((f) => f.instances);
+    if (store && hasSkippedInstanceRows(store.instancesData)) {
+      const byRow = [];
+      for (const inst of allInstances) {
+        const row = store._instanceRow.get(inst);
+        if (row !== void 0) byRow[row] = inst;
+      }
+      byRow.length = (store.instancesData.instance_type ?? []).length;
+      allInstances = byRow;
+    }
     for (const lf of this.labeledFrames) {
       for (const ann of [
         ...lf.centroids,
@@ -7456,7 +7960,7 @@ To use, first materialize:
         ...lf.masks,
         ...lf.rois
       ]) {
-        if (ann._instanceIdx !== null && ann._instanceIdx >= 0 && ann._instanceIdx < allInstances.length) {
+        if (ann._instanceIdx !== null && ann._instanceIdx >= 0 && ann._instanceIdx < allInstances.length && allInstances[ann._instanceIdx]) {
           ann.instance = allInstances[ann._instanceIdx];
           ann._instanceIdx = null;
         }
@@ -7465,7 +7969,7 @@ To use, first materialize:
         if (li._objectInstanceIdxs) {
           for (const [labelId, instIdx] of li._objectInstanceIdxs) {
             const obj = li.objects.get(labelId);
-            if (obj && instIdx >= 0 && instIdx < allInstances.length) {
+            if (obj && instIdx >= 0 && instIdx < allInstances.length && allInstances[instIdx]) {
               obj.instance = allInstances[instIdx];
             }
           }
@@ -7475,6 +7979,37 @@ To use, first materialize:
     }
     if (store) {
       this._staticRois = store._undistributedRois;
+    }
+    if (store && rowFrames) {
+      const byRow = new Array(
+        (store.instancesData.instance_type ?? []).length
+      );
+      for (const frame of rowFrames) {
+        for (const inst of frame?.instances ?? []) {
+          const row = store._instanceRow.get(inst);
+          if (row !== void 0) byRow[row] = inst;
+        }
+      }
+      const pose = buildColumnCarry(
+        store.unknownColumns ?? {},
+        {
+          frames: rowFrames,
+          instances: byRow,
+          instanceRows: {
+            type: store.instancesData.instance_type ?? [],
+            start: store.instancesData.point_id_start ?? [],
+            end: store.instancesData.point_id_end ?? []
+          },
+          nPoints: (store.pointsData.x ?? []).length,
+          nPredPoints: (store.predPointsData.x ?? []).length,
+          pointsOf: (inst) => inst._xy
+        },
+        POSE_TABLES
+      ) ?? new ColumnCarry();
+      for (const [table, carried] of store.annotationCarry?.tables ?? []) {
+        pose.tables.set(table, carried);
+      }
+      this._carriedColumns = pose.size > 0 ? pose : null;
     }
   }
   /**
@@ -7838,6 +8373,10 @@ To use, first materialize:
       if (roi.video && videoMap.has(roi.video))
         roi.video = videoMap.get(roi.video);
     }
+    for (const pf of this.previewFrames) {
+      const mapped = videoMap.get(pf.video);
+      if (mapped) pf.video = mapped;
+    }
     this.videos = this.videos.map((v) => videoMap.get(v) ?? v);
     this._invalidateIndices();
   }
@@ -7861,6 +8400,9 @@ To use, first materialize:
     this.suggestions = this.suggestions.filter((s) => !toRemove.has(s.video));
     this._staticRois = this._staticRois.filter(
       (roi) => !roi.video || !toRemove.has(roi.video)
+    );
+    this.previewFrames = this.previewFrames.filter(
+      (pf) => !toRemove.has(pf.video)
     );
     this.videos = this.videos.filter((v) => !toRemove.has(v));
     this._invalidateIndices();
@@ -7923,30 +8465,39 @@ To use, first materialize:
       trackMap.set(t, nt);
       return nt;
     });
+    const newIdentities = this.identities.map(copyIdentity);
+    const identityMap = new Map(
+      this.identities.map((id, i) => [id, newIdentities[i]])
+    );
     const cloneInstance = (inst) => {
       const newPoints = inst.points.map((p) => clonePoint(p));
       const newSkeleton = skeletonMap.get(inst.skeleton) ?? inst.skeleton;
       const newTrack = inst.track ? trackMap.get(inst.track) ?? inst.track : null;
       if (inst instanceof PredictedInstance) {
-        return new PredictedInstance({
+        const np = new PredictedInstance({
           points: newPoints,
           skeleton: newSkeleton,
           track: newTrack,
           score: inst.score,
-          trackingScore: inst.trackingScore
+          trackingScore: inst.trackingScore,
+          metadata: inst.metadata
         });
+        copyDetectionLinks(inst, np, identityMap);
+        return withSourceMark(inst, np);
       }
       const ni = new Instance({
         points: newPoints,
         skeleton: newSkeleton,
         track: newTrack,
-        trackingScore: inst.trackingScore
+        trackingScore: inst.trackingScore,
+        metadata: inst.metadata
       });
-      return ni;
+      copyDetectionLinks(inst, ni, identityMap);
+      return withSourceMark(inst, ni);
     };
     const cloneAncillary = (items) => items.map((item) => {
       const saved = [];
-      for (const key of ["video", "track", "instance"]) {
+      for (const key of ["video", "track", "instance", "identity"]) {
         if (key in item && item[key] != null) {
           saved.push([key, item[key]]);
           item[key] = null;
@@ -7980,6 +8531,8 @@ To use, first materialize:
         else if (key === "track")
           clone.track = trackMap.get(val) ?? val;
         else if (key === "instance") clone.instance = null;
+        else if (key === "identity")
+          clone.identity = identityMap.get(val) ?? val;
       }
       if (objectRefs) {
         for (const [id, [track]] of objectRefs) {
@@ -7990,11 +8543,14 @@ To use, first materialize:
           }
         }
       }
-      return clone;
+      return withSourceMark(item, clone);
     });
     let labelsCopy;
     if (this.isLazy) {
       const newStore = this._lazyDataStore.copy();
+      newStore.identities = (newStore.identities ?? this.identities).map(
+        (id) => identityMap.get(id) ?? copyIdentity(id)
+      );
       newStore.videos = newVideos;
       newStore.skeletons = newSkeletons;
       newStore.tracks = newTracks;
@@ -8002,7 +8558,7 @@ To use, first materialize:
       if (this._lazyFrameList?._supplementary.length) {
         newLazyFrames._supplementary = this._lazyFrameList._supplementary.map(
           (lf) => {
-            return new LabeledFrame({
+            const frame = new LabeledFrame({
               video: videoMap.get(lf.video) ?? lf.video,
               frameIdx: lf.frameIdx,
               instances: lf.instances.map(cloneInstance),
@@ -8011,8 +8567,10 @@ To use, first materialize:
               bboxes: cloneAncillary(lf.bboxes),
               masks: cloneAncillary(lf.masks),
               labelImages: cloneAncillary(lf.labelImages),
-              rois: cloneAncillary(lf.rois)
+              rois: cloneAncillary(lf.rois),
+              metadata: lf.metadata
             });
+            return withSourceMark(lf, frame);
           }
         );
       }
@@ -8038,7 +8596,19 @@ To use, first materialize:
           (s) => cloneRecordingSession(s, { videoMap })
         ),
         provenance: { ...this.provenance },
-        identities: structuredClone(this.identities)
+        identities: newIdentities,
+        categories: this.categories.map((c) => c.copy()),
+        previewFrames: this.previewFrames.map(
+          (pf) => new PreviewFrame({
+            video: videoMap.get(pf.video) ?? pf.video,
+            frameIdx: pf.frameIdx,
+            origWidth: pf.origWidth,
+            origHeight: pf.origHeight,
+            width: pf.width,
+            height: pf.height,
+            data: pf.data.slice()
+          })
+        )
       });
       labelsCopy._lazyDataStore = newStore;
       labelsCopy._lazyFrameList = newLazyFrames;
@@ -8061,8 +8631,10 @@ To use, first materialize:
           bboxes: cloneAncillary(f.bboxes),
           masks: cloneAncillary(f.masks),
           labelImages: cloneAncillary(f.labelImages),
-          rois: cloneAncillary(f.rois)
+          rois: cloneAncillary(f.rois),
+          metadata: f.metadata
         });
+        copySourceMark(f, nf);
         frameMap.set(f, nf);
         return nf;
       });
@@ -8088,10 +8660,28 @@ To use, first materialize:
         ),
         provenance: { ...this.provenance },
         rois: cloneAncillary(this._staticRois),
-        identities: structuredClone(this.identities)
+        identities: newIdentities,
+        categories: this.categories.map((c) => c.copy()),
+        previewFrames: this.previewFrames.map(
+          (pf) => new PreviewFrame({
+            video: videoMap.get(pf.video) ?? pf.video,
+            frameIdx: pf.frameIdx,
+            origWidth: pf.origWidth,
+            origHeight: pf.origHeight,
+            width: pf.width,
+            height: pf.height,
+            data: pf.data.slice()
+          })
+        )
       });
       injectSessionFrameResolver(labelsCopy);
     }
+    labelsCopy.sourceFormat = this.sourceFormat;
+    labelsCopy._loadedCategories = this._loadedCategories;
+    labelsCopy._slpLayout = this._slpLayout;
+    labelsCopy._rawLegacyPoints = this._rawLegacyPoints;
+    labelsCopy._sourceFormatId = this._sourceFormatId;
+    labelsCopy._carriedColumns = this._carriedColumns;
     if (options?.openVideos !== void 0) {
       for (const video of labelsCopy.videos) {
         video.openBackend = options.openVideos;
@@ -8373,7 +8963,8 @@ To use, first materialize:
         score: predicted.score,
         track: mappedTrack,
         trackingScore: predicted.trackingScore,
-        fromPredicted: predicted.fromPredicted
+        fromPredicted: predicted.fromPredicted,
+        metadata: predicted.metadata
       });
     } else {
       newInstance = new Instance({
@@ -8381,9 +8972,12 @@ To use, first materialize:
         skeleton: mappedSkeleton,
         track: mappedTrack,
         trackingScore: instance.trackingScore,
-        fromPredicted: instance.fromPredicted
+        fromPredicted: instance.fromPredicted,
+        metadata: instance.metadata
       });
     }
+    copyDetectionLinks(instance, newInstance);
+    copySourceMark(instance, newInstance);
     if (memo !== void 0) memo.set(instance, newInstance);
     return newInstance;
   }
@@ -8422,6 +9016,8 @@ To use, first materialize:
    * @param opts.errorMode - `"continue"` (default), `"strict"`, or `"warn"`.
    */
   async merge(other, opts = {}) {
+    const otherSource = other._sourceFormatId;
+    const adoptRawLegacy = this.labeledFrames.length === 0 && !this._lazyFrameList && other._rawLegacyPoints && otherSource !== null && otherSource < 3;
     const skeletonMatcher = coerceSkeletonMatcher(opts.skeleton);
     const videoMatcher = coerceVideoMatcher(opts.video);
     const trackMatcher = coerceTrackMatcher(opts.track);
@@ -8608,8 +9204,10 @@ To use, first materialize:
             video: mappedVideo,
             frameIdx: mappedFrameIdx,
             instances: [],
-            isNegative: otherFrame.isNegative
+            isNegative: otherFrame.isNegative,
+            metadata: otherFrame.metadata
           });
+          copySourceMark(otherFrame, newFrame);
           const instanceMemo = /* @__PURE__ */ new Map();
           for (const inst of otherFrame.instances) {
             newFrame.instances.push(
@@ -8671,14 +9269,14 @@ To use, first materialize:
       }
       for (const otherSuggestion of other.suggestions) {
         const mappedVideo = videoMap.get(otherSuggestion.video) ?? otherSuggestion.video;
-        let exists = false;
+        let exists2 = false;
         for (const selfSuggestion of this.suggestions) {
           if (selfSuggestion.video === mappedVideo && selfSuggestion.frameIdx === otherSuggestion.frameIdx) {
-            exists = true;
+            exists2 = true;
             break;
           }
         }
-        if (!exists) {
+        if (!exists2) {
           this.suggestions.push(
             new SuggestionFrame({
               video: mappedVideo,
@@ -8686,6 +9284,12 @@ To use, first materialize:
             })
           );
         }
+      }
+      const categoryNames = new Set(this.categories.map((c) => c.name));
+      for (const category of other.categories) {
+        if (categoryNames.has(category.name)) continue;
+        categoryNames.add(category.name);
+        this.categories.push(category.copy());
       }
       mergeRecord.result = {
         frames_merged: result.framesMerged,
@@ -8711,6 +9315,12 @@ To use, first materialize:
       }
     }
     this._invalidateIndices();
+    if (adoptRawLegacy) {
+      this._sourceFormatId = otherSource;
+      this._rawLegacyPoints = true;
+      this.sourceFormat = null;
+      this._slpLayout = null;
+    }
     progressCallback?.(total, total, "Merge complete");
     return result;
   }
@@ -9187,9 +9797,75 @@ To use, first materialize:
       }
     }
     labels.suggestions.push(...suggestions);
+    let previewFrames = this.previewFrames.filter(
+      (pf) => extractedVideos.has(pf.video)
+    );
+    if (copy) {
+      previewFrames = previewFrames.map(
+        (pf) => new PreviewFrame({
+          video: pf.video,
+          frameIdx: pf.frameIdx,
+          origWidth: pf.origWidth,
+          origHeight: pf.origHeight,
+          width: pf.width,
+          height: pf.height,
+          data: pf.data.slice()
+        })
+      );
+    }
+    for (const pf of previewFrames) {
+      for (const vid of labels.videos) {
+        if (vid.matchesContent(pf.video) && vid.matchesPath(pf.video)) {
+          pf.video = vid;
+          break;
+        }
+      }
+    }
+    labels.previewFrames.push(...previewFrames);
+    const used = /* @__PURE__ */ new Set();
+    for (const lf of labels.labeledFrames) {
+      for (const det of [
+        ...lf.instances,
+        ...lf.centroids,
+        ...lf.bboxes,
+        ...lf.masks,
+        ...lf.rois
+      ]) {
+        if (det.category) used.add(det.category);
+      }
+    }
+    labels.categories = this.categories.filter((c) => used.has(c.name)).map((c) => copy ? c.copy() : c);
+    const detections = labels.labeledFrames.flatMap((lf) => [
+      ...lf.instances,
+      ...lf.centroids,
+      ...lf.bboxes,
+      ...lf.masks,
+      ...lf.rois
+    ]);
+    const usedIds = /* @__PURE__ */ new Set();
+    for (const det of detections) if (det.identity) usedIds.add(det.identity);
+    const orderedIds = [
+      ...this.identities.filter((id) => usedIds.has(id)),
+      ...[...usedIds].filter((id) => !this.identities.includes(id))
+    ];
+    if (copy) {
+      const idMap = new Map(orderedIds.map((id) => [id, copyIdentity(id)]));
+      for (const det of detections) {
+        if (det.identity) det.identity = idMap.get(det.identity) ?? null;
+      }
+      labels.identities = orderedIds.map((id) => idMap.get(id));
+    } else {
+      labels.identities = orderedIds;
+    }
     labels.update();
     labels.provenance = { ...labels.provenance };
     labels.provenance.source_labels = this.provenance.filename ?? null;
+    labels.sourceFormat = this.sourceFormat;
+    labels._loadedCategories = this._loadedCategories;
+    labels._slpLayout = this._slpLayout;
+    labels._rawLegacyPoints = this._rawLegacyPoints;
+    labels._sourceFormatId = this._sourceFormatId;
+    labels._carriedColumns = this._carriedColumns;
     return labels;
   }
   /**
@@ -9317,20 +9993,26 @@ To use, first materialize:
       const newTrack = mapTrack(inst.track);
       if (inst.constructor === PredictedInstance) {
         const predicted = inst;
-        return new PredictedInstance({
+        const np = new PredictedInstance({
           points: newPoints,
           skeleton: newSkeleton,
           track: newTrack,
           score: predicted.score,
-          trackingScore: predicted.trackingScore
+          trackingScore: predicted.trackingScore,
+          metadata: predicted.metadata
         });
+        copyDetectionLinks(inst, np);
+        return withSourceMark(inst, np);
       }
-      return new Instance({
+      const ni = new Instance({
         points: newPoints,
         skeleton: newSkeleton,
         track: newTrack,
-        trackingScore: inst.trackingScore
+        trackingScore: inst.trackingScore,
+        metadata: inst.metadata
       });
+      copyDetectionLinks(inst, ni);
+      return withSourceMark(inst, ni);
     };
     const cloneAncillary = (items) => items.map((item) => {
       const clone = Object.create(
@@ -9347,6 +10029,9 @@ To use, first materialize:
       if ("instance" in anyClone) {
         anyClone.instance = null;
       }
+      if (anyClone.metadata !== null && typeof anyClone.metadata === "object" && !Array.isArray(anyClone.metadata)) {
+        anyClone.metadata = { ...anyClone.metadata };
+      }
       if ("objects" in anyClone && anyClone.objects instanceof Map) {
         const oldObjects = anyClone.objects;
         const newObjects = /* @__PURE__ */ new Map();
@@ -9360,20 +10045,24 @@ To use, first materialize:
         }
         anyClone.objects = newObjects;
       }
-      return clone;
+      return withSourceMark(item, clone);
     });
     return frames.map(
-      (f) => new LabeledFrame({
-        video: mapVideo(f.video),
-        frameIdx: f.frameIdx,
-        instances: f.instances.map(cloneInstance),
-        isNegative: f.isNegative,
-        centroids: cloneAncillary(f.centroids),
-        bboxes: cloneAncillary(f.bboxes),
-        masks: cloneAncillary(f.masks),
-        labelImages: cloneAncillary(f.labelImages),
-        rois: cloneAncillary(f.rois)
-      })
+      (f) => withSourceMark(
+        f,
+        new LabeledFrame({
+          video: mapVideo(f.video),
+          frameIdx: f.frameIdx,
+          instances: f.instances.map(cloneInstance),
+          isNegative: f.isNegative,
+          centroids: cloneAncillary(f.centroids),
+          bboxes: cloneAncillary(f.bboxes),
+          masks: cloneAncillary(f.masks),
+          labelImages: cloneAncillary(f.labelImages),
+          rois: cloneAncillary(f.rois),
+          metadata: f.metadata
+        })
+      )
     );
   }
   /**
@@ -9754,35 +10443,21 @@ function validateDict(data) {
   }
 }
 
-// src/model/identity.ts
-var Identity = class {
+// src/model/category.ts
+var Category = class _Category {
+  /** The name detections use for it (`instance.category`). */
   name;
-  color;
+  /** String-keyed, string-valued metadata, as in Python sleap-io. */
   metadata;
   constructor(options) {
     this.name = options?.name ?? "";
-    this.color = options?.color;
-    this.metadata = options?.metadata ?? {};
+    this.metadata = { ...options?.metadata ?? {} };
+  }
+  /** A copy, with its own metadata object. */
+  copy() {
+    return new _Category({ name: this.name, metadata: this.metadata });
   }
 };
-
-// src/model/embedding.ts
-var Embedding = class {
-  /** The 1-D feature vector. */
-  vector;
-  constructor(vector) {
-    this.vector = Array.from(vector, Number);
-  }
-  /** Dimensionality `D` of the vector. */
-  get dim() {
-    return this.vector.length;
-  }
-};
-
-// src/video/backend.ts
-function isRangeSource(source) {
-  return typeof source === "object" && source !== null && typeof source.size === "number" && typeof source.readRange === "function";
-}
 
 // src/video/mp4-decode-core.ts
 function findKeyframeBefore(keyframeIndices, frameIndex) {
@@ -10170,21 +10845,40 @@ var Mp4BoxVideoBackend = class {
     }
     this.mp4box = await loadMp4box();
     this.mp4boxFile = this.mp4box.createFile();
+    let settled = false;
+    let rejectReady;
     const ready = new Promise((resolve, reject) => {
-      this.mp4boxFile.onError = reject;
-      this.mp4boxFile.onReady = resolve;
+      rejectReady = reject;
+      this.mp4boxFile.onError = (err) => {
+        settled = true;
+        reject(err);
+      };
+      this.mp4boxFile.onReady = (info2) => {
+        settled = true;
+        resolve(info2);
+      };
     });
     let offset = 0;
-    let resolved = false;
-    ready.then(() => {
-      resolved = true;
-    });
-    while (offset < this.fileSize && !resolved) {
+    while (offset < this.fileSize && !settled) {
       const buffer = await this.readChunk(offset, PARSE_CHUNK_SIZE);
+      if (buffer.byteLength === 0) break;
       buffer.fileStart = offset;
       const next = this.mp4boxFile.appendBuffer(buffer);
-      offset = next === void 0 ? offset + buffer.byteLength : next;
+      const nextOffset = next === void 0 ? offset + buffer.byteLength : next;
+      if (nextOffset <= offset) break;
+      offset = nextOffset;
       await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    if (!settled) {
+      this.mp4boxFile.flush();
+      await Promise.resolve();
+    }
+    if (!settled) {
+      rejectReady(
+        new Error(
+          `Failed to parse MP4 metadata for "${this.filename}" (no moov box found).`
+        )
+      );
     }
     const info = await ready;
     if (!info.videoTracks.length) throw new Error("No video tracks found");
@@ -10214,6 +10908,12 @@ var Mp4BoxVideoBackend = class {
     const response = await fetchRetrying(this.filename, {
       headers: { ...identityHeaders(this.headers), Range: "bytes=0-0" }
     });
+    const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+    if (contentType.startsWith("text/html")) {
+      throw new Error(
+        `Expected MP4 video for "${this.filename}" but received ${contentType}.`
+      );
+    }
     if (response.status === 206) {
       const contentRange = response.headers.get("Content-Range");
       const match = contentRange?.match(/\/(\d+)$/);
@@ -11507,7 +12207,6 @@ async function readEmbeddedFrameBytes(reader, index) {
 }
 
 // src/video/streaming-hdf5-video.ts
-var isBrowser4 = typeof window !== "undefined" && typeof document !== "undefined";
 var StreamingHdf5VideoBackend = class {
   filename;
   dataset;
@@ -11625,14 +12324,14 @@ var StreamingHdf5VideoBackend = class {
     }
     if (!rawBytes || rawBytes.length === 0) return null;
     if (isEncodedFormat(this.format)) {
-      const decoded = await decodeImageBytes(
+      const decoded = await decodeEmbeddedImage(
         rawBytes,
         this.format,
         this.channelOrder
       );
       return decoded ?? rawBytes;
     }
-    const image = decodeRawFrame(rawBytes, this.shape, this.channelOrder);
+    const image = decodeEmbeddedRaw(rawBytes, this.shape, this.channelOrder);
     return image ?? rawBytes;
   }
   get embeddedFormat() {
@@ -11658,7 +12357,7 @@ var StreamingHdf5VideoBackend = class {
       const rawBytes = await readEmbeddedFrameBytes(this.buildReader(), 0);
       if (!rawBytes || rawBytes.length === 0) return;
       if (isEncodedFormat(this.format)) {
-        const decoded = await decodeImageBytes(
+        const decoded = await decodeEmbeddedImage(
           rawBytes,
           this.format,
           this.channelOrder
@@ -11745,52 +12444,6 @@ function attrToNum(attr) {
   const n = Number(Array.isArray(v) ? v[0] : v);
   return Number.isFinite(n) && n > 0 ? n : void 0;
 }
-async function decodeImageBytes(bytes, format, channelOrder) {
-  if (!isBrowser4 || typeof createImageBitmap === "undefined") return null;
-  const mime = format.toLowerCase() === "png" ? "image/png" : "image/jpeg";
-  const safeBytes = new Uint8Array(bytes);
-  const blob = new Blob([safeBytes.buffer], { type: mime });
-  const bitmap = await createImageBitmap(blob);
-  const useBgr = channelOrder.toUpperCase() === "BGR";
-  if (!useBgr) {
-    return bitmap;
-  }
-  const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return bitmap;
-  ctx.drawImage(bitmap, 0, 0);
-  const imageData = ctx.getImageData(0, 0, bitmap.width, bitmap.height);
-  const data = imageData.data;
-  for (let i = 0; i < data.length; i += 4) {
-    const r = data[i];
-    const b = data[i + 2];
-    data[i] = b;
-    data[i + 2] = r;
-  }
-  return imageData;
-}
-function decodeRawFrame(bytes, shape, channelOrder) {
-  if (!isBrowser4 || !shape) return null;
-  const [, height, width, channels] = shape;
-  if (!height || !width || !channels) return null;
-  const expectedLength = height * width * channels;
-  if (bytes.length < expectedLength) return null;
-  const rgba = new Uint8ClampedArray(width * height * 4);
-  const useBgr = channelOrder.toUpperCase() === "BGR";
-  for (let i = 0; i < width * height; i += 1) {
-    const base = i * channels;
-    const r = bytes[base + (useBgr ? 2 : 0)] ?? 0;
-    const g = bytes[base + 1] ?? 0;
-    const b = bytes[base + (useBgr ? 0 : 2)] ?? 0;
-    const a = channels === 4 ? bytes[base + 3] ?? 255 : 255;
-    const out = i * 4;
-    rgba[out] = r;
-    rgba[out + 1] = g;
-    rgba[out + 2] = b;
-    rgba[out + 3] = a;
-  }
-  return new ImageData(rgba, width, height);
-}
 
 // src/video/image-source.ts
 var _reader = null;
@@ -11871,6 +12524,24 @@ var LruCache = class {
 };
 
 // src/video/image-video.ts
+var IMAGE_EXTENSIONS = ["png", "jpg", "jpeg", "tif", "tiff", "bmp"];
+var naturalOrder = new Intl.Collator("en", {
+  numeric: true,
+  sensitivity: "base"
+});
+function selectImageFiles(files, order = "name") {
+  const named = files;
+  if (!named.every((f) => f.name)) return [...files];
+  const images = named.filter(({ name }) => {
+    const dot = name.lastIndexOf(".");
+    return dot > 0 && !name.startsWith(".") && IMAGE_EXTENSIONS.includes(name.slice(dot + 1).toLowerCase());
+  });
+  if (images.length === 0) return [...files];
+  if (order === "given") return images;
+  return images.map((file) => ({ file, key: file.webkitRelativePath || file.name })).sort(
+    (a, b) => (order === "natural" ? naturalOrder.compare(a.key, b.key) : 0) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)
+  ).map(({ file }) => file);
+}
 function computePrefetchWindow(current, last, length, ahead, behind) {
   const dir = last === null || current >= last ? 1 : -1;
   const out = [];
@@ -11883,10 +12554,18 @@ var DEFAULT_DECODED_CACHE = 64 * 1024 * 1024;
 var DEFAULT_PREFETCH_CONCURRENCY = 6;
 var DEFAULT_PREFETCH_AHEAD = 8;
 var DEFAULT_PREFETCH_BEHIND = 2;
+var AUTO_RANGE_FRAMES = 16;
 var ImageVideoBackend = class _ImageVideoBackend {
   filename;
   shape;
   reader;
+  files;
+  _dtype;
+  explicitRange = null;
+  autoRange = null;
+  autoRangePromise = null;
+  /** Bumped by the `displayRange` setter (frames decoded before are stale). */
+  rangeGen = 0;
   // Two-tier cache: a large tier of raw encoded bytes (kills the network read on
   // revisit/prefetch) and a small tier of decoded frames (kills the re-decode).
   bytesCache;
@@ -11907,9 +12586,10 @@ var ImageVideoBackend = class _ImageVideoBackend {
    * callers normally ignore it.
    */
   lastPrefetch = Promise.resolve();
-  constructor(filename, reader, shape, cfg) {
+  constructor(filename, reader, files, shape, cfg) {
     this.filename = filename;
     this.reader = reader;
+    this.files = files;
     this.shape = shape;
     this.bytesCache = new LruCache(cfg.bytesCacheBytes, (b) => b.byteLength);
     this.decodedCache = new LruCache(
@@ -11926,30 +12606,33 @@ var ImageVideoBackend = class _ImageVideoBackend {
    * (`read_test_frame` -> `_read_frame(0)`; index 0, not "first available").
    */
   static async create(opts) {
-    const reader = opts.reader ?? getImageBytesReader();
-    if (!reader) {
+    const files = opts.files && !opts.filename ? selectImageFiles(opts.files, opts.fileOrder) : opts.files ?? null;
+    const reader = files ? null : opts.reader ?? getImageBytesReader();
+    if (!files && !reader) {
       throw new Error(
-        "ImageVideoBackend requires an image-bytes reader, but none is injected. On desktop/Node a default is registered; in the browser supply one via setImageBytesReader()."
+        "ImageVideoBackend requires an image-bytes reader, but none is injected. On desktop/Node a default is registered; in the browser pass the files (`files: File[]`) or supply a reader via setImageBytesReader()."
       );
     }
-    const frames = opts.filename.length;
+    const filename = opts.filename ?? (files ?? []).map((f, i) => f.name || `image_${i}`);
+    if (files && files.length !== filename.length) {
+      throw new Error(
+        `ImageVideoBackend got ${files.length} files but ${filename.length} filenames.`
+      );
+    }
+    const frames = filename.length;
     let height = 0;
     let width = 0;
     let channels = 0;
     let seedBytes;
-    let seedFrame;
     if (opts.shape) {
       [, height, width, channels] = opts.shape;
     } else if (frames > 0) {
-      seedBytes = await reader(opts.filename[0]);
-      seedFrame = await decodeEncoded(seedBytes);
-      height = seedFrame.height;
-      width = seedFrame.width;
-      channels = detectGrayscale(seedFrame) ? 1 : 3;
+      seedBytes = files ? new Uint8Array(await files[0].arrayBuffer()) : await reader(filename[0]);
     }
     const be = new _ImageVideoBackend(
-      opts.filename,
+      filename,
       reader,
+      files,
       [frames, height, width, channels],
       {
         bytesCacheBytes: opts.bytesCacheBytes ?? DEFAULT_BYTES_CACHE,
@@ -11959,9 +12642,123 @@ var ImageVideoBackend = class _ImageVideoBackend {
         prefetchBehind: opts.prefetchBehind ?? DEFAULT_PREFETCH_BEHIND
       }
     );
-    if (seedBytes) be.bytesCache.set(0, seedBytes);
-    if (seedFrame) be.decodedCache.set(0, seedFrame);
+    if (opts.displayRange) be.explicitRange = [...opts.displayRange];
+    if (seedBytes) {
+      be.bytesCache.set(0, seedBytes);
+      const seedFrame = await be.decodeFrame(0, seedBytes);
+      be.decodedCache.set(0, seedFrame);
+      be.shape = [
+        frames,
+        seedFrame.height,
+        seedFrame.width,
+        detectGrayscale(seedFrame) ? 1 : 3
+      ];
+    }
     return be;
+  }
+  /**
+   * Native sample type: `"uint8"` for PNG/JPEG/BMP, or the TIFF's own type
+   * (e.g. `"uint16"`). Known once a frame has been read (frame 0 is read at
+   * construction unless a `shape` was given).
+   */
+  get dtype() {
+    return this._dtype;
+  }
+  /**
+   * Display range for TIFF frames deeper than 8 bits: `[min, max]` mapped to
+   * 0..255, the same for every frame (no flicker). Defaults to the min/max
+   * of the first frame that can be read and is not blank; assign a range to
+   * override, or `null` to go back to the default. 8-bit images are shown as stored unless a range is set.
+   */
+  get displayRange() {
+    if (this.explicitRange) return [...this.explicitRange];
+    if (this._dtype === "uint8") return [0, 255];
+    return this.autoRange ? [...this.autoRange] : null;
+  }
+  set displayRange(range) {
+    this.explicitRange = range ? [range[0], range[1]] : null;
+    this.rangeGen++;
+    this.decodedCache.clear();
+  }
+  /** Decode frame bytes: TIFF via the built-in reader, else `decodeEncoded`. */
+  async decodeFrame(frameIndex, bytes) {
+    if (!isTiffBytes(bytes)) {
+      this._dtype ??= "uint8";
+      const img = await decodeEncoded(bytes);
+      if (this.explicitRange) {
+        const raw2 = imageDataToRawFrame(img, 4);
+        const rgba = rawToRgba(raw2, this.explicitRange, { rgb: true });
+        return makeImageData(rgba, img.width, img.height);
+      }
+      return img;
+    }
+    const { raw, hints } = await decodeTiffImage(bytes);
+    this._dtype ??= raw.dtype;
+    let range = this.explicitRange;
+    if (!range) {
+      if (raw.dtype === "uint8") range = [0, 255];
+      else range = await this.tiffAutoRange(frameIndex, raw);
+    }
+    return makeImageData(rawToRgba(raw, range, hints), raw.width, raw.height);
+  }
+  /** Display range of a deep TIFF sequence, estimated once. */
+  tiffAutoRange(frameIndex, raw) {
+    if (this.autoRange) return Promise.resolve(this.autoRange);
+    this.autoRangePromise ??= this.estimateRange(frameIndex, raw).then(
+      (range) => {
+        this.autoRange = range;
+        if (!range) this.autoRangePromise = null;
+        return range ?? [0, 1];
+      }
+    );
+    return this.autoRangePromise;
+  }
+  /**
+   * Min/max of the first deep TIFF frame that can be read and is not blank
+   * (one single value), else of the first blank one; null when no frame has a
+   * finite value. Looks at the leading frames, then at `frameIndex` (already
+   * decoded to `raw`).
+   */
+  async estimateRange(frameIndex, raw) {
+    const lead = Math.min(this.filename.length, AUTO_RANGE_FRAMES);
+    const candidates = Array.from({ length: lead }, (_, i) => i);
+    if (frameIndex >= lead) candidates.push(frameIndex);
+    let blank = null;
+    for (const i of candidates) {
+      let frame = raw;
+      if (i !== frameIndex) {
+        try {
+          const bytes = await this.startRead(i);
+          if (!isTiffBytes(bytes)) continue;
+          frame = (await decodeTiffImage(bytes)).raw;
+        } catch {
+          continue;
+        }
+      }
+      if (frame.dtype === "uint8" || Number.isNaN(frame.min)) continue;
+      if (frame.max > frame.min) return [frame.min, frame.max];
+      blank ??= [frame.min, frame.min + 1];
+    }
+    return blank;
+  }
+  /**
+   * Frame `frameIndex` in native units: a TIFF's own samples (e.g. uint16),
+   * or 8-bit pixels for PNG/JPEG/BMP (1 channel when the video is
+   * grayscale, else RGB). `null` past the last frame or when aborted.
+   */
+  async getRawFrame(frameIndex, opts) {
+    if (frameIndex < 0 || frameIndex >= this.filename.length) return null;
+    if (opts?.signal?.aborted) return null;
+    const bytes = await this.startRead(frameIndex);
+    if (opts?.signal?.aborted) return null;
+    if (isTiffBytes(bytes)) {
+      const { raw } = await decodeTiffImage(bytes);
+      this._dtype ??= raw.dtype;
+      return raw;
+    }
+    this._dtype ??= "uint8";
+    const img = await decodeEncoded(bytes);
+    return imageDataToRawFrame(img, this.shape[3] === 1 ? 1 : 3);
   }
   async getFrame(frameIndex, opts) {
     if (frameIndex < 0 || frameIndex >= this.filename.length) return null;
@@ -11969,9 +12766,24 @@ var ImageVideoBackend = class _ImageVideoBackend {
     const decoded = this.decodedCache.get(frameIndex);
     if (decoded) return decoded;
     const bytes = await this.startRead(frameIndex);
-    const frame = await decodeEncoded(bytes);
-    this.decodedCache.set(frameIndex, frame);
+    let frame = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const gen = this.rangeGen;
+      frame = await this.decodeFrame(frameIndex, bytes);
+      if (gen !== this.rangeGen) continue;
+      this.decodedCache.set(frameIndex, frame);
+      return frame;
+    }
     return frame;
+  }
+  /**
+   * The image file's own encoded bytes for `frameIndex` (PNG, JPEG, ...), as
+   * read from disk, without decoding them; `null` past the last frame. Used to
+   * embed a frame verbatim when it is already in the stored format.
+   */
+  async getEncodedBytes(frameIndex) {
+    if (frameIndex < 0 || frameIndex >= this.filename.length) return null;
+    return this.startRead(frameIndex);
   }
   /**
    * Read a frame's encoded bytes, serving from the bytes tier when present (no
@@ -11985,7 +12797,7 @@ var ImageVideoBackend = class _ImageVideoBackend {
     if (existing) return existing;
     const p = (async () => {
       try {
-        const bytes = await this.reader(this.filename[frameIndex]);
+        const bytes = this.files ? new Uint8Array(await this.files[frameIndex].arrayBuffer()) : await this.reader(this.filename[frameIndex]);
         this.bytesCache.set(frameIndex, bytes);
         return bytes;
       } finally {
@@ -12129,13 +12941,19 @@ function anchorCandidate(storedPath, labelsDir) {
   const storedDir = sp.parts.slice(0, -1);
   const ld = parsePath(labelsDir);
   const ldParts = ld.parts;
-  const maxL = Math.min(ldParts.length, storedDir.length);
-  for (let L = maxL; L >= 1; L--) {
-    const suffix = ldParts.slice(ldParts.length - L);
-    const end = lastIndexAfterContiguous(storedDir, suffix);
-    if (end >= 0) {
-      const remainder = storedDir.slice(end);
-      return formatPath({ ...ld, parts: [...ldParts, ...remainder, basename3] });
+  for (let ldEnd = ldParts.length; ldEnd >= 1; ldEnd--) {
+    const prefix = ldParts.slice(0, ldEnd);
+    const maxL = Math.min(prefix.length, storedDir.length);
+    for (let L = maxL; L >= 1; L--) {
+      const suffix = prefix.slice(prefix.length - L);
+      const end = lastIndexAfterContiguous(storedDir, suffix);
+      if (end >= 0) {
+        const remainder = storedDir.slice(end);
+        return formatPath({
+          ...ld,
+          parts: [...prefix, ...remainder, basename3]
+        });
+      }
     }
   }
   return null;
@@ -12266,34 +13084,9 @@ var COMPRESSED_CODECS = /* @__PURE__ */ new Set([
 var BAYER_CODECS = /* @__PURE__ */ new Set(["brgb8", "jbrgb"]);
 var HEADER_SIZE = 1024;
 var MAGIC = 65261;
-var BlobByteSource = class {
-  blob;
-  constructor(blob) {
-    this.blob = blob;
-  }
-  async size() {
-    return this.blob.size;
-  }
-  async read(offset, length) {
-    const end = Math.min(offset + length, this.blob.size);
-    if (end <= offset) return new Uint8Array(0);
-    const buf = await this.blob.slice(offset, end).arrayBuffer();
-    return new Uint8Array(buf);
-  }
-  close() {
-  }
-};
-var fileByteSourceFactory = null;
-function setSeqFileByteSourceFactory(factory) {
-  fileByteSourceFactory = factory;
-}
-function createFileByteSource(path) {
-  if (!fileByteSourceFactory) {
-    throw new Error(
-      "Reading .seq files from a path requires the Node entry point (`@talmolab/sleap-io.js`). In the browser, pass a File/Blob instead."
-    );
-  }
-  return fileByteSourceFactory(path);
+var seqFactoryOverride = null;
+function createSeqFileByteSource(path) {
+  return seqFactoryOverride ? seqFactoryOverride(path) : createFileByteSource(path);
 }
 var SeqHeader = class _SeqHeader {
   magic = MAGIC;
@@ -12460,7 +13253,7 @@ var SeqIndex = class _SeqIndex {
   }
 };
 var hasGlobalImageData = typeof globalThis !== "undefined" && typeof globalThis.ImageData !== "undefined";
-async function makeImageData(rgba, width, height) {
+async function makeImageData2(rgba, width, height) {
   if (hasGlobalImageData) {
     return new ImageData(rgba, width, height);
   }
@@ -12518,11 +13311,15 @@ var SeqVideoBackend = class _SeqVideoBackend {
     const channels = header.numChannels === 1 ? 1 : 3;
     this.shape = [index.numFrames, header.height, header.width, channels];
   }
-  /** Open a `.seq` file from a path (Node) or a `File`/`Blob` (browser). */
-  static async create(source) {
+  /**
+   * Open a `.seq` file from a path (Node), a `File`/`Blob` (browser), or a
+   * {@link RangeSource} (lazy ranged reads; `filename` names it).
+   */
+  static async create(source, options) {
     const isBlob = typeof Blob !== "undefined" && source instanceof Blob;
-    const filename = isBlob ? source.name ?? "" : source;
-    const byteSource = isBlob ? new BlobByteSource(source) : createFileByteSource(source);
+    const asRange = isRangeSource(source);
+    const filename = asRange ? options?.filename ?? "" : isBlob ? source.name ?? "" : source;
+    const byteSource = asRange ? new RangeByteSource(source) : isBlob ? new BlobByteSource(source) : createSeqFileByteSource(source);
     try {
       const header = SeqHeader.fromBytes(await byteSource.read(0, HEADER_SIZE));
       if (BAYER_CODECS.has(header.codecName)) {
@@ -12657,7 +13454,7 @@ async function decodeFrame(header, data) {
         rgba[o + 3] = 255;
       }
     }
-    return makeImageData(rgba, w, h);
+    return makeImageData2(rgba, w, h);
   }
   if (codec === "monojpg" || codec === "jpg" || codec === "monopng" || codec === "png") {
     return decodeEncoded2(data);
@@ -12692,6 +13489,1025 @@ function medianOf(values) {
   const mid = Math.floor(sorted.length / 2);
   return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
 }
+
+// src/video/tiff/metadata.ts
+function parseShapedDescription(desc) {
+  if (!desc) return null;
+  const trimmed = desc.trim();
+  if (!trimmed.startsWith("{") || !trimmed.includes('"shape"')) return null;
+  try {
+    const obj = JSON.parse(trimmed.replace(/\0+$/, ""));
+    const shape = obj?.shape;
+    if (!Array.isArray(shape) || shape.length === 0 || !shape.every((v) => Number.isInteger(v) && v >= 0)) {
+      return null;
+    }
+    const axes = typeof obj.axes === "string" ? obj.axes : void 0;
+    return { shape, axes };
+  } catch {
+    return null;
+  }
+}
+function readKey(desc, key) {
+  const m = desc.match(new RegExp(`(?:^|\\n)\\s*${key}\\s*=\\s*([^\\n\\r]*)`));
+  return m ? m[1].trim() : void 0;
+}
+function readPositiveInt(desc, key) {
+  const v = readKey(desc, key);
+  if (v === void 0) return void 0;
+  const n = Number.parseInt(v, 10);
+  return Number.isFinite(n) && n > 0 ? n : void 0;
+}
+function readPositiveFloat(desc, key) {
+  const v = readKey(desc, key);
+  if (v === void 0) return void 0;
+  const n = Number.parseFloat(v);
+  return Number.isFinite(n) && n > 0 ? n : void 0;
+}
+function secondsPerUnit(unit) {
+  switch ((unit ?? "s").trim().toLowerCase()) {
+    case "ms":
+    case "msec":
+    case "millisecond":
+    case "milliseconds":
+      return 1e-3;
+    case "us":
+    case "\xB5s":
+    case "\u03BCs":
+    case "usec":
+    case "microsecond":
+    case "microseconds":
+      return 1e-6;
+    case "ns":
+      return 1e-9;
+    case "min":
+    case "minute":
+    case "minutes":
+      return 60;
+    case "h":
+    case "hr":
+    case "hour":
+    case "hours":
+      return 3600;
+    default:
+      return 1;
+  }
+}
+function parseImageJDescription(desc) {
+  if (!desc || !/(^|\n)\s*ImageJ\s*=/.test(desc)) return null;
+  const fpsKey = readPositiveFloat(desc, "fps");
+  const finterval = readPositiveFloat(desc, "finterval");
+  let fps = fpsKey;
+  if (fps === void 0 && finterval !== void 0) {
+    const sec = finterval * secondsPerUnit(readKey(desc, "tunit"));
+    if (sec > 0) fps = 1 / sec;
+  }
+  return {
+    images: readPositiveInt(desc, "images"),
+    channels: readPositiveInt(desc, "channels") ?? 1,
+    slices: readPositiveInt(desc, "slices") ?? 1,
+    frames: readPositiveInt(desc, "frames") ?? 1,
+    hyperstack: readKey(desc, "hyperstack") === "true",
+    fps
+  };
+}
+function xmlAttr(tag, name) {
+  const m = tag.match(new RegExp(`\\b${name}\\s*=\\s*["']([^"']*)["']`));
+  return m ? m[1] : void 0;
+}
+function parseOmeDescription(desc) {
+  if (!desc || !/<\s*(\w+:)?OME[\s>]/.test(desc)) return null;
+  const imageCount = (desc.match(/<\s*(\w+:)?Image[\s>]/g) ?? []).length;
+  const pixelsMatch = desc.match(/<\s*(\w+:)?Pixels\b[^>]*>/);
+  if (!pixelsMatch) return null;
+  const pixels = pixelsMatch[0];
+  const int = (name, fallback) => {
+    const v = xmlAttr(pixels, name);
+    const n = v === void 0 ? NaN : Number.parseInt(v, 10);
+    return Number.isFinite(n) && n > 0 ? n : fallback;
+  };
+  const pixelsStart = pixelsMatch.index ?? 0;
+  const pixelsEndIdx = desc.indexOf("Pixels>", pixelsStart + pixels.length);
+  const body = desc.slice(
+    pixelsStart,
+    pixelsEndIdx > 0 ? pixelsEndIdx : void 0
+  );
+  const channel = body.match(/<\s*(\w+:)?Channel\b[^>]*>/);
+  const spp = channel ? xmlAttr(channel[0], "SamplesPerPixel") : void 0;
+  const tiffData = body.match(/<\s*(\w+:)?TiffData\b[^>]*>/);
+  const ifdAttr = tiffData ? xmlAttr(tiffData[0], "IFD") : void 0;
+  const ti = xmlAttr(pixels, "TimeIncrement");
+  let fps;
+  if (ti !== void 0) {
+    const sec = Number.parseFloat(ti) * secondsPerUnit(xmlAttr(pixels, "TimeIncrementUnit"));
+    if (Number.isFinite(sec) && sec > 0) fps = 1 / sec;
+  }
+  const order = (xmlAttr(pixels, "DimensionOrder") ?? "XYZCT").toUpperCase();
+  return {
+    sizeX: int("SizeX", 0),
+    sizeY: int("SizeY", 0),
+    sizeZ: int("SizeZ", 1),
+    sizeC: int("SizeC", 1),
+    sizeT: int("SizeT", 1),
+    dimensionOrder: /^XY[ZCT]{3}$/.test(order) ? order : "XYZCT",
+    samplesPerPixel: spp ? Math.max(1, Number.parseInt(spp, 10) || 1) : 1,
+    firstIfd: ifdAttr ? Math.max(0, Number.parseInt(ifdAttr, 10) || 0) : 0,
+    fps,
+    imageCount: Math.max(1, imageCount)
+  };
+}
+
+// src/video/tiff/series.ts
+var TIFF_LAYOUTS = [
+  "multi_page",
+  "HWT",
+  "THW",
+  "THWC",
+  "CHWT"
+];
+function isTiffLayout(value) {
+  return TIFF_LAYOUTS.includes(value);
+}
+function prod(values) {
+  return values.reduce((a, b) => a * b, 1);
+}
+function hasColorSamples(page) {
+  const S = page.samplesPerPixel;
+  return page.photometric === 2 && (S === 3 || S === 4);
+}
+function detectRank3Format(shape, page) {
+  const [d1, d2, d3] = shape;
+  if (d3 === 1 || d3 === 3) return "single_frame";
+  if (d1 === d2) return "HWT";
+  if (d2 === d3) return "THW";
+  if (d2 === page?.height && d3 === page.width) return "THW";
+  if (d1 === page?.height && d2 === page.width) return "HWT";
+  return "THW";
+}
+function detectRank4Format(shape, page) {
+  const [d1, d2, d3, d4] = shape;
+  if (d1 !== 1 && d1 !== 3) return "THWC";
+  const pageIsFrame = d2 === page?.height && d3 === page.width && d4 === page.samplesPerPixel;
+  return pageIsFrame ? "THWC" : "CHWT";
+}
+async function detectSeries(file, options = {}) {
+  const p0 = await file.page(0, true);
+  const S = p0.samplesPerPixel;
+  const H = p0.height;
+  const W = p0.width;
+  const tail = S > 1 ? [H, W, S] : [H, W];
+  const tailAxes = S > 1 ? "YXS" : "YX";
+  const pageElems = H * W * S;
+  const desc = p0.description;
+  const available = (start, want, format = options.format) => availablePages(
+    file,
+    p0,
+    start,
+    want,
+    options.knownPageCount,
+    // Every frame of these reads every page, so count them all.
+    format === "HWT" || format === "CHWT"
+  );
+  const rank3Given = options.format === "THW" || options.format === "HWT";
+  const plainStack = (n) => ({
+    shape: n > 1 ? [n, ...tail] : tail,
+    axes: (n > 1 ? "T" : "") + tailAxes,
+    sizeT: n,
+    sizeZ: 1,
+    sizeC: 1,
+    order: "TZC"
+  });
+  const ome = parseOmeDescription(desc);
+  if (ome && ome.sizeX === W && ome.sizeY === H) {
+    const rgb = S > 1 && ome.samplesPerPixel === S;
+    const sizeC = rgb ? Math.max(1, Math.floor(ome.sizeC / S)) : ome.sizeC;
+    const sizes = {
+      Z: ome.sizeZ,
+      C: sizeC,
+      T: ome.sizeT
+    };
+    const order = ome.dimensionOrder.slice(2).split("").reverse().join("");
+    const lead = order.split("").filter((a) => sizes[a] > 1);
+    const planes = sizes.Z * sizes.C * sizes.T;
+    const pages = await available(ome.firstIfd, planes);
+    return {
+      kind: "ome",
+      shape: [...lead.map((a) => sizes[a]), ...tail],
+      axes: lead.join("") + tailAxes,
+      pageStart: ome.firstIfd,
+      pageCount: pages,
+      multiSeries: ome.imageCount > 1,
+      sizeT: sizes.T,
+      sizeZ: sizes.Z,
+      sizeC: sizes.C,
+      order,
+      samples: S,
+      fps: ome.fps,
+      ...pages < planes ? plainStack(pages) : {}
+    };
+  }
+  const ij = parseImageJDescription(desc);
+  if (ij) {
+    let { frames, slices, channels } = ij;
+    const images = ij.images ?? frames * slices * channels;
+    if (frames * slices * channels !== images) {
+      frames = images;
+      slices = 1;
+      channels = 1;
+    }
+    const pages = await available(0, images);
+    const dims = [
+      ["T", frames],
+      ["Z", slices],
+      ["C", channels]
+    ].filter(([, n]) => n > 1);
+    return {
+      kind: "imagej",
+      shape: [...dims.map(([, n]) => n), ...tail],
+      axes: dims.map(([a]) => a).join("") + tailAxes,
+      pageStart: 0,
+      pageCount: pages,
+      multiSeries: false,
+      sizeT: frames,
+      sizeZ: slices,
+      sizeC: channels,
+      order: "TZC",
+      samples: S,
+      fps: ij.fps,
+      ...pages < images ? plainStack(pages) : {}
+    };
+  }
+  const shaped = parseShapedDescription(desc);
+  if (shaped) {
+    const total = prod(shaped.shape);
+    const count = total / pageElems;
+    if (Number.isSafeInteger(count) && count >= 1) {
+      let shape = [...shaped.shape];
+      let axes = shaped.axes && shaped.axes.length === shaped.shape.length ? shaped.axes.toUpperCase() : "Q".repeat(shaped.shape.length);
+      const r = shape.length;
+      const planar = p0.planarConfig === 2 && S > 1 && r >= 3 && shape[r - 3] === S && shape[r - 2] === H && shape[r - 1] === W;
+      const colors = /^S/.test(axes) && (S === 3 || S === 4);
+      const planesFirst = planar && r === 3 && (rank3Given || !colors);
+      if (planar && !planesFirst) {
+        shape = [...shape.slice(0, r - 3), H, W, S];
+        axes = `${axes.slice(0, r - 3)}${axes.slice(r - 2)}${axes[r - 3]}`;
+      }
+      const multiSeries2 = (!options.format || options.format === "multi_page") && await continuesPast(file, p0, count, options.format);
+      const series = {
+        kind: "shaped",
+        shape,
+        axes,
+        pageStart: 0,
+        pageCount: count,
+        multiSeries: multiSeries2,
+        ...axisSizes(axes, shape),
+        samples: S,
+        planesFirst
+      };
+      if (multiSeries2) return series;
+      const format = options.format ?? detectLayout(series, p0);
+      if (await available(0, count, format) === count) return series;
+    }
+  }
+  if (p0.planarConfig === 2 && S > 1 && (rank3Given || !options.format && !hasColorSamples(p0)) && !await file.hasPage(1)) {
+    return {
+      kind: "generic",
+      shape: [S, H, W],
+      axes: "IYX",
+      pageStart: 0,
+      pageCount: 1,
+      multiSeries: false,
+      sizeT: S,
+      sizeZ: 1,
+      sizeC: 1,
+      order: "TZC",
+      samples: S,
+      planesFirst: true
+    };
+  }
+  const run = options.knownPageCount !== void 0 ? options.knownPageCount : await file.uniformRunLength();
+  const multiSeries = options.knownPageCount !== void 0 ? false : run < await file.pageCount();
+  return {
+    kind: "generic",
+    shape: run > 1 ? [run, ...tail] : tail,
+    axes: (run > 1 ? "I" : "") + tailAxes,
+    pageStart: 0,
+    pageCount: run,
+    multiSeries,
+    sizeT: run,
+    sizeZ: 1,
+    sizeC: 1,
+    order: "TZC",
+    samples: S
+  };
+}
+async function continuesPast(file, p0, count, format) {
+  if (count === 1) return nextPageIsAlike(file, p0);
+  const next = await file.contiguousPagesContinue(count);
+  if (next !== null) return next;
+  const run = format === "multi_page" ? await file.uniformRunLength() : await file.uniformRunWithin(MAX_COUNT_READS);
+  return run !== null && run > count;
+}
+async function nextPageIsAlike(file, p0) {
+  if (!await file.hasPage(1)) return false;
+  const p1 = await file.page(1).catch(() => null);
+  return p1?.width === p0.width && p1.height === p0.height && p1.samplesPerPixel === p0.samplesPerPixel && p1.dtype === p0.dtype;
+}
+function axisSizes(axes, shape) {
+  let sizeT = 1;
+  let sizeZ = 1;
+  let sizeC = 1;
+  let order = "";
+  const yx = axes.indexOf("YX");
+  const lead = yx >= 0 ? yx : Math.max(0, shape.length - 2);
+  for (let i = 0; i < lead; i++) {
+    const a = axes[i];
+    if (a === "Z") {
+      sizeZ *= shape[i];
+      if (!order.includes("Z")) order += "Z";
+    } else if (a === "C") {
+      sizeC *= shape[i];
+      if (!order.includes("C")) order += "C";
+    } else {
+      sizeT *= shape[i];
+      if (!order.includes("T")) order += "T";
+    }
+  }
+  for (const a of "TZC") if (!order.includes(a)) order += a;
+  return { sizeT, sizeZ, sizeC, order };
+}
+var MAX_COUNT_READS = 16;
+async function availablePages(file, p0, start, want, known, exact) {
+  if (start === 0) {
+    if (want <= 1) return want;
+    const contiguous = await tryContiguous(file, p0, want);
+    if (contiguous > 0) return contiguous;
+  }
+  if (known !== void 0 && want <= known) return want;
+  const maxReads = exact ? Infinity : MAX_COUNT_READS;
+  const have = start === 0 ? await file.uniformRunWithin(maxReads) : await file.pageCountWithin(maxReads);
+  if (have === null) return want;
+  return Math.max(0, Math.min(want, have - start));
+}
+async function tryContiguous(file, p0, count) {
+  if (p0.compression !== 1 || p0.tiled) return 0;
+  let pages = count;
+  if (await file.hasPage(1)) {
+    const p1 = await file.page(1);
+    if (p1?.offsets[0] !== p0.offsets[0] + pageDataBytes(p0)) return 0;
+    if (!await file.listsContiguousPages(count)) return 0;
+  } else {
+    pages = Math.min(count, await file.contiguousCapacity());
+  }
+  return await file.setContiguousPages(pages) ? pages : 0;
+}
+function fitsWhole(layout, { shape }, page) {
+  const bytes = decodedSampleBytes(page);
+  const [c, h, w] = layout === "HWT" ? [1, ...shape] : shape;
+  return prod(shape) * bytes <= MAX_ARRAY_BYTES && h * w * Math.max(4, c * bytes) <= MAX_PAGE_BYTES;
+}
+function detectLayout(series, page) {
+  if (series.multiSeries) return "multi_page";
+  const { kind, shape, samples, pageCount } = series;
+  const stackLayout = () => pageCount <= 1 ? "multi_page" : samples > 1 ? "THWC" : "THW";
+  if (kind === "imagej" || kind === "ome") {
+    if (series.sizeZ > 1 || series.sizeC > 1) return "multi_page";
+    return stackLayout();
+  }
+  const rank3 = () => {
+    const f = detectRank3Format(shape, page);
+    if (f === "HWT" && !fitsWhole(f, series, page)) return stackLayout();
+    return f === "single_frame" ? "multi_page" : f;
+  };
+  if (kind === "generic") {
+    const array = pageCount === 1 && shape.length === 3;
+    return array && !hasColorSamples(page) ? rank3() : stackLayout();
+  }
+  const axes = series.axes;
+  const m = axes.match(/^([A-Z]*?)YX(S?)$/);
+  if (m && !/[QS]/.test(m[1])) {
+    const leading = m[1].length;
+    if (leading === 0) {
+      const array = m[2] && page.planarConfig !== 2;
+      return array && !hasColorSamples(page) ? rank3() : "multi_page";
+    }
+    if (leading === 1) return m[2] ? "THWC" : "THW";
+    return "multi_page";
+  }
+  switch (shape.length) {
+    case 3:
+      return rank3();
+    case 4: {
+      const f = detectRank4Format(shape, page);
+      return f === "CHWT" && !fitsWhole(f, series, page) ? stackLayout() : f;
+    }
+    default:
+      return "multi_page";
+  }
+}
+
+// src/video/tiff-video.ts
+var DEFAULT_CACHE_BYTES = 256 * 1024 * 1024;
+var RGBA_CACHE_BYTES = 64 * 1024 * 1024;
+var AUTO_RANGE_FRAMES2 = 16;
+var TiffVideoBackend = class _TiffVideoBackend {
+  filename;
+  dataset = null;
+  /**
+   * `[frames, height, width, channels]`; channels is that of
+   * {@link getRawFrame} (1 for gray, 3 for RGB, 4 for RGBA, ...).
+   * A frame count that came from metadata and was too costly to check at open
+   * is corrected when a read runs past the last page.
+   */
+  shape;
+  fps;
+  /** Frame layout (Python `TiffVideo.format`). */
+  format;
+  /** Native sample type of {@link getRawFrame}. */
+  dtype;
+  /** The first image series and its plane axes. */
+  series;
+  /** Serialized like Python's `keep_open` (the source stays open). */
+  keepOpen = true;
+  /** Values per pixel in {@link getRawFrame} (e.g. 4 for RGBA). */
+  rawChannels;
+  /** Channels that {@link getFrame} shows: 3 (color), or 1 (the first, gray). */
+  displayChannels;
+  /**
+   * Promise of the most recent read-ahead (resolves when it finishes or is
+   * superseded). For coordination/tests; callers normally ignore it.
+   */
+  lastPrefetch = Promise.resolve();
+  file;
+  page0;
+  frameSource;
+  frameDims;
+  rgb;
+  invert;
+  rawCache;
+  rgbaCache;
+  inflight = /* @__PURE__ */ new Map();
+  fullArray = null;
+  fullArrayBudget;
+  explicitRange;
+  autoRange = null;
+  autoRangePromise = null;
+  /** Bumped by the `displayRange` setter (frames mapped before are stale). */
+  rangeGen = 0;
+  prefetchAhead;
+  prefetchGen = 0;
+  lastIndex = null;
+  closed = false;
+  constructor(init) {
+    this.filename = init.filename;
+    this.file = init.file;
+    this.page0 = init.page0;
+    this.series = init.series;
+    this.format = init.format;
+    this.frameDims = init.frameDims;
+    this.frameSource = init.frameSource;
+    this.rgb = init.rgb;
+    this.invert = init.invert;
+    this.fps = init.fps;
+    this.dtype = init.page0.photometric === 3 ? "uint8" : init.page0.dtype;
+    this.rawChannels = init.frameDims.channels;
+    this.displayChannels = init.rgb ? 3 : 1;
+    this.shape = [
+      init.frames,
+      init.frameDims.height,
+      init.frameDims.width,
+      init.frameDims.channels
+    ];
+    const budget = init.options.cacheBytes ?? DEFAULT_CACHE_BYTES;
+    this.rawCache = new LruCache(budget, (f) => f.data.byteLength);
+    this.rgbaCache = new LruCache(
+      Math.min(RGBA_CACHE_BYTES, budget),
+      (f) => f.data.byteLength
+    );
+    this.fullArrayBudget = Math.max(budget, 512 * 1024 * 1024);
+    this.explicitRange = init.options.displayRange ? [...init.options.displayRange] : null;
+    this.prefetchAhead = Math.max(0, init.options.prefetchAhead ?? 1);
+  }
+  /**
+   * Open a TIFF as a video: reads the header, page 0 and the series metadata
+   * (and walks the IFD chain only when the page count is not known any other
+   * way). Pixel data is read on demand.
+   *
+   * @param source A local path (Node, or any runtime with a registered file
+   *   byte source), an `http(s)`/`gs://` URL (range requests), a `File`/`Blob`,
+   *   a {@link RangeSource}, or a `ByteSource`.
+   * @throws TiffFormatError / UnsupportedTiffError for invalid or unsupported
+   *   files (the source is closed).
+   */
+  static async create(source, options = {}) {
+    let filename = options.filename ?? "";
+    let input = source;
+    let url = false;
+    if (typeof source === "string") {
+      filename = options.filename ?? source;
+      if (isUrl(source)) {
+        url = true;
+        input = resolveUrl(source).url;
+      }
+    } else if (typeof Blob !== "undefined" && source instanceof Blob) {
+      filename = options.filename ?? source.name ?? "";
+    }
+    const bytes = await openByteSource(input, {
+      headers: options.headers,
+      isUrl: url
+    });
+    let file = null;
+    try {
+      file = await TiffFile.open(bytes, { name: filename || "TIFF" });
+      return await _TiffVideoBackend.build(file, filename, options);
+    } catch (err) {
+      if (file) file.close();
+      else bytes.close();
+      throw err;
+    }
+  }
+  static async build(file, filename, options) {
+    const pagePerFrame = options.format === "THW" || options.format === "THWC";
+    const trustedFrames = pagePerFrame && options.shape && options.shape[0] > 0 ? options.shape[0] : void 0;
+    const series = await detectSeries(file, {
+      knownPageCount: trustedFrames,
+      format: options.format
+    });
+    const page0 = await file.page(series.pageStart, true);
+    if (!page0) {
+      throw new TiffFormatError(
+        `"${filename}" has no page ${series.pageStart} (first series plane).`
+      );
+    }
+    const format = options.format ?? detectLayout(series, page0);
+    const S = page0.samplesPerPixel;
+    const pageChannels = page0.photometric === 3 ? 3 : S;
+    const pageElems = page0.width * page0.height * S;
+    const shape = series.shape;
+    let frames;
+    let dims;
+    let frameSource2;
+    switch (format) {
+      case "multi_page": {
+        if (!series.multiSeries) frames = series.pageCount;
+        else if (series.pageStart === 0) frames = await file.uniformRunLength();
+        else frames = await file.pageCount() - series.pageStart;
+        dims = {
+          height: page0.height,
+          width: page0.width,
+          channels: pageChannels
+        };
+        frameSource2 = { kind: "page" };
+        break;
+      }
+      case "THW":
+      case "THWC": {
+        const rank = shape.length;
+        let trail;
+        if (rank <= 2) trail = [page0.height, page0.width, S];
+        else if (rank >= 4 && (format === "THWC" || S > 1)) {
+          trail = shape.slice(-3);
+        } else trail = [shape[rank - 2], shape[rank - 1], 1];
+        const [h, w, c] = trail;
+        const elems = h * w * c;
+        frames = rank <= 2 ? 1 : Math.max(1, Math.floor(series.pageCount * pageElems / elems));
+        if (elems === pageElems && h === page0.height && w === page0.width) {
+          dims = { height: h, width: w, channels: pageChannels };
+          frameSource2 = { kind: "page" };
+        } else {
+          dims = { height: h, width: w, channels: c };
+          frameSource2 = { kind: "slab", elems };
+        }
+        break;
+      }
+      case "HWT":
+      case "CHWT": {
+        const want = format === "HWT" ? 3 : 4;
+        if (shape.length !== want) {
+          throw new TiffFormatError(
+            `"${filename}": format "${format}" needs a rank-${want} array, but the TIFF series has shape [${shape.join(", ")}].`
+          );
+        }
+        if (format === "HWT") {
+          dims = { height: shape[0], width: shape[1], channels: 1 };
+          frames = shape[2];
+        } else {
+          dims = { height: shape[1], width: shape[2], channels: shape[0] };
+          frames = shape[3];
+        }
+        frameSource2 = { kind: "gather" };
+        break;
+      }
+      default:
+        throw new TiffFormatError(`Unknown TIFF video format "${format}".`);
+    }
+    if (frameSource2.kind !== "page" && page0.photometric === 3) {
+      if (dims.channels !== 1) {
+        throw new UnsupportedTiffError(
+          "layout",
+          `palette color with ${dims.channels} channels (format "${format}")`
+        );
+      }
+      dims = { ...dims, channels: 3 };
+    }
+    const sampleBytes = decodedSampleBytes(page0);
+    const frameBytes2 = dims.height * dims.width * Math.max(4, dims.channels * sampleBytes);
+    if (frameBytes2 > MAX_PAGE_BYTES) {
+      throw new TiffFormatError(
+        `"${filename}": a "${format}" frame is ${dims.height} x ${dims.width} x ${dims.channels}, over the reader's limit of ${MAX_PAGE_BYTES} bytes (corrupt file?).`
+      );
+    }
+    const arrayBytes = series.pageCount * pageElems * sampleBytes;
+    if (frameSource2.kind === "gather" && arrayBytes > MAX_ARRAY_BYTES) {
+      throw new TiffFormatError(
+        `"${filename}": reading frames as "${format}" decodes the whole array (${arrayBytes} bytes), over the reader's limit of ${MAX_ARRAY_BYTES}. If each page is a frame, open it with tiffFormat "THW".`
+      );
+    }
+    if (series.sizeT * series.sizeZ * series.sizeC !== frames) {
+      series.sizeT = frames;
+      series.sizeZ = 1;
+      series.sizeC = 1;
+      series.order = "TZC";
+    }
+    const hints = displayHints(page0, {
+      channels: dims.channels
+    });
+    const rgb = dims.channels === 3 || frameSource2.kind === "page" && hints.rgb;
+    return new _TiffVideoBackend({
+      filename,
+      file,
+      page0,
+      series,
+      format,
+      frames,
+      frameDims: dims,
+      frameSource: frameSource2,
+      rgb,
+      invert: page0.photometric === 0,
+      fps: options.fps ?? series.fps,
+      options
+    });
+  }
+  /** Number of frames. */
+  get numFrames() {
+    return this.shape[0];
+  }
+  /**
+   * The intensity window `[min, max]` that {@link getFrame} maps to 0..255.
+   * An explicitly set range wins; uint8 data defaults to `[0, 255]` (pixels
+   * unchanged); deeper data uses an automatic range estimated ONCE from a few
+   * sampled frames (first, middle, last) on the first read, so frames do not
+   * flicker. `null` until that estimate exists (see
+   * {@link getDisplayRange}). Assign `null` to go back to the automatic range.
+   */
+  get displayRange() {
+    if (this.explicitRange) return [...this.explicitRange];
+    if (this.dtype === "uint8") return [0, 255];
+    return this.autoRange ? [...this.autoRange] : null;
+  }
+  set displayRange(range) {
+    if (range && !(Number.isFinite(range[0]) && Number.isFinite(range[1]))) {
+      throw new Error("displayRange must be two finite numbers [min, max].");
+    }
+    this.explicitRange = range ? [range[0], range[1]] : null;
+    this.rangeGen++;
+    this.rgbaCache.clear();
+  }
+  /** The display range in effect, computing the automatic one if needed. */
+  async getDisplayRange() {
+    const current = this.displayRange;
+    if (current) return current;
+    return [...await this.computeAutoDisplayRange()];
+  }
+  /**
+   * Estimate (once) the automatic display range: the min/max of finite values
+   * over the first, middle and last frames, skipping any that cannot be read;
+   * when none of them has a value, of the first leading frame that does.
+   * Failing that the result is `[0, 1]` and is NOT kept, so it is estimated
+   * again next time.
+   */
+  computeAutoDisplayRange() {
+    if (this.autoRange) return Promise.resolve(this.autoRange);
+    if (!this.autoRangePromise) {
+      const p = (async () => {
+        const n = this.numFrames;
+        const picks = [.../* @__PURE__ */ new Set([0, Math.floor((n - 1) / 2), n - 1])].filter(
+          (i) => i >= 0 && i < n
+        );
+        let lo = Infinity;
+        let hi = -Infinity;
+        const sample = async (i) => {
+          let raw;
+          try {
+            raw = await this.readRaw(i);
+          } catch (err) {
+            if (this.frameSource.kind === "gather") throw err;
+            return;
+          }
+          if (!raw || Number.isNaN(raw.min)) return;
+          lo = Math.min(lo, raw.min);
+          hi = Math.max(hi, raw.max);
+        };
+        for (const i of picks) await sample(i);
+        for (let i = 0; i < Math.min(n, AUTO_RANGE_FRAMES2); i++) {
+          if (Number.isFinite(lo)) break;
+          if (!picks.includes(i)) await sample(i);
+        }
+        if (!Number.isFinite(lo)) return [0, 1];
+        const range = hi > lo ? [lo, hi] : [lo, lo + 1];
+        if (!this.closed) this.autoRange = range;
+        return range;
+      })();
+      this.autoRangePromise = p;
+      const settle = () => {
+        if (this.autoRangePromise === p && !this.autoRange) {
+          this.autoRangePromise = null;
+        }
+      };
+      p.then(settle, settle);
+    }
+    return this.autoRangePromise;
+  }
+  /**
+   * Frame index of plane `(t, z, c)` of a hyperstack (see {@link series}).
+   */
+  planeIndex(t, z = 0, c = 0) {
+    const sizes = {
+      T: this.series.sizeT,
+      Z: this.series.sizeZ,
+      C: this.series.sizeC
+    };
+    const coords = { T: t, Z: z, C: c };
+    let idx = 0;
+    for (const a of this.series.order) idx = idx * sizes[a] + coords[a];
+    return idx;
+  }
+  /** `(t, z, c)` of frame `frameIndex` (inverse of {@link planeIndex}). */
+  planeCoords(frameIndex) {
+    const sizes = {
+      T: this.series.sizeT,
+      Z: this.series.sizeZ,
+      C: this.series.sizeC
+    };
+    const out = { T: 0, Z: 0, C: 0 };
+    let rest = frameIndex;
+    for (let i = this.series.order.length - 1; i >= 0; i--) {
+      const a = this.series.order[i];
+      out[a] = rest % sizes[a];
+      rest = Math.floor(rest / sizes[a]);
+    }
+    return { t: out.T, z: out.Z, c: out.C };
+  }
+  async getFrame(frameIndex, opts) {
+    if (frameIndex < 0 || frameIndex >= this.numFrames || this.closed) {
+      return null;
+    }
+    if (opts?.signal?.aborted) return null;
+    if (opts?.prefetch !== false && !opts?.scrub)
+      this.triggerPrefetch(frameIndex);
+    const cached = this.rgbaCache.get(frameIndex);
+    if (cached) return cached;
+    const raw = await this.readRaw(frameIndex);
+    if (!raw || opts?.signal?.aborted || this.closed) return null;
+    let img = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const gen = this.rangeGen;
+      const range = await this.getDisplayRange();
+      const rgba = rawToRgba(raw, range, {
+        rgb: this.rgb,
+        invert: this.invert
+      });
+      img = await makeImageData(rgba, raw.width, raw.height);
+      if (this.closed || opts?.signal?.aborted) return null;
+      if (gen !== this.rangeGen) continue;
+      if (this.displayRange) this.rgbaCache.set(frameIndex, img);
+      return img;
+    }
+    return img;
+  }
+  /**
+   * Frame `frameIndex` in native units (palette images as 8-bit RGB). `null`
+   * past the last frame or when aborted. The returned pixels are a copy that
+   * the caller owns and may modify.
+   */
+  async getRawFrame(frameIndex, opts) {
+    if (frameIndex < 0 || frameIndex >= this.numFrames || this.closed) {
+      return null;
+    }
+    if (opts?.signal?.aborted) return null;
+    if (opts?.prefetch === true) this.triggerPrefetch(frameIndex);
+    const raw = await this.readRaw(frameIndex);
+    if (!raw || opts?.signal?.aborted || this.closed) return null;
+    return { ...raw, data: raw.data.slice() };
+  }
+  /** Cheap liveness probe: resolves page 0's tags (no pixel decode). */
+  async probeFirstFrame() {
+    try {
+      return await this.file.page(this.series.pageStart) !== null;
+    } catch {
+      return false;
+    }
+  }
+  /**
+   * Release the source. Reads still in flight resolve `null` (like the
+   * worker MP4 backend's pending reads) and cache nothing; later reads return
+   * `null`.
+   */
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    this.prefetchGen++;
+    this.rawCache.clear();
+    this.rgbaCache.clear();
+    this.inflight.clear();
+    this.fullArray = null;
+    this.file.close();
+  }
+  // ---------------------------------------------------------------------------
+  // Frame assembly
+  // ---------------------------------------------------------------------------
+  /**
+   * Read (or reuse) frame `i` in native units. The decode is shared by every
+   * caller of frame `i` (demand reads, prefetch, the auto display range), so
+   * it takes no abort signal: callers check their own once it settles.
+   * Resolves `null` when the backend is closed before it finishes.
+   */
+  readRaw(i) {
+    if (this.closed) return Promise.resolve(null);
+    const cached = this.rawCache.get(i);
+    if (cached) return Promise.resolve(cached);
+    const existing = this.inflight.get(i);
+    if (existing) return existing;
+    const p = (async () => {
+      try {
+        const raw = await this.assemble(i);
+        if (this.closed) return null;
+        if (raw) this.rawCache.set(i, raw);
+        return raw;
+      } catch (err) {
+        if (this.closed) return null;
+        throw err;
+      } finally {
+        this.inflight.delete(i);
+      }
+    })();
+    this.inflight.set(i, p);
+    return p;
+  }
+  async assemble(i) {
+    const { height, width } = this.frameDims;
+    const channels = this.page0.photometric === 3 ? 1 : this.frameDims.channels;
+    const src = this.frameSource;
+    if (src.kind === "page") {
+      const index = this.series.pageStart + i;
+      const tp = await this.file.page(index);
+      if (!tp) return this.endOfFile();
+      const p0 = this.page0;
+      if (tp.width !== p0.width || tp.height !== p0.height || tp.samplesPerPixel !== p0.samplesPerPixel || tp.dtype !== p0.dtype) {
+        throw new TiffFormatError(
+          `"${this.filename}" page ${index} (${tp.width} x ${tp.height}, ${tp.samplesPerPixel} x ${tp.dtype}) differs from page ${p0.index} (${p0.width} x ${p0.height}, ${p0.samplesPerPixel} x ${p0.dtype}), so it is not frame ${i} of this video (a thumbnail or another image series?).`
+        );
+      }
+      const page = await this.file.decodePage(tp);
+      if (!page) return null;
+      return decodedPageToRaw(page, p0);
+    }
+    if (src.kind === "slab") {
+      const pageElems = this.page0.width * this.page0.height * this.page0.samplesPerPixel;
+      const start = i * src.elems;
+      const end = start + src.elems;
+      const out2 = allocPixels(this.page0.dtype, src.elems);
+      for (let p = Math.floor(start / pageElems); p * pageElems < end; p++) {
+        const page = await this.readArrayPage(p);
+        if (!page) return this.endOfFile();
+        const pStart = p * pageElems;
+        const from = Math.max(start, pStart);
+        const to = Math.min(end, pStart + pageElems);
+        out2.set(
+          page.subarray(from - pStart, to - pStart),
+          from - start
+        );
+      }
+      return this.arrayFrame(out2);
+    }
+    const full = await this.getFullArray();
+    if (!full) return null;
+    const T = this.numFrames;
+    const out = allocPixels(this.page0.dtype, height * width * channels);
+    if (this.format === "HWT") {
+      for (let p = 0, s = i; p < height * width; p++, s += T) out[p] = full[s];
+    } else {
+      const plane = height * width;
+      for (let c = 0; c < channels; c++) {
+        for (let p = 0; p < plane; p++) {
+          out[p * channels + c] = full[(c * plane + p) * T + i];
+        }
+      }
+    }
+    return this.arrayFrame(out);
+  }
+  /**
+   * A page that the metadata (or a saved shape) counts is not in the file:
+   * shorten the video to the frames that are. Frames past the end read `null`.
+   */
+  async endOfFile() {
+    const { series, frameSource: frameSource2 } = this;
+    const pages = await this.file.pageCount() - series.pageStart;
+    const pageElems = this.page0.width * this.page0.height * this.page0.samplesPerPixel;
+    const frames = frameSource2.kind === "slab" ? Math.floor(pages * pageElems / frameSource2.elems) : pages;
+    if (frames < this.shape[0]) {
+      this.shape[0] = frames;
+      series.pageCount = pages;
+      series.sizeT = frames;
+      series.sizeZ = 1;
+      series.sizeC = 1;
+      series.order = "TZC";
+    }
+    return null;
+  }
+  /** A frame cut out of the series array (slab / gather) as a raw frame. */
+  arrayFrame(data) {
+    const { height, width, channels } = this.frameDims;
+    const { colormap, photometric, bitsPerSample, dtype } = this.page0;
+    if (photometric === 3 && colormap) {
+      const rgb = expandPalette(
+        data,
+        width * height,
+        1,
+        colormap,
+        bitsPerSample
+      );
+      return makeRawFrame(rgb, width, height, 3, "uint8");
+    }
+    return makeRawFrame(data, width, height, channels, dtype);
+  }
+  /** Values of the series' page `k` in the order of the series array. */
+  async readArrayPage(k) {
+    const page = await this.file.readPage(this.series.pageStart + k);
+    if (!page || !this.series.planesFirst) return page?.data ?? null;
+    const { data, samples, dtype } = page;
+    const plane = page.width * page.height;
+    const out = allocPixels(dtype, data.length);
+    for (let s = 0; s < samples; s++) {
+      for (let p = 0; p < plane; p++)
+        out[s * plane + p] = data[p * samples + s];
+    }
+    return out;
+  }
+  /** Decode the whole series once (HWT/CHWT); kept when within budget. */
+  getFullArray() {
+    if (this.fullArray) return this.fullArray;
+    const p = (async () => {
+      const pageElems = this.page0.width * this.page0.height * this.page0.samplesPerPixel;
+      const n = this.series.pageCount;
+      const out = allocPixels(this.page0.dtype, n * pageElems);
+      for (let k = 0; k < n; k++) {
+        const page = await this.readArrayPage(k);
+        if (!page) {
+          throw new TiffFormatError(
+            `"${this.filename}" ends before page ${this.series.pageStart + k}.`
+          );
+        }
+        out.set(page, k * pageElems);
+      }
+      return out;
+    })();
+    this.fullArray = p;
+    p.then(
+      (arr) => {
+        if (!arr || arr.byteLength > this.fullArrayBudget)
+          this.fullArray = null;
+      },
+      () => {
+        this.fullArray = null;
+      }
+    );
+    return p;
+  }
+  /** Decode the next frame(s) in the direction of travel (fire-and-forget). */
+  triggerPrefetch(frameIndex) {
+    const dir = this.lastIndex === null || frameIndex >= this.lastIndex ? 1 : -1;
+    this.lastIndex = frameIndex;
+    if (this.prefetchAhead === 0 || this.frameSource.kind === "gather") return;
+    const gen = ++this.prefetchGen;
+    const targets = [];
+    for (let k = 1; k <= this.prefetchAhead; k++) {
+      const t = frameIndex + dir * k;
+      if (t >= 0 && t < this.numFrames && !this.rawCache.has(t))
+        targets.push(t);
+    }
+    if (targets.length === 0) return;
+    this.lastPrefetch = (async () => {
+      await new Promise((r) => setTimeout(r, 0));
+      for (const t of targets) {
+        if (gen !== this.prefetchGen || this.closed) return;
+        try {
+          await this.readRaw(t);
+        } catch {
+        }
+      }
+    })();
+  }
+};
 
 // src/codecs/slp/embed-encode-worker.ts
 var EMBED_ENCODE_WORKER_CODE = `
@@ -12779,7 +14595,9 @@ function subFilterScanlinesEnc(pixels, width, height, channels) {
   return out;
 }
 
-async function encodePngEnc(pixels, width, height, channels) {
+// compressLevel (imageQuality for PNG): 0 stores the image data uncompressed;
+// any other level uses CompressionStream's zlib, whose level can't be set.
+async function encodePngEnc(pixels, width, height, channels, compressLevel) {
   var colorType = PNG_COLOR_TYPE_ENC[channels];
   if (colorType === undefined) {
     throw new Error('Cannot PNG-encode a frame with ' + channels + ' channels (expected 1-4).');
@@ -12801,7 +14619,7 @@ async function encodePngEnc(pixels, width, height, channels) {
   var chunks = [
     new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
     pngChunkEnc('IHDR', ihdr),
-    pngChunkEnc('IDAT', await zlibDeflateEnc(raw)),
+    pngChunkEnc('IDAT', compressLevel === 0 ? zlibStoredEnc(raw) : await zlibDeflateEnc(raw)),
     pngChunkEnc('IEND', new Uint8Array(0))
   ];
   var total = 0;
@@ -12848,11 +14666,298 @@ function framePixelsEnc(frame, collapseToGray) {
   return { pixels: out, width: width, height: height, channels: outCh };
 }
 
-// The bytes to store for one transferred frame.
-async function encodeFrameEnc(frame, collapseToGray) {
-  if (frame.kind === 'png') return frame.bytes;
+// --- JPEG encode: a pure-JS baseline encoder, KEEP IN LOCKSTEP with
+// ../../video/jpeg-encode.ts's encodeJpegPixels (a test checks both write the
+// same bytes). Gray (1 channel, or 2 = gray + alpha): a 1-component JPEG, as
+// Python sleap-io stores a grayscale frame. Colour (3, or 4 = RGBA): YCbCr
+// 4:2:0. Alpha is ignored. Standard tables scaled as libjpeg. ---
+var JPEG_DEFAULT_QUALITY_ENC = 95;
+var JPEG_ZIGZAG_ENC = [
+  0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40,
+  48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29,
+  22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54,
+  47, 55, 62, 63
+];
+var JPEG_LUMA_QUANT_ENC = [
+  16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16,
+  24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62, 18, 22, 37, 56, 68, 109,
+  103, 77, 24, 35, 55, 64, 81, 104, 113, 92, 49, 64, 78, 87, 103, 121, 120, 101,
+  72, 92, 95, 98, 112, 100, 103, 99
+];
+var JPEG_CHROMA_QUANT_ENC = [
+  17, 18, 24, 47, 99, 99, 99, 99, 18, 21, 26, 66, 99, 99, 99, 99, 24, 26, 56,
+  99, 99, 99, 99, 99, 47, 66, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+  99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+  99, 99, 99, 99, 99, 99, 99
+];
+var JPEG_LUMA_DC_BITS_ENC = [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0];
+var JPEG_CHROMA_DC_BITS_ENC = [0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0];
+var JPEG_DC_VALS_ENC = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+var JPEG_LUMA_AC_BITS_ENC = [0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 0x7d];
+var JPEG_LUMA_AC_VALS_ENC = [
+  0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21, 0x31, 0x41, 0x06, 0x13,
+  0x51, 0x61, 0x07, 0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xa1, 0x08, 0x23, 0x42,
+  0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0, 0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0a,
+  0x16, 0x17, 0x18, 0x19, 0x1a, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x34, 0x35,
+  0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a,
+  0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67,
+  0x68, 0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x83, 0x84,
+  0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98,
+  0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3,
+  0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7,
+  0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe1,
+  0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf1, 0xf2, 0xf3, 0xf4,
+  0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa
+];
+var JPEG_CHROMA_AC_BITS_ENC = [0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 0x77];
+var JPEG_CHROMA_AC_VALS_ENC = [
+  0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12, 0x41, 0x51,
+  0x07, 0x61, 0x71, 0x13, 0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91, 0xa1, 0xb1,
+  0xc1, 0x09, 0x23, 0x33, 0x52, 0xf0, 0x15, 0x62, 0x72, 0xd1, 0x0a, 0x16, 0x24,
+  0x34, 0xe1, 0x25, 0xf1, 0x17, 0x18, 0x19, 0x1a, 0x26, 0x27, 0x28, 0x29, 0x2a,
+  0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49,
+  0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66,
+  0x67, 0x68, 0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x82,
+  0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96,
+  0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa,
+  0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5,
+  0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9,
+  0xda, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf2, 0xf3, 0xf4,
+  0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa
+];
+var JPEG_DCT_BASIS_ENC = null;
+
+function jpegHuffmanTableEnc(bits, vals) {
+  var codes = new Int32Array(256);
+  var lengths = new Uint8Array(256);
+  var code = 0;
+  var k = 0;
+  for (var len = 1; len <= 16; len++) {
+    for (var i = 0; i < bits[len - 1]; i++) {
+      codes[vals[k]] = code++;
+      lengths[vals[k++]] = len;
+    }
+    code <<= 1;
+  }
+  return [codes, lengths];
+}
+
+function jpegScaledQuantEnc(base, quality) {
+  var q = Math.min(100, Math.max(1, Math.trunc(quality)));
+  var scale = q < 50 ? Math.floor(5000 / q) : 200 - q * 2;
+  return Float64Array.from(base, function(v) {
+    return Math.min(255, Math.max(1, Math.floor((v * scale + 50) / 100)));
+  });
+}
+
+function encodeJpegEnc(pixels, width, height, channels, quality) {
+  if (!(channels >= 1 && channels <= 4 && Number.isInteger(channels))) {
+    throw new Error('Cannot JPEG-encode a frame with ' + channels + ' channels (expected 1-4).');
+  }
+  if (!(width >= 1 && height >= 1 && width <= 65535 && height <= 65535)) {
+    throw new Error('Cannot JPEG-encode a ' + width + 'x' + height + ' frame.');
+  }
+  if (pixels.length !== width * height * channels) {
+    throw new Error(
+      'Cannot JPEG-encode a ' + width + 'x' + height + ' frame with ' + channels +
+      ' channel(s): expected ' + width * height * channels + ' bytes, got ' + pixels.length + '.'
+    );
+  }
+  if (JPEG_DCT_BASIS_ENC === null) {
+    JPEG_DCT_BASIS_ENC = Float64Array.from({ length: 64 }, function(_, i) {
+      var bu = i >> 3;
+      var bx0 = i & 7;
+      return 0.5 * (bu === 0 ? Math.SQRT1_2 : 1) * Math.cos(((2 * bx0 + 1) * bu * Math.PI) / 16);
+    });
+  }
+  var basis = JPEG_DCT_BASIS_ENC;
+  var q = quality == null ? JPEG_DEFAULT_QUALITY_ENC : quality;
+  var colour = channels >= 3;
+  var quants = colour
+    ? [jpegScaledQuantEnc(JPEG_LUMA_QUANT_ENC, q), jpegScaledQuantEnc(JPEG_CHROMA_QUANT_ENC, q)]
+    : [jpegScaledQuantEnc(JPEG_LUMA_QUANT_ENC, q)];
+  var dcTables = [jpegHuffmanTableEnc(JPEG_LUMA_DC_BITS_ENC, JPEG_DC_VALS_ENC)];
+  var acTables = [jpegHuffmanTableEnc(JPEG_LUMA_AC_BITS_ENC, JPEG_LUMA_AC_VALS_ENC)];
+  if (colour) {
+    dcTables.push(jpegHuffmanTableEnc(JPEG_CHROMA_DC_BITS_ENC, JPEG_DC_VALS_ENC));
+    acTables.push(jpegHuffmanTableEnc(JPEG_CHROMA_AC_BITS_ENC, JPEG_CHROMA_AC_VALS_ENC));
+  }
+
+  var mcu = colour ? 16 : 8;
+  var pw = Math.ceil(width / mcu) * mcu;
+  var ph = Math.ceil(height / mcu) * mcu;
+  var lum = new Float64Array(pw * ph);
+  var cw = pw >> 1;
+  var cb = colour ? new Float64Array(cw * (ph >> 1)) : null;
+  var cr = colour ? new Float64Array(cw * (ph >> 1)) : null;
+  for (var y = 0; y < ph; y++) {
+    var row = Math.min(y, height - 1) * width;
+    for (var x = 0; x < pw; x++) {
+      var i = (row + Math.min(x, width - 1)) * channels;
+      if (!colour) {
+        lum[y * pw + x] = pixels[i] - 128;
+        continue;
+      }
+      var r = pixels[i];
+      var g = pixels[i + 1];
+      var b = pixels[i + 2];
+      lum[y * pw + x] = 0.299 * r + 0.587 * g + 0.114 * b - 128;
+      var c = (y >> 1) * cw + (x >> 1);
+      cb[c] += 0.25 * (-0.168736 * r - 0.331264 * g + 0.5 * b);
+      cr[c] += 0.25 * (0.5 * r - 0.418688 * g - 0.081312 * b);
+    }
+  }
+
+  var out = new Uint8Array(1024 + ((width * height * channels) >> 2));
+  var pos = 0;
+  function byte(v) {
+    if (pos === out.length) {
+      var grown = new Uint8Array(out.length * 2);
+      grown.set(out);
+      out = grown;
+    }
+    out[pos++] = v;
+  }
+  function segment(marker, payload) {
+    byte(0xff);
+    byte(marker);
+    byte((payload.length + 2) >> 8);
+    byte((payload.length + 2) & 0xff);
+    for (var p = 0; p < payload.length; p++) byte(payload[p]);
+  }
+  byte(0xff);
+  byte(0xd8);
+  segment(0xe0, [0x4a, 0x46, 0x49, 0x46, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0]);
+  var dqt = [];
+  for (var t0 = 0; t0 < quants.length; t0++) {
+    dqt.push(t0);
+    for (var z = 0; z < 64; z++) dqt.push(quants[t0][JPEG_ZIGZAG_ENC[z]]);
+  }
+  segment(0xdb, dqt);
+  var sof = [8, height >> 8, height & 0xff, width >> 8, width & 0xff];
+  sof.push(colour ? 3 : 1, 1, colour ? 0x22 : 0x11, 0);
+  if (colour) sof.push(2, 0x11, 1, 3, 0x11, 1);
+  segment(0xc0, sof);
+  var dht = [0x00].concat(JPEG_LUMA_DC_BITS_ENC, JPEG_DC_VALS_ENC, [0x10], JPEG_LUMA_AC_BITS_ENC, JPEG_LUMA_AC_VALS_ENC);
+  if (colour) {
+    dht = dht.concat([0x01], JPEG_CHROMA_DC_BITS_ENC, JPEG_DC_VALS_ENC, [0x11], JPEG_CHROMA_AC_BITS_ENC, JPEG_CHROMA_AC_VALS_ENC);
+  }
+  segment(0xc4, dht);
+  segment(0xda, colour ? [3, 1, 0x00, 2, 0x11, 3, 0x11, 0, 63, 0] : [1, 1, 0x00, 0, 63, 0]);
+
+  var acc = 0;
+  var nbits = 0;
+  function put(code, len) {
+    acc = (acc << len) | code;
+    nbits += len;
+    while (nbits >= 8) {
+      var v = (acc >> (nbits - 8)) & 0xff;
+      byte(v);
+      if (v === 0xff) byte(0);
+      nbits -= 8;
+    }
+    acc &= (1 << nbits) - 1;
+  }
+  var block = new Float64Array(64);
+  var tmp = new Float64Array(64);
+  var coef = new Int32Array(64);
+  var prevDc = [0, 0, 0];
+  function encodeBlock(plane, stride, bx, by, comp) {
+    var t = comp === 0 ? 0 : 1;
+    var quant = quants[t];
+    var dcCodes = dcTables[t][0];
+    var dcLengths = dcTables[t][1];
+    var acCodes = acTables[t][0];
+    var acLengths = acTables[t][1];
+    for (var by2 = 0; by2 < 8; by2++) {
+      for (var bx2 = 0; bx2 < 8; bx2++) {
+        block[by2 * 8 + bx2] = plane[(by + by2) * stride + bx + bx2];
+      }
+    }
+    for (var y1 = 0; y1 < 8; y1++) {
+      for (var u = 0; u < 8; u++) {
+        var s = 0;
+        for (var x1 = 0; x1 < 8; x1++) s += basis[u * 8 + x1] * block[y1 * 8 + x1];
+        tmp[y1 * 8 + u] = s;
+      }
+    }
+    for (var u2 = 0; u2 < 8; u2++) {
+      for (var v2 = 0; v2 < 8; v2++) {
+        var s2 = 0;
+        for (var y2 = 0; y2 < 8; y2++) s2 += basis[v2 * 8 + y2] * tmp[y2 * 8 + u2];
+        coef[v2 * 8 + u2] = Math.round(s2 / quant[v2 * 8 + u2]);
+      }
+    }
+    var value = coef[0] - prevDc[comp];
+    prevDc[comp] = coef[0];
+    var cat = 0;
+    for (var a = Math.abs(value); a > 0; a >>= 1) cat++;
+    put(dcCodes[cat], dcLengths[cat]);
+    if (cat > 0) put(value < 0 ? value + (1 << cat) - 1 : value, cat);
+    var run = 0;
+    for (var k = 1; k < 64; k++) {
+      value = coef[JPEG_ZIGZAG_ENC[k]];
+      if (value === 0) {
+        run++;
+        continue;
+      }
+      while (run > 15) {
+        put(acCodes[0xf0], acLengths[0xf0]);
+        run -= 16;
+      }
+      cat = 0;
+      for (var a2 = Math.abs(value); a2 > 0; a2 >>= 1) cat++;
+      var sym = (run << 4) | cat;
+      put(acCodes[sym], acLengths[sym]);
+      put(value < 0 ? value + (1 << cat) - 1 : value, cat);
+      run = 0;
+    }
+    if (run > 0) put(acCodes[0], acLengths[0]);
+  }
+  for (var my = 0; my < ph; my += mcu) {
+    for (var mx = 0; mx < pw; mx += mcu) {
+      if (!colour) {
+        encodeBlock(lum, pw, mx, my, 0);
+        continue;
+      }
+      encodeBlock(lum, pw, mx, my, 0);
+      encodeBlock(lum, pw, mx + 8, my, 0);
+      encodeBlock(lum, pw, mx, my + 8, 0);
+      encodeBlock(lum, pw, mx + 8, my + 8, 0);
+      encodeBlock(cb, cw, mx >> 1, my >> 1, 1);
+      encodeBlock(cr, cw, mx >> 1, my >> 1, 2);
+    }
+  }
+  if (nbits > 0) put((1 << (8 - nbits)) - 1, 8 - nbits);
+  byte(0xff);
+  byte(0xd9);
+  return out.slice(0, pos);
+}
+
+// The bytes to store for one transferred frame. Without a chosen format
+// (entry.formatChosen), every frame is a PNG, as before the option existed;
+// with one, encoded bytes the main thread passed on (already in the format)
+// are stored as they are and pixels are encoded in the entry's format.
+async function encodeFrameEnc(frame, collapseToGray, entry) {
+  if (!entry || !entry.formatChosen) {
+    if (frame.kind === 'png') return frame.bytes;
+    var px0 = framePixelsEnc(frame, collapseToGray);
+    return encodePngEnc(px0.pixels, px0.width, px0.height, px0.channels);
+  }
+  var format = entry.format;
+  var quality = entry.quality == null ? null : entry.quality;
+  if (frame.kind === 'png' || frame.kind === 'jpg') {
+    if (frame.kind !== format) {
+      throw new Error(
+        'video' + entry.videoIndex + ' is stored as ' + format + ' but was handed ' +
+        frame.kind + ' bytes; pass pixels to re-encode them.'
+      );
+    }
+    return frame.bytes;
+  }
   var px = framePixelsEnc(frame, collapseToGray);
-  return encodePngEnc(px.pixels, px.width, px.height, px.channels);
+  if (format === 'jpg') return encodeJpegEnc(px.pixels, px.width, px.height, px.channels, quality);
+  return encodePngEnc(px.pixels, px.width, px.height, px.channels, quality);
 }
 
 // --- embedded video dataset writer, in Python sleap-io's layout (KEEP IN
@@ -13148,7 +15253,7 @@ self.onmessage = async function(e) {
       case 'appendEncodedFrame':
         queueEncode(id, async function() {
           if (!encodeState) throw new Error('appendEncodedFrame: no video begun (call beginEncodedVideo first)');
-          var bytes = await encodeFrameEnc(payload.frame, encodeState.collapseToGray);
+          var bytes = await encodeFrameEnc(payload.frame, encodeState.collapseToGray, encodeState.entry);
           appendEncodedBytesEnc(encodeState, payload.frameIdx, bytes);
           return { success: true };
         });
@@ -14077,7 +16182,9 @@ var H5T_FLOAT_CLASS = 1;
 function memberColumnTypedArrayWorker(member, values) {
   var size = member.size == null ? 8 : member.size;
   if (member.type === H5T_ENUM_CLASS) {
-    throw new Error('cannot write enum/bool compound member ' + member.name + ' in place');
+    // h5py's bool (the only enum written): 0 or 1.
+    var flags = values.map(function (v) { return v ? 1 : 0; });
+    return memberColumnTypedArrayWorker({ name: member.name, type: 0, size: size, signed: member.signed }, flags);
   }
   if (member.type === H5T_FLOAT_CLASS) {
     return size === 4 ? Float32Array.from(values) : Float64Array.from(values);
@@ -14090,6 +16197,156 @@ function memberColumnTypedArrayWorker(member, values) {
   if (size === 1) return (signed ? Int8Array : Uint8Array).from(values);
   if (size === 2) return (signed ? Int16Array : Uint16Array).from(values);
   return (signed ? Int32Array : Uint32Array).from(values);
+}
+
+// Worker port of writeWithFileType (write.ts \u2014 KEEP IN LOCKSTEP): h5wasm's
+// writer refuses an HDF5 enum (h5py's bool), so for the write the dataset's
+// cached description names each enum as its base integer; the bytes go to the
+// file with the dataset's own type, so they are stored as the enum values.
+function writeWithFileTypeWorker(ds, write) {
+  var md = ds.metadata;
+  var asInt = function (m) {
+    if (m.type !== H5T_ENUM_CLASS) return m;
+    var out = Object.assign({}, m, { type: 0, signed: m.signed !== false });
+    delete out.enum_type;
+    return out;
+  };
+  var members = md && md.compound_type && md.compound_type.members;
+  var enums = members
+    ? members.filter(function (m) { return m.type === H5T_ENUM_CLASS; })
+    : (md && md.type === H5T_ENUM_CLASS ? [md] : []);
+  if (enums.length === 0) { write(); return; }
+  // Only h5py's bool (write.ts isH5pyBool \u2014 KEEP IN LOCKSTEP).
+  for (var q = 0; q < enums.length; q++) {
+    if (!isH5pyBoolWorker(enums[q].size, enums[q].enum_type && enums[q].enum_type.members)) {
+      throw new Error('in-place save: ' + ds.path + ' holds an enum other than a boolean, which this writer does not write - re-save the whole file instead');
+    }
+  }
+  ds._metadata = members
+    ? Object.assign({}, md, { compound_type: Object.assign({}, md.compound_type, { members: members.map(asInt) }) })
+    : asInt(md);
+  try { write(); } finally { delete ds._metadata; }
+}
+
+// Worker port of isH5pyBool (write.ts \u2014 KEEP IN LOCKSTEP).
+function isH5pyBoolWorker(size, members) {
+  var names = Object.keys(members || {}).sort();
+  return (size == null ? 1 : size) === 1 && names.length === 2 &&
+    names[0] === 'FALSE' && names[1] === 'TRUE' &&
+    Number(members.FALSE) === 0 && Number(members.TRUE) === 1;
+}
+
+// Worker port of forEachSlice (write.ts \u2014 KEEP IN LOCKSTEP): read rows
+// [0, n) in bounded slices.
+var VERIFY_CHUNK_ROWS = 65536;
+function forEachSliceWorker(ds, n, visit) {
+  for (var start = 0; start < n; start += VERIFY_CHUNK_ROWS) {
+    var end = Math.min(n, start + VERIFY_CHUNK_ROWS);
+    visit(ds.slice([[start, end]]), start);
+  }
+}
+
+// Worker port of verifyEnumMembers (write.ts \u2014 KEEP IN LOCKSTEP): read an
+// enum-holding compound back, a bounded slice at a time, and check each enum
+// member holds what was written.
+function verifyEnumMembersWorker(ds, diskName, members, fields, flat, rowCount, colCount) {
+  var checks = [];
+  for (var k = 0; k < members.length; k++) {
+    if (members[k].type === H5T_ENUM_CLASS) checks.push([k, fields.indexOf(members[k].name)]);
+  }
+  if (checks.length === 0) return;
+  forEachSliceWorker(ds, rowCount, function (rows, start) {
+    for (var r = 0; r < rows.length; r++) {
+      for (var e = 0; e < checks.length; e++) {
+        var mi = checks[e][0], ci = checks[e][1];
+        var got = Number(rows[r] && rows[r][mi]);
+        var want = flat[(start + r) * colCount + ci] ? 1 : 0;
+        if (got !== want) {
+          throw new Error('in-place write of ' + diskName + ' member ' + members[mi].name + ' did not take effect (row ' + (start + r) + ') - re-save the whole file instead');
+        }
+      }
+    }
+  });
+}
+
+// Worker port of writeColumnInPlace (write.ts \u2014 KEEP IN LOCKSTEP): write one
+// 1-D numeric column (format 3.0) with its own type, an enum as its base int.
+function writeColumnInPlaceWorker(ds, values) {
+  var md = ds.metadata;
+  var n = values.length;
+  if (n === 0) return;
+  var data = memberColumnTypedArrayWorker({ name: ds.path, type: md.type, size: md.size, signed: md.signed }, Array.from(values, Number));
+  writeWithFileTypeWorker(ds, function () { ds.write_slice([[0, n]], data); });
+  if (md.type === H5T_ENUM_CLASS) {
+    forEachSliceWorker(ds, n, function (rows, start) {
+      for (var i = 0; i < rows.length; i++) {
+        if (Number(rows[i]) !== (values[start + i] ? 1 : 0)) {
+          throw new Error('in-place write of ' + ds.path + ' did not take effect (row ' + (start + i) + ') - re-save the whole file instead');
+        }
+      }
+    });
+  }
+}
+
+// Worker port of writeLabelColumnsInPlace (write.ts \u2014 KEEP IN LOCKSTEP): patch
+// the format 3.0 pose tables column by column (values only). Every column and
+// metadata key is checked before anything is written.
+function writeLabelColumnsInPlaceWorker(file, payload) {
+  var node = function (p) { try { return file.get(p) || null; } catch (e) { return null; } };
+  var fail = function (why) { throw new Error('in-place save: ' + why + ' - re-save the whole file instead'); };
+  var writes = [];
+  var columns = payload.columns || [];
+  for (var c = 0; c < columns.length; c++) {
+    var col = columns[c];
+    var group = col.path.split('/')[0];
+    if (!node(group) || node(group).type !== 'Group') fail(group + ' is not in the SLP format 3.0 layout');
+    var ds = node(col.path);
+    if (!ds || ds.type === 'Group') fail(col.path + ' is missing');
+    if (!ds.shape || ds.shape.length !== 1 || ds.shape[0] !== col.values.length) fail(col.path + ' changed length');
+    writes.push([ds, col.values]);
+  }
+  var keyLists = payload.metadataKeys || {};
+  var tables = Object.keys(keyLists);
+  for (var t = 0; t < tables.length; t++) {
+    var onDisk = metadataKeysWorker(file, tables[t]).sort().join('|');
+    var want = keyLists[tables[t]].slice().sort().join('|');
+    if (onDisk !== want) fail('the metadata keys of ' + tables[t] + ' changed');
+  }
+  var strings = payload.metadataStrings || [];
+  for (var si = 0; si < strings.length; si++) {
+    var sc = strings[si];
+    var sds = node(sc.path);
+    if (!sds || !sds.shape || sds.shape[0] !== sc.values.length) fail(sc.path + ' changed length');
+    var stored = Array.from(sds.value, function (v) { return v instanceof Uint8Array ? new TextDecoder().decode(v) : String(v); });
+    for (var r = 0; r < stored.length; r++) {
+      if (sc.present && sc.present[r] === 0) continue;
+      if (stored[r] !== sc.values[r]) fail('a string value of ' + sc.path + ' changed');
+    }
+  }
+  var presence = payload.metadataPresence || [];
+  for (var pi = 0; pi < presence.length; pi++) {
+    if (!!node(presence[pi].path) !== presence[pi].present) fail('which records hold ' + presence[pi].path + ' changed');
+  }
+  for (var w = 0; w < writes.length; w++) writeColumnInPlaceWorker(writes[w][0], writes[w][1]);
+}
+
+// The metadata keys of a 3.0 table that readers read (write.ts
+// readMetadataKeysInPlace \u2014 KEEP IN LOCKSTEP).
+function metadataKeysWorker(file, table) {
+  var get = function (p) { try { return file.get(p) || null; } catch (e) { return null; } };
+  var md = get(table + '/metadata');
+  if (!md || md.type !== 'Group') return [];
+  var out = [];
+  var keys = md.keys();
+  for (var i = 0; i < keys.length; i++) {
+    var g = get(table + '/metadata/' + keys[i]);
+    if (!g || g.type !== 'Group' || g.keys().indexOf('values') < 0) continue;
+    var v = get(table + '/metadata/' + keys[i] + '/values');
+    if (!v || v.type === 'Group' || !v.shape || v.shape.length !== 1) continue;
+    var ty = v.metadata && v.metadata.type;
+    if (ty === 0 || ty === 1 || ty === 3 || ty === 8) out.push(keys[i]);
+  }
+  return out;
 }
 
 // Worker port of writeOneTableInPlace (write.ts \u2014 KEEP IN LOCKSTEP): overwrite
@@ -14117,6 +16374,7 @@ function writeOneTableInPlaceWorker(file, diskName, fields, flat, rowCount, colC
   var members = md && md.compound_type && md.compound_type.members;
   var isCompound = !!(members && members.length > 0);
   var curRows = (ds.shape && ds.shape[0]) || 0;
+
   if (curRows !== rowCount) {
     ds.resize(isCompound ? [rowCount] : [rowCount, colCount]);
     // h5wasm silently no-ops resize on a non-resizable dataset \u2014 read the shape
@@ -14141,9 +16399,11 @@ function writeOneTableInPlaceWorker(file, diskName, fields, flat, rowCount, colC
       }
       var colVals = new Array(rowCount);
       for (var r = 0; r < rowCount; r++) colVals[r] = flat[r * colCount + ci];
+
       columns.set(m.name, memberColumnTypedArrayWorker(m, colVals));
     }
-    ds.write_slice([[0, rowCount]], columns);
+    writeWithFileTypeWorker(ds, function () { ds.write_slice([[0, rowCount]], columns); });
+    verifyEnumMembersWorker(ds, diskName, members, fields, flat, rowCount, colCount);
   } else {
     ds.write_slice([[0, rowCount], [0, colCount]], flat);
   }
@@ -14156,6 +16416,31 @@ function writeOneTableInPlaceWorker(file, diskName, fields, flat, rowCount, colC
 // number[][]. Flushes at the end. Never opens a video group.
 function updateLabelsInPlace(payload) {
   if (!currentDestFile) throw new Error('updateLabelsInPlace: no dest file open (call openWrite first)');
+  // Backstops kept in lockstep with writeLabelTablesInPlace (write.ts): refuse
+  // labels loaded view-only, and a file whose pose tables are in the SLP
+  // format 3.0 layout (groups of columns), before anything is written.
+  if (payload.sourceAccess === 'view') {
+    throw new Error('updateLabelsInPlace: these labels were loaded from an SLP format 3.0 file for viewing only (format3: "view") and cannot be saved');
+  }
+  if (payload.layout === 'v3') {
+    writeLabelColumnsInPlaceWorker(currentDestFile, payload);
+    if (payload.metadataJson !== undefined && payload.metadataJson !== null) {
+      var mg3 = currentDestFile.get('metadata');
+      if (mg3) {
+        try { mg3.delete_attribute('json'); } catch (e) {}
+        setStringAttrWorker(mg3, 'json', payload.metadataJson);
+      }
+    }
+    currentDestFile.flush();
+    return { success: true };
+  }
+  var poseTables = ['frames', 'instances', 'points', 'pred_points'];
+  for (var p = 0; p < poseTables.length; p++) {
+    var node = currentDestFile.get(poseTables[p]);
+    if (node && node.type === 'Group') {
+      throw new Error('in-place save: "' + poseTables[p] + '" is in the SLP format 3.0 layout, which this version cannot patch \u2014 re-save the whole file instead');
+    }
+  }
   var tables = payload.tables || [];
   for (var t = 0; t < tables.length; t++) {
     var tb = tables[t];
@@ -14842,12 +17127,15 @@ var StreamingH5File = class {
    * Close the file and terminate the worker.
    */
   async close() {
-    if (this._isOpen) {
-      await this.send("close");
-      this._isOpen = false;
+    try {
+      if (this._isOpen) {
+        this._isOpen = false;
+        await this.send("close");
+      }
+    } finally {
+      this.worker.terminate();
+      this._keys = [];
     }
-    this.worker.terminate();
-    this._keys = [];
   }
 };
 var StreamingH5Writer = class {
@@ -15035,13 +17323,13 @@ var StreamingH5Writer = class {
     await this.send("beginEncodedVideo", { entry, collapseToGray });
   }
   /**
-   * PNG-encode (in the worker) and append one frame of the video begun with
-   * {@link beginEncodedVideo}. The frame's bitmap or buffer is transferred, so
-   * the caller must not use it afterwards.
+   * Encode (in the worker: PNG, or the entry's chosen format) and append one
+   * frame of the video begun with {@link beginEncodedVideo}. The frame's
+   * bitmap or buffer is transferred, so the caller must not use it afterwards.
    */
   async appendEncodedFrame(frameIdx, frame) {
     const transfer = frame.kind === "bitmap" ? [frame.bitmap] : [
-      (frame.kind === "png" ? frame.bytes : frame.data).buffer
+      (frame.kind === "pixels" ? frame.data : frame.bytes).buffer
     ];
     await this.send("appendEncodedFrame", { frameIdx, frame }, transfer);
   }
@@ -15090,40 +17378,15 @@ var StreamingH5Writer = class {
    * structured-cloning a nested array), which packs them into the on-disk layout
    * (flat matrix or compound record) and replaces the `/metadata` json attr when
    * `update.metadataJson` is set. Never touches any `video{i}/video` group.
+   * If it rejects, the file may be partly written: do a full save to the
+   * same target (see `writeLabelTablesInPlace`).
    */
   async updateLabelsInPlace(update) {
-    const tables = [];
-    const transfer = [];
-    const push = (name, dtype, table) => {
-      if (!table) return;
-      const rowCount = table.rows.length;
-      const colCount = table.fields.length;
-      const flat = new Float64Array(rowCount * colCount);
-      for (let i = 0; i < rowCount; i++) {
-        const row = table.rows[i];
-        const off = i * colCount;
-        for (let j = 0; j < colCount; j++) flat[off + j] = row[j];
-      }
-      tables.push({
-        name,
-        fields: table.fields,
-        flat,
-        rowCount,
-        colCount,
-        dtype
-      });
-      transfer.push(flat.buffer);
-    };
-    push("frames", "<i8", update.frames);
-    push("instances", "<f8", update.instances);
-    push("points", "<f8", update.points);
-    push("pred_points", "<f8", update.predPoints);
-    push("negative_frames", "<i8", update.negativeFrames);
-    return this.send(
-      "updateLabelsInPlace",
-      { tables, metadataJson: update.metadataJson ?? null },
-      transfer
-    );
+    if (update.sourceFormat?.access === "view") {
+      throw new SlpViewOnlyError(update.sourceFormat);
+    }
+    const { payload, transfer } = inPlacePayload(update);
+    return this.send("updateLabelsInPlace", payload, transfer);
   }
   /**
    * SINGLE-file OPFS write B-seam (Scenario A — browser large save). Opens a DEST
@@ -15197,8 +17460,108 @@ async function openH5Worker(source, options) {
     throw new Error("Web Worker HDF5 access requires Worker/Blob/URL support");
   }
   const file = new StreamingH5File();
-  await file.openAny(source, options);
+  try {
+    await file.openAny(source, options);
+  } catch (e) {
+    await file.close().catch(() => {
+    });
+    throw e;
+  }
   return file;
+}
+function inPlacePayload(update) {
+  const tables = [];
+  const transfer = [];
+  const push = (name, dtype, table) => {
+    if (!table) return;
+    const rowCount = table.rows.length;
+    const colCount = table.fields.length;
+    const flat = new Float64Array(rowCount * colCount);
+    for (let i = 0; i < rowCount; i++) {
+      const row = table.rows[i];
+      const off = i * colCount;
+      for (let j = 0; j < colCount; j++) flat[off + j] = row[j];
+    }
+    tables.push({
+      name,
+      fields: table.fields,
+      flat,
+      rowCount,
+      colCount,
+      dtype
+    });
+    transfer.push(flat.buffer);
+  };
+  if (update.layout === "v3") {
+    const columns = [];
+    const pushColumns = (name, table) => {
+      table.fields.forEach((field, j) => {
+        const values = Float64Array.from(table.rows, (row) => row[j]);
+        columns.push({ path: `${name}/${field}`, values });
+        transfer.push(values.buffer);
+      });
+    };
+    pushColumns("frames", update.frames);
+    pushColumns("instances", update.instances);
+    pushColumns("points", update.points);
+    pushColumns("pred_points", update.predPoints);
+    const metadataKeys2 = {};
+    const metadataStrings = [];
+    const metadataPresence = [];
+    for (const name of ["instances", "frames"]) {
+      const meta = update.metadata?.[name] ?? {};
+      metadataKeys2[name] = Object.keys(meta);
+      for (const [key, column] of Object.entries(meta)) {
+        const base = `${name}/metadata/${key}`;
+        const present = column.present ? Array.from(column.present, Number) : null;
+        metadataPresence.push({ path: `${base}/present`, present: !!present });
+        if (column.kind === "str") {
+          metadataStrings.push({
+            path: `${base}/values`,
+            values: Array.from(column.values, (v) => String(v)),
+            present
+          });
+        } else {
+          const values = Float64Array.from(
+            column.values,
+            (v) => column.kind === "bool" ? v ? 1 : 0 : Number(v)
+          );
+          columns.push({ path: `${base}/values`, values });
+          transfer.push(values.buffer);
+        }
+        if (present) {
+          const values = Float64Array.from(present);
+          columns.push({ path: `${base}/present`, values });
+          transfer.push(values.buffer);
+        }
+      }
+    }
+    return {
+      payload: {
+        layout: "v3",
+        columns,
+        metadataKeys: metadataKeys2,
+        metadataStrings,
+        metadataPresence,
+        metadataJson: update.metadataJson ?? null,
+        sourceAccess: update.sourceFormat?.access ?? null
+      },
+      transfer
+    };
+  }
+  push("frames", "<i8", update.frames);
+  push("instances", "<f8", update.instances);
+  push("points", "<f8", update.points);
+  push("pred_points", "<f8", update.predPoints);
+  push("negative_frames", "<i8", update.negativeFrames);
+  return {
+    payload: {
+      tables,
+      metadataJson: update.metadataJson ?? null,
+      sourceAccess: update.sourceFormat?.access ?? null
+    },
+    transfer
+  };
 }
 
 // src/codecs/slp/h5.ts
@@ -15328,10 +17691,11 @@ async function openFromUrl(module, fs, url, options) {
   return { file, close: () => file.close() };
 }
 async function openFromFile(module, fs, file, options) {
-  const mountPath = `/slp-local-${Date.now()}`;
-  fs.mkdir?.(mountPath);
-  const filename = options?.filenameHint ?? file.name ?? "local.slp";
-  if (fs.mount && fs.filesystems && fs.filesystems.WORKERFS) {
+  const inWorker = typeof globalThis.FileReaderSync !== "undefined";
+  if (inWorker && fs.mount && fs.filesystems && fs.filesystems.WORKERFS) {
+    const mountPath = `/slp-local-${Date.now()}`;
+    fs.mkdir?.(mountPath);
+    const filename = options?.filenameHint ?? file.name ?? "local.slp";
     fs.mount(fs.filesystems.WORKERFS, { files: [file] }, mountPath);
     const filePath = `${mountPath}/${filename}`;
     const h5file2 = new module.File(filePath, "r");
@@ -15381,7 +17745,6 @@ function ensureH5StagingDir(module) {
 }
 
 // src/video/hdf5-video.ts
-var isBrowser5 = typeof window !== "undefined" && typeof document !== "undefined";
 var Hdf5VideoBackend = class {
   filename;
   dataset;
@@ -15424,14 +17787,14 @@ var Hdf5VideoBackend = class {
     );
     if (!rawBytes || rawBytes.length === 0) return null;
     if (isEncodedFormat(this.format)) {
-      const decoded = await decodeImageBytes2(
+      const decoded = await decodeEmbeddedImage(
         rawBytes,
         this.format,
         this.channelOrder
       );
       return decoded ?? rawBytes;
     }
-    const image = decodeRawFrame2(rawBytes, this.shape, this.channelOrder);
+    const image = decodeEmbeddedRaw(rawBytes, this.shape, this.channelOrder);
     return image ?? rawBytes;
   }
   get embeddedFormat() {
@@ -15491,75 +17854,22 @@ var Hdf5VideoBackend = class {
     this.legacy.offsets = null;
   }
 };
-async function decodeImageBytes2(bytes, format, channelOrder) {
-  if (!isBrowser5 || typeof createImageBitmap === "undefined") return null;
-  const mime = format.toLowerCase() === "png" ? "image/png" : "image/jpeg";
-  const safeBytes = new Uint8Array(bytes);
-  const blob = new Blob([safeBytes.buffer], { type: mime });
-  const bitmap = await createImageBitmap(blob);
-  const useBgr = channelOrder.toUpperCase() === "BGR";
-  if (!useBgr) {
-    return bitmap;
-  }
-  const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return bitmap;
-  ctx.drawImage(bitmap, 0, 0);
-  const imageData = ctx.getImageData(0, 0, bitmap.width, bitmap.height);
-  const data = imageData.data;
-  for (let i = 0; i < data.length; i += 4) {
-    const r = data[i];
-    const b = data[i + 2];
-    data[i] = b;
-    data[i + 2] = r;
-  }
-  return imageData;
-}
-function decodeRawFrame2(bytes, shape, channelOrder) {
-  if (!isBrowser5 || !shape) return null;
-  const [, height, width, channels] = shape;
-  if (!height || !width || !channels) return null;
-  const expectedLength = height * width * channels;
-  if (bytes.length < expectedLength) return null;
-  const rgba = new Uint8ClampedArray(width * height * 4);
-  const useBgr = channelOrder.toUpperCase() === "BGR";
-  for (let i = 0; i < width * height; i += 1) {
-    const base = i * channels;
-    const r = bytes[base + (useBgr ? 2 : 0)] ?? 0;
-    const g = bytes[base + 1] ?? 0;
-    const b = bytes[base + (useBgr ? 0 : 2)] ?? 0;
-    const a = channels === 4 ? bytes[base + 3] ?? 255 : 255;
-    const out = i * 4;
-    rgba[out] = r;
-    rgba[out + 1] = g;
-    rgba[out + 2] = b;
-    rgba[out + 3] = a;
-  }
-  return new ImageData(rgba, width, height);
-}
 
 // src/video/factory.ts
 var MEDIABUNNY_EXTENSIONS = ["webm", "mkv", "ogg", "mov", "ts"];
 var AVI_EXTENSIONS = ["avi", "wmv"];
 var UNSUPPORTED_EXTENSIONS = ["mpeg", "mpg"];
-var IMAGE_EXTENSIONS = ["png", "jpg", "jpeg", "tif", "tiff", "bmp"];
+var TIFF_EXTENSIONS = ["tif", "tiff"];
+function extensionOf(name) {
+  const path = name.split(/[?#]/)[0] ?? "";
+  const base = path.split(/[\\/]/).pop() ?? "";
+  return base.includes(".") ? base.split(".").pop()?.toLowerCase() ?? "" : "";
+}
 function isImageSource(source) {
   if (Array.isArray(source)) return true;
-  const ext = source.split("?")[0]?.split(".").pop()?.toLowerCase() ?? "";
-  return IMAGE_EXTENSIONS.includes(ext);
+  const ext = extensionOf(source);
+  return IMAGE_EXTENSIONS.includes(ext) && !TIFF_EXTENSIONS.includes(ext);
 }
-var UnsupportedVideoFormatError = class extends Error {
-  /** The offending file extension (without the leading dot), e.g. `"avi"`. */
-  extension;
-  constructor(extension) {
-    super(
-      `Unsupported video format ".${extension}". MPEG program streams cannot be decoded in the browser or desktop app. Transcode to MP4 (H.264) first, e.g. \`ffmpeg -i input.${extension} -c:v libx264 output.mp4\`.`
-    );
-    this.name = "UnsupportedVideoFormatError";
-    this.extension = extension;
-    Object.setPrototypeOf(this, new.target.prototype);
-  }
-};
 async function createVideoBackend(source, options) {
   const backend = await createConcreteVideoBackend(source, options);
   if (options?.grayscale === void 0) return backend;
@@ -15568,17 +17878,71 @@ async function createVideoBackend(source, options) {
     grayscale: options.grayscale
   });
 }
+function requestedTiffLayout(options) {
+  if (options?.tiffFormat) return options.tiffFormat;
+  return isTiffLayout(options?.format) ? options.format : void 0;
+}
+async function sniffExtension(source) {
+  const head = await source.readRange(0, Math.min(16, source.size));
+  if (isTiffBytes(head)) return "tif";
+  if (head.length >= 8 && head[4] === 102 && // "ftyp"
+  head[5] === 116 && head[6] === 121 && head[7] === 112) {
+    return "mp4";
+  }
+  if (head.length >= 4 && head[0] === 237 && head[1] === 254 && head[2] === 0 && head[3] === 0) {
+    return "seq";
+  }
+  return "";
+}
 async function createConcreteVideoBackend(source, options) {
   if (Array.isArray(source)) {
-    return ImageVideoBackend.create({
-      filename: source,
-      shape: options?.shape
-    });
+    if (source.every((s) => typeof s === "string")) {
+      return ImageVideoBackend.create({
+        filename: source,
+        shape: options?.shape,
+        displayRange: options?.displayRange
+      });
+    }
+    if (typeof Blob !== "undefined" && source.every((s) => s instanceof Blob)) {
+      return ImageVideoBackend.create({
+        files: source,
+        fileOrder: options?.fileOrder,
+        shape: options?.shape,
+        displayRange: options?.displayRange
+      });
+    }
+    throw new TypeError(
+      "An image-sequence source must be all paths (string[]) or all File/Blob objects."
+    );
+  }
+  if (isRangeSource(source)) {
+    const name = options?.filename ?? "";
+    const ext2 = extensionOf(name) || await sniffExtension(source);
+    if (TIFF_EXTENSIONS.includes(ext2)) {
+      return TiffVideoBackend.create(source, {
+        filename: name,
+        format: requestedTiffLayout(options),
+        shape: options?.shape,
+        fps: options?.fps,
+        displayRange: options?.displayRange
+      });
+    }
+    if (ext2 === "seq")
+      return SeqVideoBackend.create(source, { filename: name });
+    if (ext2 === "mp4" || ext2 === "mov" || ext2 === "m4v") {
+      return new Mp4BoxVideoBackend(source, {
+        filename: name,
+        headers: options?.headers
+      });
+    }
+    throw new UnsupportedVideoFormatError(
+      ext2 || "unknown",
+      `A RangeSource can be opened for TIFF (.tif/.tiff), MP4/MOV and .seq files; got ${name ? `"${name}"` : "a source with no filename hint"}. Pass a File/Blob or a path instead, or set options.filename.`
+    );
   }
   const isBlob = typeof Blob !== "undefined" && source instanceof Blob;
-  const filename = isBlob ? source.name ?? "" : source;
-  const normalized = filename.split("?")[0]?.toLowerCase() ?? "";
-  const ext = normalized.split(".").pop() ?? "";
+  const filename = isBlob ? options?.filename ?? source.name ?? "" : source;
+  const ext = extensionOf(filename);
   const headers = options?.headers;
   if (options?.embedded || ext === "slp" || ext === "h5" || ext === "hdf5") {
     const { file } = await openH5File(isBlob ? source : filename, {
@@ -15600,10 +17964,22 @@ async function createConcreteVideoBackend(source, options) {
   if (ext === "seq") {
     return SeqVideoBackend.create(source);
   }
+  if (TIFF_EXTENSIONS.includes(ext)) {
+    return TiffVideoBackend.create(source, {
+      filename,
+      format: requestedTiffLayout(options),
+      shape: options?.shape,
+      fps: options?.fps,
+      headers,
+      displayRange: options?.displayRange
+    });
+  }
   if (IMAGE_EXTENSIONS.includes(ext)) {
     return ImageVideoBackend.create({
       filename: [filename],
-      shape: options?.shape
+      files: isBlob ? [source] : void 0,
+      shape: options?.shape,
+      displayRange: options?.displayRange
     });
   }
   const videoUrl = !isBlob && typeof filename === "string" && isUrl(filename) ? resolveVideoUrl(filename) : filename;
@@ -15703,10 +18079,12 @@ function checkPointSpans(options) {
     return sk.nodes.length;
   };
   const isPredictedAt = (row) => Number(types?.[row] ?? 0) !== 0;
+  const skipped = (row) => skipsInstanceRow(instancesData, row);
   let mismatchCount = 0;
   let firstRow = -1;
   const mismatchedTypes = { user: 0, predicted: 0 };
   for (let row = 0; row < instanceCount; row++) {
+    if (skipped(row)) continue;
     const predicted = isPredictedAt(row);
     if (predicted && options.userInstancesOnly) continue;
     const span = Number(ends[row]) - Number(starts[row]);
@@ -15740,7 +18118,7 @@ function checkPointSpans(options) {
     const rowCount = type === "user" ? options.pointsRowCount : options.predPointsRowCount;
     const plan = planRepair(
       instanceCount,
-      (row) => isPredictedAt(row) === (type === "predicted"),
+      (row) => !skipped(row) && isPredictedAt(row) === (type === "predicted"),
       starts,
       ends,
       nodeCountAt,
@@ -15918,7 +18296,10 @@ function buildCentroidTuples(data, categories, names, sources, tracks) {
       // etc.). `anchor:*` and arbitrary sources pass through unchanged.
       source: normalizeCentroidSource(sources[i] ?? "")
     };
-    const isPred = isPredictedCol.length > i ? Number(isPredictedCol[i]) === 1 : false;
+    const isPred = (
+      // Any nonzero flag is predicted, as Python's bool().
+      isPredictedCol.length > i ? Number(isPredictedCol[i]) !== 0 : false
+    );
     let centroid;
     if (isPred) {
       const scoreVal = Number(scores[i]);
@@ -16013,7 +18394,7 @@ function buildBboxTuples(data, categories, names, sources, tracks) {
       source: sources[i] ?? ""
     };
     const scoreVal = scores.length > i ? Number(scores[i]) : Number.NaN;
-    const isPred = isPredictedCol.length > i ? Number(isPredictedCol[i]) === 1 : !Number.isNaN(scoreVal);
+    const isPred = isPredictedCol.length > i ? Number(isPredictedCol[i]) !== 0 : !Number.isNaN(scoreVal);
     let bbox;
     if (isPred) {
       bbox = new PredictedBoundingBox({
@@ -16057,6 +18438,50 @@ function markNegativeFrames(labeledFrames, rawKeys, framesData, videos) {
   }
 }
 
+// src/codecs/slp/category-catalog.ts
+function categoryCatalogSignature(categories) {
+  return categories.length ? JSON.stringify(categories.map((c) => [c.name, c.metadata])) : null;
+}
+function categoriesFromCatalog(names, metadata) {
+  const out = names.map((name) => new Category({ name }));
+  if (!metadata) return out;
+  const n = Math.min(
+    metadata.owners.length,
+    metadata.keys.length,
+    metadata.values.length
+  );
+  for (let i = 0; i < n; i += 1) {
+    const owner = out[Number(metadata.owners[i])];
+    if (owner) owner.metadata[metadata.keys[i]] = metadata.values[i];
+  }
+  return out;
+}
+function categoryCatalogForWrite(categories, used) {
+  const names = [];
+  const index = /* @__PURE__ */ new Map();
+  const metadata = {
+    owners: [],
+    keys: [],
+    values: []
+  };
+  for (const category of categories ?? []) {
+    const i = names.length;
+    names.push(category.name);
+    if (!index.has(category.name)) index.set(category.name, i);
+    for (const [key, value] of Object.entries(category.metadata ?? {})) {
+      metadata.owners.push(i);
+      metadata.keys.push(String(key));
+      metadata.values.push(String(value));
+    }
+  }
+  for (const name of used) {
+    if (!name || index.has(name)) continue;
+    index.set(name, names.length);
+    names.push(name);
+  }
+  return { names, index, metadata };
+}
+
 // src/codecs/slp/frame-count.ts
 function resolveSourceFrameCount(opts) {
   const { framesAttr, jsonFrameCount, frameNumbers } = opts;
@@ -16077,6 +18502,17 @@ function resolveSourceFrameCount(opts) {
 }
 
 // src/codecs/slp/read-streaming.ts
+var StreamingIncompleteError = class extends Error {
+  unread;
+  constructor(labelsPath, unread) {
+    super(
+      `The streaming reader does not read ${unread.join(", ")} of '${labelsPath}'; read it with readSlp or readSlpLazy instead.`
+    );
+    this.name = "StreamingIncompleteError";
+    this.unread = unread;
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+};
 async function readCentroidsStreaming(file, tracks) {
   try {
     if (!file.keys().includes("centroids")) return [];
@@ -16118,7 +18554,7 @@ async function readCentroidsStreaming(file, tracks) {
     return [];
   }
 }
-async function readBboxesStreaming(file, tracks) {
+async function readBboxesStreaming(file, tracks, metadata) {
   try {
     if (!file.keys().includes("bboxes")) return [];
     const decode = (v) => typeof v === "string" ? v : v instanceof Uint8Array ? new TextDecoder().decode(v) : String(v ?? "");
@@ -16149,7 +18585,13 @@ async function readBboxesStreaming(file, tracks) {
       const categories2 = await strCol("category");
       const names2 = await strCol("name");
       const sources2 = await strCol("source");
-      return buildBboxTuples(data2, categories2, names2, sources2, tracks);
+      const tuples = buildBboxTuples(data2, categories2, names2, sources2, tracks);
+      if (metadata) {
+        tuples.forEach(([bbox], row) => {
+          bbox.metadata = metadataRecord(metadata, row);
+        });
+      }
+      return tuples;
     }
     const data = await readStructDatasetStreaming(file, "bboxes");
     let bboxAttrs = {};
@@ -16255,6 +18697,8 @@ function attachAnnotationTuples(tuples, opts) {
   }
 }
 async function readSlpStreaming(source, options) {
+  checkFormat3Option(options?.format3);
+  checkLegacyPointsOptions(options);
   if (!isStreamingSupported()) {
     throw new Error(
       "Streaming HDF5 requires Web Worker support (browser environment)"
@@ -16280,7 +18724,13 @@ async function readSlpStreaming(source, options) {
       options?.lazy ?? false,
       lazyVideoMetadata,
       options?.userInstancesOnly ?? false,
-      options?.repairPointSpans ?? false
+      options?.repairPointSpans ?? false,
+      options?.format3,
+      options?.failIfIncomplete ?? false,
+      {
+        cleanLegacyPoints: options?.cleanLegacyPoints,
+        legacyHidden: options?.legacyHidden
+      }
     );
   } catch (e) {
     await file.close().catch(() => {
@@ -16292,7 +18742,9 @@ async function readSlpStreaming(source, options) {
   }
   return labels;
 }
-async function readFromStreamingFile(file, url, filenameHint, openVideos = false, onProgress, rawSessions = false, lazy = false, lazyVideoMetadata = false, userInstancesOnly = false, repairPointSpans = false) {
+async function readFromStreamingFile(file, url, filenameHint, openVideos = false, onProgress, rawSessions = false, lazy = false, lazyVideoMetadata = false, userInstancesOnly = false, repairPointSpans = false, format3Choice, failIfIncomplete = false, legacyPoints) {
+  checkFormat3Option(format3Choice);
+  const legacy = checkLegacyPointsOptions(legacyPoints);
   if (lazy && userInstancesOnly) {
     throw new Error(
       "readSlpStreaming: userInstancesOnly can't be combined with lazy"
@@ -16339,6 +18791,17 @@ async function readFromStreamingFile(file, url, filenameHint, openVideos = false
     labelsPath
   );
   const skeletons = parseSkeletons(metadataJson);
+  if (userInstancesOnly && format3Choice !== "view" && format3Choice !== "ask" && isFormat3(formatId)) {
+    throw new Error(
+      `readSlpStreaming: '${labelsPath}' is in SLP format 3.0; userInstancesOnly drops its predicted instances and sessions, so it can only be opened with format3: "view" (or without the filter).`
+    );
+  }
+  if (failIfIncomplete && isFormat3(formatId)) {
+    const unread = await unreadByStreaming(file, file.keys());
+    if (unread.length > 0) {
+      throw new StreamingIncompleteError(labelsPath, unread);
+    }
+  }
   report(1);
   const tracks = await readTracksStreaming(file);
   report(2);
@@ -16355,15 +18818,27 @@ async function readFromStreamingFile(file, url, filenameHint, openVideos = false
   report(3);
   const suggestions = await readSuggestionsStreaming(file, videos);
   report(4);
-  const framesData = await readStructDatasetStreaming(file, "frames");
+  const readTable = (table) => readPoseTableStreaming(file, table, formatId, labelsPath);
+  const framesData = await readTable("frames");
   report(5);
-  const instancesData = await readStructDatasetStreaming(file, "instances");
+  const instancesData = await readTable("instances");
   report(6);
-  const pointsData = await readStructDatasetStreaming(file, "points");
-  const predPointsData = userInstancesOnly ? {} : await readStructDatasetStreaming(file, "pred_points");
-  const negativeFrames = negativeFrameKeys(
+  const pointsData = cleanLegacyPointTable(await readTable("points"), legacy);
+  const predPointsData = userInstancesOnly ? {} : cleanLegacyPointTable(await readTable("pred_points"), legacy);
+  const predPointFlags = userInstancesOnly && formatId >= 3 ? await readPointFlagsStreaming(file, "pred_points") : null;
+  const negativeFrames = framesData.is_negative ? negativeFrameKeysFromFrames(framesData) : negativeFrameKeys(
     await readStructDatasetStreaming(file, "negative_frames")
   );
+  const format3 = await readFormat3Streaming(file, labelsPath, formatId, {
+    framesData,
+    instancesData,
+    pointsData,
+    predPointsData: userInstancesOnly ? null : predPointsData,
+    predPointFlags,
+    nVideos: videos.length,
+    choice: format3Choice,
+    provenanceInMetadata: !!metadataJson && "provenance" in metadataJson
+  });
   checkPointSpans({
     framesData,
     instancesData,
@@ -16385,9 +18860,13 @@ async function readFromStreamingFile(file, url, filenameHint, openVideos = false
     tracks,
     videos,
     formatId,
-    negativeFrames
+    negativeFrames,
+    instanceMetadata: format3?.instanceMetadata,
+    frameMetadata: format3?.frameMetadata,
+    sourceFormat: format3?.sourceFormat
   }) : void 0;
   const instanceRows = /* @__PURE__ */ new Map();
+  const rowsByMap = userInstancesOnly || hasSkippedInstanceRows(instancesData);
   const labeledFrames = lazyStore ? void 0 : buildLabeledFrames({
     framesData,
     instancesData,
@@ -16398,21 +18877,24 @@ async function readFromStreamingFile(file, url, filenameHint, openVideos = false
     videos,
     formatId,
     userInstancesOnly,
-    instanceRows
+    instanceRows,
+    instanceMetadata: format3?.instanceMetadata,
+    frameMetadata: format3?.frameMetadata
   });
   if (labeledFrames) {
     markNegativeFrames(labeledFrames, negativeFrames, framesData, videos);
   }
   report(8);
   const identities = await readIdentitiesStreaming(file);
+  const categories = await readCategoriesStreaming(file);
   if (labeledFrames || lazyStore) {
-    const { links, embs, catLinks, catEmbs, categoryCatalog } = await readStreamingInstanceIdentity(file);
+    const { links, embs, catLinks, catEmbs, categoryCatalog } = await readStreamingInstanceIdentity(file, labelsPath);
     if (links.size || embs.size || catLinks.size || catEmbs.size) {
       if (labeledFrames) {
         const allInstances = instanceRowLookup(
           labeledFrames,
           instanceRows,
-          userInstancesOnly
+          rowsByMap
         );
         for (const [ownerId, [idx, score]] of links) {
           const inst = allInstances(ownerId);
@@ -16431,6 +18913,10 @@ async function readFromStreamingFile(file, url, filenameHint, openVideos = false
             inst.category = categoryCatalog[idx];
             inst.categoryScore = score;
           }
+        }
+        for (const ownerId of [...links.keys(), ...catLinks.keys()]) {
+          const inst = allInstances(ownerId);
+          if (inst) recordLinks(inst, ownerId);
         }
         for (const [ownerId, emb] of catEmbs) {
           const inst = allInstances(ownerId);
@@ -16452,17 +18938,29 @@ async function readFromStreamingFile(file, url, filenameHint, openVideos = false
     lazyStore,
     videos,
     instanceRows,
-    userInstancesOnly
+    userInstancesOnly: rowsByMap
   };
-  attachAnnotationTuples(await readCentroidsStreaming(file, tracks), {
-    ...attachCommon,
-    frameList: (lf) => lf.centroids,
-    setLazy: (store, byFrame, undistributed) => {
-      store._centroidByFrame = byFrame;
-      store._undistributedCentroids = undistributed;
+  const markTuples = (tuples) => {
+    for (const [ann] of tuples) markSource(ann, format3?.sourceFormat);
+    return tuples;
+  };
+  attachAnnotationTuples(
+    markTuples(await readCentroidsStreaming(file, tracks)),
+    {
+      ...attachCommon,
+      frameList: (lf) => lf.centroids,
+      setLazy: (store, byFrame, undistributed) => {
+        store._centroidByFrame = byFrame;
+        store._undistributedCentroids = undistributed;
+      }
     }
-  });
-  attachAnnotationTuples(await readBboxesStreaming(file, tracks), {
+  );
+  const bboxTuples = await readBboxesStreaming(
+    file,
+    tracks,
+    format3?.bboxMetadata
+  );
+  attachAnnotationTuples(markTuples(bboxTuples), {
     ...attachCommon,
     frameList: (lf) => lf.bboxes,
     setLazy: (store, byFrame, undistributed) => {
@@ -16476,8 +18974,11 @@ async function readFromStreamingFile(file, url, filenameHint, openVideos = false
     videos,
     skeletons,
     identities,
-    rawSessions
+    rawSessions,
+    labelsPath,
+    file.keys().includes("frames") ? columnLength(framesData) : null
   );
+  const previewFrames = await readPreviewStreaming(file, videos);
   onProgress?.(total, total, "Finalizing");
   const labels = new Labels({
     ...labeledFrames ? { labeledFrames } : {},
@@ -16487,11 +18988,92 @@ async function readFromStreamingFile(file, url, filenameHint, openVideos = false
     suggestions,
     sessions,
     identities,
-    provenance: metadataJson?.provenance ?? {}
+    categories,
+    provenance: metadataJson?.provenance ?? {},
+    previewFrames
   });
+  labels._loadedCategories = categoryCatalogSignature(labels.categories);
+  labels._linkedRows = linkedRowsOf(
+    labels.labeledFrames.flatMap((f) => f.instances)
+  );
+  labels.sourceFormat = format3?.sourceFormat ?? null;
+  labels._rawLegacyPoints = loadedRawLegacyPoints(formatId, legacy);
+  labels._sourceFormatId = formatId;
+  if (format3) {
+    const carried = [
+      ...POSE_TABLES,
+      "bboxes",
+      "identity/links",
+      "categories/links",
+      "session_data/frame_groups",
+      "session_data/instance_groups",
+      "session_data/instance_group_members"
+    ];
+    const unknown = await readUnknownColumnsStreaming(file, carried);
+    const column = async (p) => Array.from(
+      (await file.getDatasetValue(p)).value ?? [],
+      Number
+    );
+    const links = {
+      bboxes: bboxTuples.map((t) => t[0]),
+      identityLinks: await linkKeysStreaming(file, "identity/links"),
+      categoryLinks: await linkKeysStreaming(file, "categories/links"),
+      sessions: await isGroupStreaming(file, "session_data/frame_groups") ? sessionCarryOwners(sessions, {
+        nFrameGroups: (await column("session_data/frame_groups/frame_idx")).length,
+        memberStart: await column(
+          "session_data/instance_groups/member_start"
+        ),
+        memberEnd: await column("session_data/instance_groups/member_end"),
+        camera: await column("session_data/instance_group_members/camera")
+      }) : void 0
+    };
+    if (lazyStore) {
+      const pose = {};
+      for (const table of POSE_TABLES) {
+        if (unknown[table]) pose[table] = unknown[table];
+      }
+      lazyStore.unknownColumns = Object.keys(pose).length > 0 ? pose : null;
+      lazyStore.annotationCarry = buildColumnCarry(
+        unknown,
+        links,
+        carried.slice(POSE_TABLES.length)
+      );
+    } else if (labeledFrames) {
+      const nFrameRows = columnLength(framesData);
+      const nInstanceRows = (instancesData.instance_type ?? []).length;
+      labels._carriedColumns = buildColumnCarry(
+        unknown,
+        {
+          frames: labeledFrames.length === nFrameRows ? labeledFrames.slice() : void 0,
+          instances: Array.from(
+            { length: nInstanceRows },
+            (_, row) => instanceRows.get(row)
+          ),
+          instanceRows: {
+            type: instancesData.instance_type ?? [],
+            start: instancesData.point_id_start ?? [],
+            end: instancesData.point_id_end ?? []
+          },
+          nPoints: columnLength(pointsData),
+          nPredPoints: columnLength(predPointsData),
+          pointsOf: (inst) => inst._xy,
+          ...links
+        },
+        carried
+      );
+    }
+  }
+  markSessionSource(sessions, format3?.sourceFormat);
+  if (labeledFrames) {
+    for (const frame of labeledFrames) {
+      markFrameSource(frame, format3?.sourceFormat);
+    }
+  }
   if (lazyStore) {
     labels._lazyFrameList = new LazyFrameList(lazyStore);
     labels._lazyDataStore = lazyStore;
+    lazyStore.sourceSessionCount = sessions.length;
+    lazyStore.rawLegacyPoints = loadedRawLegacyPoints(formatId, legacy);
   }
   injectSessionFrameResolver(labels);
   return labels;
@@ -16741,8 +19323,8 @@ async function readFrameNumbersStreaming(file, datasetPath) {
   try {
     const groupPath = datasetPath.endsWith("/video") ? datasetPath.slice(0, -6) : datasetPath;
     const frameNumbersPath = `${groupPath}/frame_numbers`;
-    const groupKeys = await file.getKeys(groupPath);
-    if (!groupKeys.includes("frame_numbers")) {
+    const groupKeys2 = await file.getKeys(groupPath);
+    if (!groupKeys2.includes("frame_numbers")) {
       return [];
     }
     const data = await file.getDatasetValue(frameNumbersPath);
@@ -16761,8 +19343,8 @@ async function readFrameNumbersStreaming(file, datasetPath) {
 async function readFrameSizesStreaming(file, datasetPath) {
   try {
     const groupPath = datasetPath.endsWith("/video") ? datasetPath.slice(0, -6) : datasetPath;
-    const groupKeys = await file.getKeys(groupPath);
-    if (!groupKeys.includes("frame_sizes")) {
+    const groupKeys2 = await file.getKeys(groupPath);
+    if (!groupKeys2.includes("frame_sizes")) {
       return void 0;
     }
     const data = await file.getDatasetValue(`${groupPath}/frame_sizes`);
@@ -16783,8 +19365,8 @@ async function findVideoDatasetStreaming(file, videoIndex) {
     const explicitPath = `video${videoIndex}/video`;
     const explicitGroupPath = `video${videoIndex}`;
     try {
-      const groupKeys = await file.getKeys(explicitGroupPath);
-      if (groupKeys.includes("video")) {
+      const groupKeys2 = await file.getKeys(explicitGroupPath);
+      if (groupKeys2.includes("video")) {
         return explicitPath;
       }
     } catch {
@@ -16793,8 +19375,8 @@ async function findVideoDatasetStreaming(file, videoIndex) {
     for (const key of rootKeys) {
       if (key.startsWith("video")) {
         try {
-          const groupKeys = await file.getKeys(key);
-          if (groupKeys.includes("video")) {
+          const groupKeys2 = await file.getKeys(key);
+          if (groupKeys2.includes("video")) {
             const candidatePath = `${key}/video`;
             if (videoIndex === 0) {
               return candidatePath;
@@ -16887,18 +19469,46 @@ async function readIdentitiesStreaming(file) {
     return [];
   }
 }
-async function readStreamingInstanceIdentity(file) {
+async function readCategoriesStreaming(file) {
+  if (!file.keys().includes("categories")) return [];
+  const children = await file.getKeys("categories");
+  if (!children.includes("name")) return [];
+  const text = async (path) => normalizeDatasetArray((await file.getDatasetValue(path)).value).map(
+    // A numeric dataset reads as its values' text, as Python's str().
+    (v) => decodeEntryText(v) ?? String(v ?? "")
+  );
+  const names = await text("categories/name");
+  if (!children.includes("meta_owner")) return categoriesFromCatalog(names);
+  return categoriesFromCatalog(names, {
+    owners: normalizeDatasetArray(
+      (await file.getDatasetValue("categories/meta_owner")).value
+    ).map(Number),
+    keys: await text("categories/meta_key"),
+    values: await text("categories/meta_val")
+  });
+}
+async function readStreamingInstanceIdentity(file, labelsPath) {
   const rootKeys = file.keys();
   const readOwnerInstanceLinks = async (group, idxField, scoreField) => {
     const out = /* @__PURE__ */ new Map();
     try {
       if (!rootKeys.includes(group)) return out;
-      if (!(await file.getKeys(group)).includes("links")) return out;
-      const cols = await readStructDatasetStreaming(
-        file,
-        `${group}/links`,
-        true
-      );
+      const children = await file.getKeys(group);
+      if (!children.includes("links")) return out;
+      const table = `${group}/links`;
+      let cols = await readColumnTableStreaming(file, table, labelsPath);
+      if (cols) {
+        reportTableProblems(
+          labelsPath,
+          linkProblems(
+            table,
+            cols,
+            await datasetLengthStreaming(file, group, "name")
+          )
+        );
+      } else {
+        cols = await readStructDatasetStreaming(file, table, true);
+      }
       const ot = cols.owner_type ?? [];
       const oid = cols.owner_id ?? [];
       const idx = cols[idxField] ?? [];
@@ -16911,7 +19521,8 @@ async function readStreamingInstanceIdentity(file) {
           Number.isNaN(score) ? null : score
         ]);
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof SlpFormatError) throw err;
     }
     return out;
   };
@@ -16970,14 +19581,18 @@ async function readStreamingInstanceIdentity(file) {
     categoryCatalog
   };
 }
-async function readSessionsStreaming(file, videos, skeletons, identities, captureRaw = false) {
+async function readSessionsStreaming(file, videos, skeletons, identities, captureRaw = false, labelsPath = "slp-data.slp", nFrames = null) {
   try {
     const keys = file.keys();
     if (!keys.includes("sessions_json")) return [];
     const data = await file.getDatasetValue("sessions_json");
     const values = normalizeDatasetArray(data.value);
     if (values.length === 0) return [];
-    const sessionData = await readSessionDataStreaming(file);
+    const sessionData = await readSessionDataStreaming(
+      file,
+      labelsPath,
+      nFrames
+    );
     const sessions = [];
     for (const entry of values) {
       let parsed;
@@ -17009,7 +19624,7 @@ async function readSessionsStreaming(file, videos, skeletons, identities, captur
       cameraGroup.metadata = calibration.metadata ?? {};
       const session = new RecordingSession({
         cameraGroup,
-        metadata: parsed.metadata ?? {}
+        metadata: sessionMetadataFromJson(parsed)
       });
       if (captureRaw) session.rawJson = structuredClone(parsed);
       const map = parsed.camcorder_to_video_idx_map ?? {};
@@ -17160,16 +19775,27 @@ async function readSessionsStreaming(file, videos, skeletons, identities, captur
     throw new Error(`Failed to read sessions_json: ${String(err)}`);
   }
 }
-async function readSessionDataStreaming(file) {
+async function readSessionDataStreaming(file, labelsPath, nFrames) {
   if (!file.keys().includes("session_data")) return null;
   const children = new Set(await file.getKeys("session_data"));
+  const names = [
+    "frame_groups",
+    "instance_groups",
+    "instance_group_members"
+  ];
+  let columnar = false;
+  for (const name of names) {
+    if (children.has(name) && !await isDatasetStreaming(file, `session_data/${name}`)) {
+      columnar = true;
+    }
+  }
   const struct = async (name) => {
+    const table = `session_data/${name}`;
+    if (columnar) {
+      return await readColumnTableStreaming(file, table, labelsPath) ?? emptyColumnTable(table);
+    }
     if (!children.has(name)) return null;
-    const cols = await readStructDatasetStreaming(
-      file,
-      `session_data/${name}`,
-      true
-    );
+    const cols = await readStructDatasetStreaming(file, table, true);
     return Object.keys(cols).length ? cols : null;
   };
   const frameGroups = await struct("frame_groups");
@@ -17187,15 +19813,362 @@ async function readSessionDataStreaming(file) {
     const d = await file.getDatasetValue(`session_data/${name}`);
     return normalizeDatasetArray(d.value);
   };
+  const points3d = await matrix("points_3d", 3);
+  const predPoints3d = await matrix("pred_points_3d", 4);
+  if (columnar) {
+    const rows = (m) => m && m.ncols > 0 ? Math.floor(m.flat.length / m.ncols) : 0;
+    reportTableProblems(
+      labelsPath,
+      sessionProblems({
+        frameGroups,
+        instanceGroups,
+        members,
+        nPoints3d: rows(points3d),
+        nPredPoints3d: rows(predPoints3d),
+        nIdentities: file.keys().includes("identity") ? await datasetLengthStreaming(file, "identity", "name") ?? 0 : 0,
+        nFrames
+      })
+    );
+  }
   return {
     frameGroups,
     instanceGroups,
     members,
-    points3d: await matrix("points_3d", 3),
-    predPoints3d: await matrix("pred_points_3d", 4),
+    points3d,
+    predPoints3d,
     frameGroupMeta: await meta("frame_group_meta"),
     instanceGroupMeta: await meta("instance_group_meta")
   };
+}
+async function childKeys(file, path) {
+  try {
+    return await file.getKeys(path);
+  } catch {
+    return [];
+  }
+}
+async function isGroupStreaming(file, path) {
+  const parts = path.split("/");
+  let parent = "";
+  for (const part of parts) {
+    const children = parent ? await childKeys(file, parent) : file.keys();
+    if (!children.includes(part)) return false;
+    parent = parent ? `${parent}/${part}` : part;
+    if (await isDatasetStreaming(file, parent)) return false;
+  }
+  return true;
+}
+async function readColumnTableStreaming(file, table, labelsPath) {
+  if (!await isGroupStreaming(file, table)) return null;
+  const columns = {};
+  const unknownLengths = {};
+  for (const name of await membersStreaming(file, table, "Dataset")) {
+    if (isKnownTableColumn(table, name)) {
+      columns[name] = normalizeDatasetArray(
+        (await file.getDatasetValue(`${table}/${name}`)).value
+      );
+    } else if (name !== TABLE_SPECS[table].buffer) {
+      const shape = (await file.getDatasetMeta(`${table}/${name}`)).shape;
+      if (shape?.length) unknownLengths[name] = shape[0];
+    }
+  }
+  return tableFromColumns(table, columns, labelsPath, unknownLengths);
+}
+function emptyColumnTable(table) {
+  return tableFromColumns(
+    table,
+    Object.fromEntries(TABLE_SPECS[table].numbers.map((c) => [c, []])),
+    ""
+  );
+}
+async function datasetLengthStreaming(file, group, name) {
+  if (!(await childKeys(file, group)).includes(name)) return null;
+  const meta = await file.getDatasetMeta(`${group}/${name}`);
+  return meta?.shape?.[0] ?? 0;
+}
+async function readPoseTableStreaming(file, table, formatId, labelsPath) {
+  const present = file.keys().includes(table);
+  const isGroup4 = present && !await isDatasetStreaming(file, table);
+  if (!isGroup4) {
+    if (formatId >= 3 && !present) return {};
+    return readStructDatasetStreaming(file, table);
+  }
+  const columns = {};
+  for (const name of await childKeys(file, table)) {
+    if (!isKnownPoseColumn(table, name)) continue;
+    const data = await file.getDatasetValue(`${table}/${name}`);
+    columns[name] = data.value;
+  }
+  return poseTableFromColumns(table, columns, labelsPath);
+}
+async function readPointFlagsStreaming(file, table) {
+  if (!file.keys().includes(table)) return null;
+  const names = await childKeys(file, table);
+  if (!names.includes("labeled")) return null;
+  const flags = {};
+  for (const name of ["labeled", "visible"]) {
+    if (names.includes(name)) {
+      flags[name] = normalizeDatasetArray(
+        (await file.getDatasetValue(`${table}/${name}`)).value
+      );
+    }
+  }
+  return flags;
+}
+async function isDatasetStreaming(file, path) {
+  try {
+    const meta = await file.getDatasetMeta(path);
+    return Array.isArray(meta?.shape);
+  } catch {
+    return false;
+  }
+}
+async function readUnknownColumnsStreaming(file, tables) {
+  const out = {};
+  for (const table of tables) {
+    if (!await isGroupStreaming(file, table)) continue;
+    for (const name of await membersStreaming(file, table, "Dataset")) {
+      if (!isUnknownColumn(table, name)) continue;
+      const path = `${table}/${name}`;
+      const meta = await file.getDatasetMeta(path);
+      const info = {
+        ...meta.metadata ?? {},
+        shape: meta.shape ?? null
+      };
+      if (!isCarriable(info)) continue;
+      const column = carriedColumn(
+        info,
+        (await file.getDatasetValue(path)).value
+      );
+      if (column) {
+        out[table] ??= {};
+        out[table][name] = column;
+      }
+    }
+  }
+  return out;
+}
+async function uncarriedMembersStreaming(file, metadata) {
+  const out = [];
+  for (const table of [
+    ...POSE_TABLES,
+    "bboxes",
+    "identity/links",
+    "categories/links",
+    "session_data/frame_groups",
+    "session_data/instance_groups",
+    "session_data/instance_group_members"
+  ]) {
+    if (!await isGroupStreaming(file, table)) continue;
+    const members = [];
+    for (const name of await childKeys(file, table)) {
+      const path = `${table}/${name}`;
+      if (!await isDatasetStreaming(file, path)) {
+        members.push({ name, group: true });
+        continue;
+      }
+      const meta = await file.getDatasetMeta(path);
+      members.push({
+        name,
+        group: false,
+        info: {
+          ...meta.metadata ?? {},
+          shape: meta.shape ?? null
+        }
+      });
+    }
+    out.push(...unreadTableMembers(table, members));
+  }
+  for (const table of METADATA_TABLES) {
+    const base = `${table}/${METADATA_SUBGROUP}`;
+    if (!await isGroupStreaming(file, base)) continue;
+    out.push(
+      ...unreadMetadataMembers(
+        table,
+        await childKeys(file, base),
+        metadataKeys(metadata[table])
+      )
+    );
+  }
+  return out;
+}
+async function linkKeysStreaming(file, table) {
+  if (!await isGroupStreaming(file, table)) return void 0;
+  const index = table === "identity/links" ? "identity_idx" : "category_idx";
+  const read = async (name) => (await file.getDatasetValue(`${table}/${name}`)).value ?? [];
+  const type = await read("owner_type");
+  const owner = await read("owner_id");
+  const idx = await read(index);
+  return Array.from({ length: type.length }, (_, i) => [
+    Number(type[i]),
+    Number(owner[i]),
+    Number(idx[i])
+  ]);
+}
+async function membersStreaming(file, path, type) {
+  const out = [];
+  for (const name of await childKeys(file, path)) {
+    if (await isDatasetStreaming(file, `${path}/${name}`) === (type === "Dataset")) {
+      out.push(name);
+    }
+  }
+  return out;
+}
+async function readMetadataColumnsStreaming(file, table, rows, labelsPath) {
+  const base = `${table}/${METADATA_SUBGROUP}`;
+  const columns = {};
+  for (const key of await membersStreaming(file, base, "Group")) {
+    const datasets = await membersStreaming(file, `${base}/${key}`, "Dataset");
+    if (!datasets.includes("values")) continue;
+    const meta = await file.getDatasetMeta(`${base}/${key}/values`);
+    const md = meta.metadata;
+    const kindAttr = md?.type === 0 ? await file.getAttrs(`${base}/${key}/values`).then((attrs) => attrs.kind ?? null).catch(() => null) : void 0;
+    const kind = metadataKindFromH5(md, kindAttr);
+    if (kind === null) continue;
+    const values = (await file.getDatasetValue(`${base}/${key}/values`)).value;
+    const present = datasets.includes("present") ? (await file.getDatasetValue(`${base}/${key}/present`)).value : null;
+    const column = metadataColumn(kind, values, present);
+    if (column) columns[key] = column;
+  }
+  checkMetadataColumns(table, columns, rows, labelsPath);
+  return Object.keys(columns).length > 0 ? columns : null;
+}
+async function readFormat3Streaming(file, labelsPath, formatId, tables) {
+  if (!isFormat3(formatId)) return null;
+  const { framesData, instancesData, pointsData, predPointsData } = tables;
+  if (isColumnarTable(framesData) && isColumnarTable(instancesData)) {
+    checkPoseTables({
+      frames: framesData,
+      instances: instancesData,
+      nPoints: columnLength(pointsData),
+      nPredPoints: predPointsData ? columnLength(predPointsData) : null,
+      nVideos: tables.nVideos,
+      labelsPath
+    });
+  }
+  const instanceMetadata = await readMetadataColumnsStreaming(
+    file,
+    "instances",
+    (instancesData.instance_type ?? []).length,
+    labelsPath
+  );
+  const frameMetadata = await readMetadataColumnsStreaming(
+    file,
+    "frames",
+    (framesData.frame_idx ?? []).length,
+    labelsPath
+  );
+  const root = file.keys();
+  const bboxColumns = root.includes("bboxes") ? await membersStreaming(file, "bboxes", "Dataset") : [];
+  const bboxMetadata = bboxColumns.includes("x1") ? await readMetadataColumnsStreaming(
+    file,
+    "bboxes",
+    (await file.getDatasetMeta("bboxes/x1")).shape?.[0] ?? 0,
+    labelsPath
+  ) : null;
+  const unknown = [];
+  for (const table of [
+    "frames",
+    "instances",
+    "points",
+    "pred_points"
+  ]) {
+    if (!root.includes(table)) continue;
+    unknown.push(
+      ...unknownColumns(table, await membersStreaming(file, table, "Dataset"))
+    );
+  }
+  unknown.push(...unknownColumns("bboxes", bboxColumns));
+  const unreadGroups = [];
+  for (const table of FORMAT3_TABLES) {
+    if (!await isGroupStreaming(file, table)) continue;
+    unknown.push(
+      ...unknownTableColumns(
+        table,
+        await membersStreaming(file, table, "Dataset")
+      )
+    );
+    unreadGroups.push(
+      ...unknownTableGroups(
+        table,
+        await membersStreaming(file, table, "Group")
+      )
+    );
+  }
+  const groups = {};
+  for (const group of PARTLY_READ_GROUPS) {
+    if (root.includes(group)) groups[group] = await childKeys(file, group);
+  }
+  const summary = buildFormat3Summary({
+    formatId,
+    unreadTables: [
+      ...unreadMembers({
+        root,
+        groups,
+        provenanceInMetadata: tables.provenanceInMetadata ?? false
+      }),
+      ...await unreadByStreaming(file, root),
+      ...unreadGroups,
+      ...await uncarriedMembersStreaming(file, {
+        instances: instanceMetadata,
+        frames: frameMetadata,
+        bboxes: bboxMetadata
+      })
+    ],
+    unlabeledUserPoints: countUnlabeledPoints(pointsData),
+    unlabeledPredictedPoints: countUnlabeledPoints(
+      predPointsData ?? tables.predPointFlags ?? void 0
+    ),
+    metadataKeys: {
+      instances: metadataKeys(instanceMetadata),
+      frames: metadataKeys(frameMetadata),
+      bboxes: metadataKeys(bboxMetadata)
+    },
+    unknownColumns: unknown
+  });
+  return {
+    sourceFormat: chooseFormat3Access(labelsPath, summary, tables.choice, {
+      instances: metadataKindsOf(instanceMetadata),
+      frames: metadataKindsOf(frameMetadata),
+      bboxes: metadataKindsOf(bboxMetadata)
+    }),
+    instanceMetadata,
+    frameMetadata,
+    bboxMetadata
+  };
+}
+async function ownerTypesStreaming(file, path, column) {
+  const group = await isGroupStreaming(file, path);
+  if (group) {
+    if (!(await childKeys(file, path)).includes(column)) return [];
+    const value = (await file.getDatasetValue(`${path}/${column}`)).value;
+    return normalizeDatasetArray(value).map(Number);
+  }
+  const cols = await readStructDatasetStreaming(file, path, true);
+  return Array.from(cols[column] ?? [], Number);
+}
+async function unreadByStreaming(file, root) {
+  const owners = {};
+  for (const group of ["identity", "categories"]) {
+    if (!root.includes(group)) continue;
+    if (!(await childKeys(file, group)).includes("links")) continue;
+    owners[`${group}/links`] = await ownerTypesStreaming(
+      file,
+      `${group}/links`,
+      "owner_type"
+    );
+  }
+  if (root.includes("embeddings")) {
+    const children = await childKeys(file, "embeddings");
+    const types = [];
+    for (const column of ["owner_type", "category_owner_type"]) {
+      if (!children.includes(column)) continue;
+      const value = (await file.getDatasetValue(`embeddings/${column}`)).value;
+      types.push(...normalizeDatasetArray(value).map(Number));
+    }
+    owners.embeddings = types;
+  }
+  return streamingUnreadMembers({ root, owners });
 }
 async function readStructDatasetStreaming(file, path, assumePresent = false) {
   try {
@@ -17319,7 +20292,9 @@ function buildLabeledFrames(options) {
     tracks,
     videos,
     formatId,
-    userInstancesOnly = false
+    userInstancesOnly = false,
+    instanceMetadata,
+    frameMetadata
   } = options;
   const frameIds = framesData.frame_id ?? [];
   const videoIdToIndex = buildVideoIdMap(framesData, videos);
@@ -17345,6 +20320,7 @@ function buildLabeledFrames(options) {
         instancesData.instance_type?.[instIdx] ?? 0
       );
       if (userInstancesOnly && instanceType !== 0) continue;
+      if (skipsInstanceRow(instancesData, instIdx)) continue;
       const skeletonId = Number(
         instancesData.skeleton?.[instIdx] ?? 0
       );
@@ -17359,12 +20335,13 @@ function buildLabeledFrames(options) {
       );
       const score = Number(instancesData.score?.[instIdx] ?? 0);
       const rawTrackingScore = formatId < 1.2 ? 0 : Number(instancesData.tracking_score?.[instIdx] ?? 0);
-      const trackingScore = Number.isNaN(rawTrackingScore) ? 0 : rawTrackingScore;
+      const trackingScore = Number.isNaN(rawTrackingScore) && formatId < 3 ? 0 : rawTrackingScore;
       const fromPredicted = Number(
         instancesData.from_predicted?.[instIdx] ?? -1
       );
       const skeleton = skeletons[skeletonId] ?? skeletons[0] ?? new Skeleton({ nodes: [] });
       const track = trackId >= 0 ? tracks[trackId] : null;
+      const metadata = metadataRecord(instanceMetadata, instIdx);
       let instance;
       if (instanceType === 0) {
         instance = Instance._fromColumns({
@@ -17373,7 +20350,8 @@ function buildLabeledFrames(options) {
           end: pointEnd,
           skeleton,
           track,
-          trackingScore
+          trackingScore,
+          metadata
         });
         if (formatId < 1.1) {
           instance.points.forEach((point) => {
@@ -17391,7 +20369,8 @@ function buildLabeledFrames(options) {
           skeleton,
           track,
           score,
-          trackingScore
+          trackingScore,
+          metadata
         });
         if (formatId < 1.1) {
           instance.points.forEach((point) => {
@@ -17400,11 +20379,21 @@ function buildLabeledFrames(options) {
         }
       }
       instanceById.set(instIdx, instance);
+      if (Number.isNaN(rawTrackingScore) && formatId < 3) {
+        markNanTrackingScore(instance);
+      }
       instances.push(instance);
     }
     if (userInstancesOnly && instEnd > instStart && instances.length === 0)
       continue;
-    frames.push(new LabeledFrame({ video, frameIdx: frameIndex, instances }));
+    frames.push(
+      new LabeledFrame({
+        video,
+        frameIdx: frameIndex,
+        instances,
+        metadata: metadataRecord(frameMetadata, frameIdx)
+      })
+    );
   }
   for (const [instanceId, fromPredictedId] of fromPredictedPairs) {
     const instance = instanceById.get(instanceId);
@@ -17416,8 +20405,438 @@ function buildLabeledFrames(options) {
   return frames;
 }
 
+// src/codecs/slp/slp-version.ts
+var V3_DEFAULTS_ENV = "SLEAP_IO_V3_DEFAULTS";
+var TRUE_VALUES = ["1", "true", "yes", "on"];
+var v3Defaults = null;
+function setV3Defaults(enabled) {
+  if (enabled !== null && typeof enabled !== "boolean") {
+    throw new TypeError(
+      `enabled must be true, false or null, got ${JSON.stringify(enabled)}.`
+    );
+  }
+  v3Defaults = enabled;
+}
+function getV3Defaults() {
+  if (v3Defaults !== null) return v3Defaults;
+  const env = typeof process !== "undefined" ? process.env : void 0;
+  const value = env?.[V3_DEFAULTS_ENV];
+  return typeof value === "string" && TRUE_VALUES.includes(value.trim().toLowerCase());
+}
+function checkSlpVersion(value) {
+  if (value === void 0) return "auto";
+  if (value !== "auto" && value !== "v2" && value !== "v3") {
+    throw new TypeError(
+      `slpVersion must be "auto", "v2" or "v3", got ${JSON.stringify(value)}.`
+    );
+  }
+  return value;
+}
+function checkSlpLayout(value) {
+  if (value !== "v2" && value !== "v3") {
+    throw new TypeError(
+      `layout must be "v2" or "v3", got ${JSON.stringify(value)}.`
+    );
+  }
+  return value;
+}
+var SLP_FORMAT3_ID = 3;
+
+// src/codecs/slp/embed-format.ts
+var EMBED_IMAGE_FORMATS = ["png", "jpg"];
+function checkEmbedImageFormat(imageFormat, imageQuality) {
+  let format = null;
+  if (imageFormat != null) {
+    format = String(imageFormat).toLowerCase();
+    if (format === "jpeg") format = "jpg";
+    if (format === "hdf5") {
+      throw new Error(
+        'imageFormat "hdf5" (raw pixel arrays) is not supported by sleap-io.js; use "png" or "jpg".'
+      );
+    }
+    if (!EMBED_IMAGE_FORMATS.includes(format)) {
+      throw new Error(
+        `imageFormat must be "png", "jpg" ("jpeg") or undefined, got ${JSON.stringify(imageFormat)}.`
+      );
+    }
+  }
+  if (imageQuality != null) {
+    const bounds = format === "jpg" ? [0, 100] : format === "png" ? [0, 9] : null;
+    if (bounds === null) {
+      throw new Error(
+        'imageQuality needs imageFormat "jpg" (quality 0-100) or "png" (compression level 0-9).'
+      );
+    }
+    const q = Number(imageQuality);
+    if (!Number.isFinite(q) || Math.trunc(q) < bounds[0] || Math.trunc(q) > bounds[1]) {
+      throw new Error(
+        `imageQuality for imageFormat "${format}" must be in [${bounds[0]}, ${bounds[1]}], got ${imageQuality}.`
+      );
+    }
+  }
+  return format;
+}
+function embedQuality(imageQuality) {
+  return imageQuality == null ? null : Math.trunc(Number(imageQuality));
+}
+function sniffImageFormat(bytes) {
+  if (!isEncodedBytes(bytes)) return null;
+  return bytes[0] === 255 ? "jpg" : "png";
+}
+function forcesGray(backend) {
+  return backend instanceof GrayscaleVideoBackend && backend.grayscale === true;
+}
+async function imageFileBytes(backend, frameIdx, encoding) {
+  if (!backend) return null;
+  const inner = backend instanceof GrayscaleVideoBackend ? backend.inner : backend;
+  if (!(inner instanceof ImageVideoBackend)) return null;
+  const name = inner.filename[frameIdx];
+  if (typeof name !== "string") return null;
+  const ext = name.toLowerCase().split(/[?#]/)[0].split(".").pop() ?? "";
+  const fileFormat = ext === "jpeg" ? "jpg" : ext;
+  if (fileFormat !== encoding.format) return null;
+  const bytes = await inner.getEncodedBytes(frameIdx);
+  if (!bytes || bytes.length === 0) return null;
+  if (sniffImageFormat(bytes) !== encoding.format) return null;
+  if ((encoding.gray || forcesGray(backend)) && encodedChannelCount(bytes) !== 1) {
+    return null;
+  }
+  return bytes;
+}
+function verbatimEncodedBytes(bytes, channelOrder, encoding) {
+  if (sniffImageFormat(bytes) !== encoding.format) return null;
+  if (needsRedBlueSwap(bytes, channelOrder)) return null;
+  if (encoding.gray && encodedChannelCount(bytes) !== 1) return null;
+  return bytes;
+}
+function assertByteFrame(frame) {
+  const per = frame.BYTES_PER_ELEMENT;
+  if (per !== 1) {
+    const kind = frame.constructor?.name ?? "typed array";
+    throw new Error(
+      `Cannot embed a frame given as a ${kind}: frames to embed must be 8-bit (ImageData, ImageBitmap, or a byte buffer of encoded image data). Wider pixel arrays (e.g. from getRawFrame) must be mapped to 8 bits first (getFrame does this).`
+    );
+  }
+}
+function frameBytes(frame) {
+  if (frame instanceof Uint8Array) return frame;
+  if (frame instanceof ArrayBuffer) return new Uint8Array(frame);
+  if (ArrayBuffer.isView(frame)) {
+    assertByteFrame(frame);
+    const view = frame;
+    return new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+  }
+  return null;
+}
+function framePixels(img, { gray = false } = {}) {
+  const { width, height } = img;
+  const n = width * height;
+  const src = img.data;
+  const explicit = "channels" in img ? img.channels : void 0;
+  const channels = explicit ?? (src.length === n * 4 ? 4 : src.length / n);
+  const rgba = explicit === void 0 && channels === 4;
+  const outCh = gray ? 1 : rgba ? 3 : channels;
+  if (outCh === channels) {
+    return {
+      data: src instanceof Uint8Array ? src : new Uint8Array(src.buffer, src.byteOffset, src.byteLength),
+      width,
+      height,
+      channels
+    };
+  }
+  const out = new Uint8Array(n * outCh);
+  for (let p = 0, i = 0, o = 0; p < n; p++, i += channels, o += outCh) {
+    for (let c = 0; c < outCh; c++) out[o + c] = src[i + c];
+  }
+  return { data: out, width, height, channels: outCh };
+}
+async function encodePixels(px, format, quality) {
+  if (format === "jpg") {
+    return encodeJpegPixels(px.data, px.width, px.height, px.channels, quality);
+  }
+  return encodePngPixels(px.data, px.width, px.height, px.channels, quality);
+}
+async function encodeFrameAs(frame, encoding, {
+  channelOrder,
+  rawShape
+} = {}) {
+  const bytes = frameBytes(frame);
+  if (bytes && isEncodedBytes(bytes)) {
+    const verbatim = verbatimEncodedBytes(bytes, channelOrder, encoding);
+    if (verbatim) return verbatim;
+    return encodePixels(
+      framePixels(await decodeEncoded(bytes, channelOrder), {
+        gray: encoding.gray
+      }),
+      encoding.format,
+      encoding.quality
+    );
+  }
+  const readable = await toReadableFrame(frame, rawShape, channelOrder);
+  return encodePixels(
+    framePixels(readable, { gray: encoding.gray }),
+    encoding.format,
+    encoding.quality
+  );
+}
+
 // src/codecs/slp/write.ts
-import { deflate as deflate2 } from "pako";
+import { deflate } from "pako";
+
+// src/codecs/slp/write-columns.ts
+var H5_DTYPES = {
+  u1: "<B",
+  bool: "<B",
+  i4: "<i",
+  i8: "<q",
+  f4: "<f",
+  f8: "<d",
+  str: "S"
+};
+var CHUNK_ROWS = 8192;
+var METADATA_KIND_ATTR = "kind";
+function exists(file, path) {
+  try {
+    return !!file.get(path);
+  } catch {
+    return false;
+  }
+}
+function ensureGroup(file, path) {
+  let prefix = "";
+  for (const part of path.split("/")) {
+    prefix = prefix ? `${prefix}/${part}` : part;
+    if (!exists(file, prefix)) file.create_group(prefix);
+  }
+}
+function typedValues(values, dtype) {
+  const char = dtype.replace(/^[<>|=]/, "")[0];
+  const n = values.length;
+  switch (char) {
+    case "S":
+    case "A":
+      return Array.from(
+        values,
+        (v) => v === null || v === void 0 ? "" : String(v)
+      );
+    case "q":
+    case "Q": {
+      const out = char === "q" ? new BigInt64Array(n) : new BigUint64Array(n);
+      for (let i = 0; i < n; i += 1) {
+        const v = values[i];
+        out[i] = typeof v === "bigint" ? v : BigInt(Number.isFinite(Number(v)) ? Math.trunc(Number(v)) : 0);
+      }
+      return out;
+    }
+    case "d":
+      return Float64Array.from(values, Number);
+    case "f":
+      return Float32Array.from(values, Number);
+    case "i":
+      return Int32Array.from(values, Number);
+    case "I":
+      return Uint32Array.from(values, Number);
+    case "h":
+      return Int16Array.from(values, Number);
+    case "H":
+      return Uint16Array.from(values, Number);
+    case "b":
+      return Int8Array.from(values, Number);
+    case "B":
+      return Uint8Array.from(values, Number);
+    default:
+      throw new Error(`cannot write a column of dtype ${dtype}`);
+  }
+}
+function writeDataset(file, path, values, dtype, options) {
+  const n = values.length;
+  const data = typedValues(values, dtype);
+  if (options?.resizable && dtype !== "S") {
+    file.create_dataset({
+      name: path,
+      data,
+      shape: [n],
+      maxshape: [null],
+      chunks: [Math.max(1, Math.min(CHUNK_ROWS, n))],
+      dtype
+    });
+  } else {
+    file.create_dataset({ name: path, data, shape: [n], dtype });
+  }
+}
+function writeColumnTable(file, path, columns, options) {
+  ensureGroup(file, path);
+  const known = /* @__PURE__ */ new Set();
+  for (const column of columns) {
+    known.add(column.name);
+    writeDataset(
+      file,
+      `${path}/${column.name}`,
+      column.values,
+      H5_DTYPES[column.type],
+      options
+    );
+  }
+  for (const [name, column] of Object.entries(options?.carried ?? {})) {
+    if (known.has(name)) continue;
+    if (column.shape && column.shape.length > 1) {
+      const rows = column.values.length / column.shape.slice(1).reduce((a, b) => a * b, 1);
+      const shape = [rows, ...column.shape.slice(1)];
+      const data = typedValues(column.values, column.dtype);
+      if (options?.resizable) {
+        file.create_dataset({
+          name: `${path}/${name}`,
+          data,
+          shape,
+          maxshape: [null, ...shape.slice(1)],
+          chunks: [Math.max(1, Math.min(CHUNK_ROWS, rows)), ...shape.slice(1)],
+          dtype: column.dtype
+        });
+      } else {
+        file.create_dataset({
+          name: `${path}/${name}`,
+          data,
+          shape,
+          dtype: column.dtype
+        });
+      }
+      continue;
+    }
+    writeDataset(file, `${path}/${name}`, column.values, column.dtype, options);
+  }
+}
+function writeByteBuffer(file, path, bytes, gzip) {
+  if (bytes.length > 0) {
+    file.create_dataset({
+      name: path,
+      data: bytes,
+      shape: [bytes.length],
+      dtype: "<B",
+      chunks: [bytes.length],
+      ...gzip ? { compression: "gzip", compression_opts: 1 } : {}
+    });
+  } else {
+    file.create_dataset({ name: path, data: bytes, shape: [0], dtype: "<B" });
+  }
+}
+function valueKind(value) {
+  if (value === null || value === void 0) return null;
+  if (typeof value === "boolean") return "bool";
+  if (typeof value === "string") return "str";
+  if (typeof value === "number") {
+    return Number.isInteger(value) ? "int" : "float";
+  }
+  if (typeof value === "bigint") return "int";
+  return null;
+}
+function metadataColumnsOf(records, table, kindOf) {
+  const kinds = /* @__PURE__ */ new Map();
+  for (const record of records) {
+    for (const [key, value] of Object.entries(record.metadata ?? {})) {
+      const kind = valueKind(value);
+      if (kind === null) continue;
+      const seen = kinds.get(key);
+      if (seen === void 0 || seen === kind) {
+        kinds.set(key, kind);
+      } else if ((seen === "int" || seen === "float") && (kind === "int" || kind === "float")) {
+        kinds.set(key, "float");
+      } else {
+        throw new TypeError(
+          `The metadata key "${key}" of /${table} holds values of different kinds (${seen} and ${kind}); every record must hold one kind (bool, int, float or str) per key.`
+        );
+      }
+    }
+  }
+  const out = {};
+  const n = records.length;
+  for (const [key, seenKind] of kinds) {
+    const kind = seenKind === "int" && kindOf?.(key) === "float" ? "float" : seenKind;
+    const present = new Uint8Array(n);
+    let values;
+    if (kind === "str") {
+      const strings = new Array(n).fill("");
+      records.forEach((record, row) => {
+        const v = record.metadata?.[key];
+        if (v === null || v === void 0) return;
+        strings[row] = String(v);
+        present[row] = 1;
+      });
+      values = strings;
+    } else {
+      const numbers = new Array(n).fill(
+        kind === "float" ? Number.NaN : 0
+      );
+      records.forEach((record, row) => {
+        const v = record.metadata?.[key];
+        if (v === null || v === void 0) return;
+        numbers[row] = Number(v);
+        present[row] = 1;
+      });
+      values = numbers;
+    }
+    out[key] = {
+      kind,
+      values,
+      present: present.every((p) => p === 1) ? null : present
+    };
+  }
+  return out;
+}
+var boolKeysWritten = null;
+function withBoolMetadataNotice(write) {
+  const outer = boolKeysWritten;
+  boolKeysWritten = [];
+  try {
+    const out = write();
+    const written = boolKeysWritten;
+    if (written.length > 0) {
+      const byTable = /* @__PURE__ */ new Map();
+      for (const [table, key] of written) {
+        const keys = byTable.get(table) ?? [];
+        if (!keys.includes(key)) keys.push(key);
+        byTable.set(table, keys);
+      }
+      const named = [...byTable].map(([table, keys]) => `${table}: ${keys.sort().join(", ")}`).join("; ");
+      console.warn(
+        `Saving boolean metadata (${named}) in SLP format 3.0 as uint8 values marked kind="bool", since HDF5 booleans cannot be written here. sleap-io.js reads them back as booleans, but Python sleap-io reads them as the integers 0 and 1.`
+      );
+    }
+    return out;
+  } finally {
+    boolKeysWritten = outer;
+  }
+}
+function writeMetadataColumns(file, tablePath, columns) {
+  const keys = Object.keys(columns ?? {});
+  if (keys.length === 0) return;
+  ensureGroup(file, `${tablePath}/metadata`);
+  for (const key of keys) {
+    const column = columns[key];
+    const base = `${tablePath}/metadata/${key}`;
+    ensureGroup(file, base);
+    const dtype = column.kind === "str" ? "S" : column.kind === "float" ? "<d" : column.kind === "int" ? "<q" : "<B";
+    const values = column.kind === "str" ? Array.from(
+      column.values,
+      (v) => v instanceof Uint8Array ? new TextDecoder().decode(v).replace(/\0+$/, "") : String(v ?? "")
+    ) : column.kind === "bool" ? Array.from(column.values, (v) => Number(v) ? 1 : 0) : Array.from(column.values, (v) => Number(v));
+    writeDataset(file, `${base}/values`, values, dtype);
+    if (column.kind === "bool") {
+      boolKeysWritten?.push([tablePath, key]);
+      const ds = file.get(`${base}/values`);
+      ds.create_attribute(METADATA_KIND_ATTR, "bool", null, "S4");
+    }
+    if (column.present) {
+      writeDataset(
+        file,
+        `${base}/present`,
+        Array.from(column.present, (v) => Number(v) ? 1 : 0),
+        "<B"
+      );
+    }
+  }
+}
+
+// src/codecs/slp/write.ts
 var _writeToFile = null;
 function _registerFileWriter(writer) {
   _writeToFile = writer;
@@ -17428,18 +20847,6 @@ function setStringAttr(target, name, value) {
   const byteLength = textEncoder.encode(value).length;
   target.create_attribute(name, value, null, `S${byteLength}`);
 }
-function writeStringDataset(file, name, values) {
-  const json = JSON.stringify(values);
-  const bytes = textEncoder.encode(json);
-  file.create_dataset({
-    name,
-    data: bytes,
-    shape: [bytes.length],
-    dtype: "<B"
-  });
-  const ds = file.get(name);
-  setStringAttr(ds, "json", json);
-}
 var SPAWNED_ON = 0;
 var ExportCancelled = class extends Error {
   constructor(message = "Export cancelled") {
@@ -17447,14 +20854,559 @@ var ExportCancelled = class extends Error {
     this.name = "ExportCancelled";
   }
 };
+function refuseViewOnly(source) {
+  const sourceFormat = source?.sourceFormat;
+  if (sourceFormat?.access === "view") throw new SlpViewOnlyError(sourceFormat);
+  for (const record of sessionRecords(source?.sessions ?? [])) {
+    const mark = sourceMarkOf(record);
+    if (mark?.access === "view") throw new SlpViewOnlyError(mark);
+  }
+}
+function annotationLinkLoss(d) {
+  return d.identity != null || d.identityEmbedding != null || d.categoryScore != null || d.categoryEmbedding != null;
+}
+function instanceLinkLoss(d) {
+  return d.identity != null || d.identityEmbedding != null || d.category != null && d.category !== "" || d.categoryEmbedding != null;
+}
+function refuseFormat3FrameLosses(frames) {
+  const fromFormat3 = (record) => !!sourceMarkOf(record);
+  let instances = false;
+  let annotations = false;
+  let source;
+  for (const frame of frames) {
+    for (const inst of frame.instances) {
+      if (fromFormat3(inst) && instanceLinkLoss(inst)) {
+        instances = true;
+        source ??= sourceMarkOf(inst);
+      }
+    }
+    for (const list of [
+      frame.centroids,
+      frame.bboxes,
+      frame.masks,
+      frame.rois
+    ]) {
+      for (const d of list) {
+        if (fromFormat3(d) && annotationLinkLoss(d)) {
+          annotations = true;
+          source ??= sourceMarkOf(d);
+        }
+      }
+    }
+  }
+  if (!source) return;
+  const lost = [
+    ...instances ? ["the identities, categories or embeddings of their instances"] : [],
+    ...annotations ? [
+      "the identities, category scores or embeddings of their centroids, boxes, masks or ROIs"
+    ] : []
+  ];
+  throw new Error(
+    `Frames loaded from '${source.labelsPath}' (SLP format ${Number.isInteger(source.formatId) ? source.formatId.toFixed(1) : source.formatId}) hold ${lost.join(", and ")}, which SlpStreamWriter.appendFrames does not write. Save them with saveSlp or saveSlpToBytes, which keep them.`
+  );
+}
+function refuseFormat3FrameIdentities(frames, headerHasIdentities) {
+  if (headerHasIdentities) return;
+  for (const frame of frames) {
+    for (const record of [
+      ...frame.instances,
+      ...frame.centroids,
+      ...frame.bboxes,
+      ...frame.masks,
+      ...frame.rois
+    ]) {
+      const source = sourceMarkOf(record);
+      if (!source || record.identity == null) continue;
+      throw new Error(
+        `Frames loaded from '${source.labelsPath}' (SLP format ${Number.isInteger(source.formatId) ? source.formatId.toFixed(1) : source.formatId}) hold identities, which SlpStreamWriter.appendFrames writes only when the writer's header holds them. Pass the identities in the header, or save the labels with saveSlp or saveSlpToBytes.`
+      );
+    }
+  }
+}
+function refuseFormat3StoreLosses(store, header, writesLinks = false) {
+  const source = store.sourceFormat;
+  if (!source) return;
+  const lost = [];
+  if ((store.identities ?? []).length > 0 && !header.identities) {
+    lost.push("its identities");
+  }
+  if (!writesLinks && (store._instanceIdentityLinks?.size || store._instanceCategoryLinks?.size || store._instanceEmbeddings?.size || store._instanceCategoryEmbeddings?.size)) {
+    lost.push("the identities, categories or embeddings of its instances");
+  }
+  const annotations = [];
+  for (const [byFrame, undistributed] of [
+    [store._centroidByFrame, store._undistributedCentroids],
+    [store._bboxByFrame, store._undistributedBboxes],
+    [store._maskByFrame, store._undistributedMasks],
+    [store._roiByFrame, store._undistributedRois]
+  ]) {
+    annotations.push(...undistributed, ...[...byFrame.values()].flat());
+  }
+  if (!writesLinks && annotations.some(annotationLinkLoss)) {
+    lost.push(
+      "the identities, category scores or embeddings of its centroids, boxes, masks or ROIs"
+    );
+  }
+  if (store.sourceSessionCount > 0 && !header.sessions) {
+    lost.push("its recording sessions");
+  }
+  if (lost.length > 0) {
+    throw new Error(
+      // (A format 3.0 writer writes the links and embeddings itself.)
+      `The labels loaded from '${source.labelsPath}' (SLP format ${Number.isInteger(source.formatId) ? source.formatId.toFixed(1) : source.formatId}) hold ${lost.join(", ")}, which the streaming writer (appendStore, saveSlpMergedFromStores, saveSlpMergedToSink) does not write. Save them with saveSlp or saveSlpToBytes, which keep them, or pass the identities and sessions in the writer's header.`
+    );
+  }
+}
+function once(compute) {
+  let done = false;
+  let value;
+  return () => {
+    if (!done) {
+      value = compute();
+      done = true;
+    }
+    return value;
+  };
+}
+function countsOccludedPoints(rawLegacyPoints) {
+  return !rawLegacyPoints;
+}
+function warnOccludedInLegacyLayout(occluded) {
+  if (occluded <= 0) return;
+  console.warn(
+    `Saving ${occluded} occluded point(s) (hidden, with estimated coordinates) in the SLP 2.x layout: the coordinates are written, but loading the file clears them by default (cleanLegacyPoints: true), reading the points as absent. Save in format 3.0 (slpVersion: "v3") to keep them, or load the file with cleanLegacyPoints: false.`
+  );
+}
+function countOccludedColumns(columns) {
+  const x = columns.x ?? [];
+  const y = columns.y ?? [];
+  const visible = columns.visible ?? [];
+  const labeled = columns.labeled;
+  let count = 0;
+  for (let i = 0; i < x.length; i += 1) {
+    if (Number(visible[i])) continue;
+    if (labeled && labeled[i] != null && !Number(labeled[i])) continue;
+    if (Number.isFinite(Number(x[i])) && Number.isFinite(Number(y[i]))) {
+      count += 1;
+    }
+  }
+  return count;
+}
+function countOccludedInstance(inst) {
+  const xy = inst._xy;
+  const visible = inst._visible;
+  const labeled = inst._labeled;
+  let count = 0;
+  for (let i = 0; i < inst._n; i += 1) {
+    if (visible[i]) continue;
+    if (labeled && !labeled[i]) continue;
+    if (Number.isFinite(xy[2 * i]) && Number.isFinite(xy[2 * i + 1])) {
+      count += 1;
+    }
+  }
+  return count;
+}
+function tablesWithKeys(tables) {
+  return tables.filter(([, keys]) => keys.length > 0);
+}
+function ownContent(mark) {
+  return !mark || mark.access === "keep";
+}
+function framesLegacyLosses(frames, staticRois = [], rawLegacyPoints = false) {
+  const instances = [];
+  let viewOnly = null;
+  let keep = false;
+  let unlabeledEdit = 0;
+  let unlabeledOwn = 0;
+  const ownInstances = [];
+  const ownFrames = [];
+  const ownBoxes = [];
+  const markOf = (record) => {
+    const mark = sourceMarkOf(record);
+    if (mark?.access === "view") viewOnly ??= mark;
+    else if (mark?.access === "keep") keep = true;
+    return mark;
+  };
+  for (const roi of staticRois) markOf(roi);
+  for (const frame of frames) {
+    if (ownContent(markOf(frame))) ownFrames.push(frame);
+    for (const inst of frame.instances) {
+      const mark = markOf(inst);
+      instances.push(inst);
+      if (mark?.access === "edit") unlabeledEdit += inst.nUnlabeled;
+      else if (ownContent(mark)) {
+        unlabeledOwn += inst.nUnlabeled;
+        ownInstances.push(inst);
+      }
+    }
+    for (const box of frame.bboxes) {
+      if (ownContent(markOf(box))) ownBoxes.push(box);
+    }
+    for (const list of [
+      frame.centroids,
+      frame.masks,
+      frame.labelImages,
+      frame.rois
+    ]) {
+      for (const record of list) markOf(record);
+    }
+  }
+  return {
+    viewOnly,
+    unlabeledEdit,
+    unlabeledOwn,
+    metadataKeys: tablesWithKeys([
+      ["instances", metadataKeysOf(ownInstances)],
+      ["frames", metadataKeysOf(ownFrames)],
+      ["bboxes", metadataKeysOf(ownBoxes)]
+    ]),
+    keep,
+    occluded: once(
+      () => countsOccludedPoints(rawLegacyPoints) ? instances.reduce((n, inst) => n + countOccludedInstance(inst), 0) : 0
+    )
+  };
+}
+function refuseViewOnlyRecords(frames, staticRois = []) {
+  const check = (record) => {
+    const mark = sourceMarkOf(record);
+    if (mark?.access === "view") throw new SlpViewOnlyError(mark);
+  };
+  for (const roi of staticRois) check(roi);
+  for (const frame of frames) {
+    check(frame);
+    for (const list of [
+      frame.instances,
+      frame.centroids,
+      frame.bboxes,
+      frame.masks,
+      frame.labelImages,
+      frame.rois
+    ]) {
+      for (const record of list) check(record);
+    }
+  }
+}
+function storeLegacyLosses(store) {
+  let viewOnly = store.sourceFormat?.access === "view" ? store.sourceFormat : null;
+  let keep = store.sourceFormat?.access === "keep";
+  const ownBoxes = [];
+  const boxes = [...store._undistributedBboxes];
+  for (const list of store._bboxByFrame.values()) boxes.push(...list);
+  for (const box of boxes) {
+    const mark = sourceMarkOf(box);
+    if (mark?.access === "view") viewOnly ??= mark;
+    if (mark?.access === "keep") keep = true;
+    if (ownContent(mark)) ownBoxes.push(box);
+  }
+  for (const [byFrame, undistributed] of [
+    [store._centroidByFrame, store._undistributedCentroids],
+    [store._maskByFrame, store._undistributedMasks],
+    [store._roiByFrame, store._undistributedRois],
+    [store._labelImageByFrame, store._undistributedLabelImages]
+  ]) {
+    for (const record of [...undistributed, ...[...byFrame.values()].flat()]) {
+      const mark = sourceMarkOf(record);
+      if (mark?.access === "view") viewOnly ??= mark;
+      if (mark?.access === "keep") keep = true;
+    }
+  }
+  const unlabeled = countUnlabeledPoints(store.pointsData) + countUnlabeledPoints(store.predPointsData);
+  const edit = store.sourceFormat?.access === "edit";
+  return {
+    viewOnly,
+    unlabeledEdit: edit ? unlabeled : 0,
+    unlabeledOwn: edit ? 0 : unlabeled,
+    metadataKeys: tablesWithKeys([
+      ["instances", edit ? [] : metadataKeys(store.instanceMetadata)],
+      ["frames", edit ? [] : metadataKeys(store.frameMetadata)],
+      ["bboxes", metadataKeysOf(ownBoxes)]
+    ]),
+    keep,
+    occluded: once(
+      () => countsOccludedPoints(store.rawLegacyPoints) ? countOccludedColumns(store.pointsData) + countOccludedColumns(store.predPointsData) : 0
+    )
+  };
+}
+function enforceLegacyLayout(losses, unlabeledAs, options) {
+  if (losses.viewOnly) throw new SlpViewOnlyError(losses.viewOnly);
+  checkUnlabeledAs(unlabeledAs);
+  const own = losses.unlabeledOwn;
+  const refused = unlabeledAs === "error" ? own + losses.unlabeledEdit : unlabeledAs === void 0 ? own : 0;
+  if (refused > 0) {
+    throw new Error(
+      `${refused} point(s) are unlabelled, but the SLP 2.x layout cannot store unlabelled points: they would read back as labelled hidden points. Pass unlabeledAs: "absent" to save them as hidden points with no location, or slpVersion: "v3" to save them in format 3.0.`
+    );
+  }
+  if (options?.warn === false) return;
+  if (own > 0) {
+    console.warn(
+      `Saving ${own} unlabelled point(s) as hidden points with no location (labelled, not visible), since the SLP 2.x layout cannot store unlabelled points.`
+    );
+  }
+  if (losses.metadataKeys.length > 0) {
+    const named = losses.metadataKeys.map(([table, keys]) => `${table}: ${keys.join(", ")}`).join("; ");
+    console.warn(
+      `Instance, frame and bounding box metadata can't be stored in the SLP 2.x layout and was not saved (${named}).`
+    );
+  }
+  warnOccludedInLegacyLayout(losses.occluded());
+}
+function refuseViewOnlyLabels(labels) {
+  refuseViewOnly(labels);
+  const store = labels._lazyDataStore;
+  const losses = labels.isLazy && store ? storeLegacyLosses(store) : framesLegacyLosses(
+    labels.labeledFrames,
+    labels._staticRois,
+    labels._rawLegacyPoints
+  );
+  if (losses.viewOnly) throw new SlpViewOnlyError(losses.viewOnly);
+}
+function checkSlpSavable(labels, options) {
+  refuseViewOnly(labels);
+  const layout = resolveSlpVersion(
+    labels,
+    checkSlpVersion(options?.slpVersion),
+    {
+      warn: false
+    }
+  );
+  const store = labels._lazyDataStore;
+  const losses = labels.isLazy && store ? storeLegacyLosses(store) : framesLegacyLosses(
+    labels.labeledFrames,
+    labels._staticRois,
+    labels._rawLegacyPoints
+  );
+  if (layout === "v3") {
+    enforceV3Layout(losses, options?.unlabeledAs);
+    if (!labels.isLazy) checkV3Metadata(labels.labeledFrames);
+    return;
+  }
+  enforceLegacyLayout(losses, options?.unlabeledAs, { warn: false });
+}
+function contentReasons(losses, carriedTables) {
+  const reasons = [];
+  if (losses.unlabeledOwn > 0) {
+    reasons.push(`${losses.unlabeledOwn} point(s) marked as not labelled`);
+  }
+  const occludedAt = reasons.length;
+  if (losses.metadataKeys.length > 0) {
+    const named = losses.metadataKeys.map(([table, keys]) => `${table}: ${keys.join(", ")}`).join("; ");
+    reasons.push(`metadata on instances, frames or bounding boxes (${named})`);
+  }
+  if (carriedTables.length > 0) {
+    reasons.push(
+      `unknown columns kept from a newer file (${carriedTables.join(", ")})`
+    );
+  }
+  if (reasons.length === 0) {
+    const occluded = losses.occluded();
+    if (occluded > 0) {
+      reasons.splice(
+        occludedAt,
+        0,
+        `${occluded} occluded point(s) (hidden, with estimated coordinates)`
+      );
+    }
+  }
+  return reasons;
+}
+function sessionsKeep(sessions) {
+  for (const record of sessionRecords(sessions)) {
+    if (sourceMarkOf(record)?.access === "keep") return true;
+  }
+  return false;
+}
+function labelsLayoutFacts(labels) {
+  const store = labels.isLazy ? labels._lazyDataStore : null;
+  const losses = store ? storeLegacyLosses(store) : framesLegacyLosses(
+    labels.labeledFrames,
+    labels._staticRois,
+    labels._rawLegacyPoints
+  );
+  const carried = [
+    ...carriedNotEdited(labels._carriedColumns),
+    ...store && store.sourceFormat?.access !== "edit" ? storeCarriedTables(store) : []
+  ];
+  const access = labels.sourceFormat?.access ?? store?.sourceFormat?.access;
+  return {
+    remembered: labels._slpLayout ?? null,
+    editChoice: access === "edit",
+    keep: access === "keep" || losses.keep || sessionsKeep(labels.sessions),
+    reasons: () => contentReasons(losses, carried)
+  };
+}
+function carriedNotEdited(carry) {
+  if (!carry) return [];
+  const out = [];
+  for (const [table, carried] of carry.tables) {
+    const owner = carried.owners?.flat().find((o) => typeof o === "object" && o !== null);
+    if (owner && sourceMarkOf(owner)?.access === "edit") continue;
+    out.push(`/${table}`);
+  }
+  return out;
+}
+function storeCarriedTables(store) {
+  return [
+    ...Object.entries(store.unknownColumns ?? {}).filter(([, columns]) => Object.keys(columns ?? {}).length > 0).map(([table]) => `/${table}`),
+    ...store.annotationCarry?.tablePaths() ?? []
+  ];
+}
+function storeLayoutFacts(store) {
+  const losses = storeLegacyLosses(store);
+  return {
+    remembered: null,
+    editChoice: store.sourceFormat?.access === "edit",
+    keep: losses.keep,
+    reasons: () => contentReasons(losses, storeCarriedTables(store))
+  };
+}
+function framesLayoutFacts(frames) {
+  const losses = framesLegacyLosses(frames);
+  return {
+    remembered: null,
+    editChoice: false,
+    keep: losses.keep,
+    reasons: () => contentReasons(losses, [])
+  };
+}
+function decideLayout(facts, slpVersion, warn2 = true) {
+  const version = checkSlpVersion(slpVersion);
+  if (version !== "auto") return version;
+  const kinds = facts.map(
+    (f) => f.remembered === "v3" ? "v3" : f.editChoice ? "edit" : f.keep && f.remembered !== "v2" ? "v3" : "content"
+  );
+  if (kinds.length > 0 && kinds.every((k) => k === "v3")) return "v3";
+  if (getV3Defaults() && !(kinds.length > 0 && kinds.every((k) => k === "edit"))) {
+    return "v3";
+  }
+  if (kinds.some((k) => k === "v3")) {
+    if (warn2) {
+      console.warn(
+        'Saving these files in SLP format 3.0, which SLEAP and sleap-io < 0.10 cannot open, because some of them come from format 3.0 files and files written together share one layout. Pass slpVersion: "v2" to write the 2.x layout instead.'
+      );
+    }
+    return "v3";
+  }
+  const reasons = [];
+  facts.forEach((f, i) => {
+    if (kinds[i] === "edit") return;
+    for (const reason of f.reasons()) {
+      if (!reasons.includes(reason)) reasons.push(reason);
+    }
+  });
+  if (reasons.length === 0) return "v2";
+  if (warn2) {
+    console.warn(
+      `Saving in SLP format 3.0, which SLEAP and sleap-io < 0.10 cannot open, because the 2.x layout cannot store: ${reasons.join("; ")}. Pass slpVersion: "v3" to choose format 3.0 without this warning, or slpVersion: "v2" to write the 2.x layout, which drops, refuses or warns about that content.`
+    );
+  }
+  return "v3";
+}
+function resolveSlpVersion(labels, slpVersion = "auto", options) {
+  const list = labels instanceof Labels ? [labels] : [...labels];
+  return decideLayout(
+    list.map(labelsLayoutFacts),
+    slpVersion,
+    options?.warn ?? true
+  );
+}
+function editableInstances(labels) {
+  const frames = labels._lazyFrameList ? [
+    ...labels._lazyFrameList._cachedFrames(),
+    ...labels._lazyFrameList._supplementary
+  ] : labels.labeledFrames;
+  return frames.flatMap((f) => f.instances);
+}
+function captureSourceState(labels, wroteLinks) {
+  const catalog = categoryCatalogSignature(labels.categories);
+  if (labels._lazyFrameList) {
+    const store = labels._lazyDataStore;
+    let linked = !!(store?._instanceIdentityLinks?.size || store?._instanceCategoryLinks?.size);
+    for (const inst of editableInstances(labels)) {
+      if (inst.category || inst.identity) linked = true;
+    }
+    return () => {
+      labels._loadedCategories = catalog;
+      labels._sourceLinksUnknown = linked;
+    };
+  }
+  const snapshots = [];
+  let row = 0;
+  for (const frame of labels.labeledFrames) {
+    for (const inst of frame.instances) {
+      snapshots.push([inst, wroteLinks ? snapshotLinks(inst, row) : null]);
+      row += 1;
+    }
+  }
+  return () => {
+    labels._loadedCategories = catalog;
+    labels._sourceLinksUnknown = false;
+    for (const [inst, snapshot] of snapshots) applyLinks(inst, snapshot);
+    labels._linkedRows = linkedRowsOf(snapshots.map(([inst]) => inst));
+  };
+}
+function markSavedToSource(labels, options) {
+  const layout = options?.layout !== void 0 ? checkSlpLayout(options.layout) : resolveSlpVersion(labels, "auto", { warn: false });
+  rememberSavedLayout(labels, layout);
+  captureSourceState(labels, true)();
+}
+function rememberSavedLayout(labels, layout) {
+  labels._slpLayout = layout;
+  if (layout === "v3") {
+    labels._sourceFormatId = SLP_FORMAT3_ID;
+    labels._rawLegacyPoints = false;
+    if (labels._lazyDataStore) labels._lazyDataStore.rawLegacyPoints = false;
+    return;
+  }
+  const source = labels._sourceFormatId;
+  labels._sourceFormatId = source !== null && source < 3 ? source : null;
+}
+function enforceV3Layout(losses, unlabeledAs) {
+  if (losses.viewOnly) throw new SlpViewOnlyError(losses.viewOnly);
+  checkUnlabeledAs(unlabeledAs);
+}
+function dropCarryForV2(store) {
+  if (store.sourceFormat?.access === "edit") return;
+  const tables = Object.entries(
+    store.unknownColumns ?? {}
+  ).filter(([, columns]) => Object.keys(columns ?? {}).length > 0);
+  for (const [table, columns] of tables) {
+    console.warn(
+      `Unknown column(s) ${Object.keys(columns).join(", ")} of /${table} were not saved: the SLP 2.x layout cannot store them.`
+    );
+  }
+  warnDroppedCarry(store.annotationCarry);
+}
+function checkUnlabeledAs(unlabeledAs) {
+  if (unlabeledAs !== void 0 && unlabeledAs !== "error" && unlabeledAs !== "absent") {
+    throw new Error(
+      `unlabeledAs must be "error" or "absent", got ${JSON.stringify(unlabeledAs)}.`
+    );
+  }
+}
+function absentPointColumns(columns) {
+  if (countUnlabeledPoints(columns) === 0) return columns;
+  const labeled = columns.labeled;
+  const visible = columns.visible ?? [];
+  const x = Array.from(columns.x, Number);
+  const y = Array.from(columns.y, Number);
+  for (let i = 0; i < labeled.length; i += 1) {
+    if (!Number(labeled[i]) && !Number(visible[i])) {
+      x[i] = Number.NaN;
+      y[i] = Number.NaN;
+    }
+  }
+  return { ...columns, x, y };
+}
 function reportProgress(report, current, total, message) {
   if (report?.(current, total, message) === false) throw new ExportCancelled();
 }
 function isRawCopyable(video) {
   return !!(video.hasEmbeddedImages && video.backend?.getFrameBuffer);
 }
-function writeSlpToFile(file, labels, plan) {
-  writeMetadata(file, labels);
+function writeSlpToFile(file, labels, plan, layout = "v2", previewFrames = []) {
+  const v3 = layout === "v3" ? { carry: new CarrySession(labels._carriedColumns) } : null;
+  writeMetadata(file, labels, layout);
   if (plan && plan.size > 0) {
     writeEmbeddedVideosJson(file, labels, plan);
   } else {
@@ -17469,10 +21421,15 @@ function writeSlpToFile(file, labels, plan) {
     labels.sessions,
     labels.videos,
     labels.labeledFrames,
-    labels.identities
+    labels.identities,
+    v3
   );
-  writeLabeledFrames(file, labels);
-  writeNegativeFrames(file, labels);
+  if (v3) {
+    writePoseTablesV3(file, labels, v3.carry);
+  } else {
+    writeLabeledFrames(file, labels);
+    writeNegativeFrames(file, labels);
+  }
   const allInstances = labels.labeledFrames.flatMap((f) => f.instances);
   const allRois = [];
   const roiCtx = [];
@@ -17511,14 +21468,23 @@ function writeSlpToFile(file, labels, plan) {
     allRois.push(r);
     roiCtx.push([r.video ? labels.videos.indexOf(r.video) : -1, -1]);
   }
-  writeRois(file, allRois, labels.videos, labels.tracks, allInstances, roiCtx);
+  writeRois(
+    file,
+    allRois,
+    labels.videos,
+    labels.tracks,
+    allInstances,
+    roiCtx,
+    v3
+  );
   writeMasks(
     file,
     allMasks,
     labels.videos,
     labels.tracks,
     allInstances,
-    maskCtx
+    maskCtx,
+    v3
   );
   writeBboxes(
     file,
@@ -17526,7 +21492,8 @@ function writeSlpToFile(file, labels, plan) {
     labels.videos,
     labels.tracks,
     allInstances,
-    bboxCtx
+    bboxCtx,
+    v3
   );
   writeCentroids(
     file,
@@ -17542,7 +21509,8 @@ function writeSlpToFile(file, labels, plan) {
     labels.videos,
     labels.tracks,
     allInstances,
-    liCtx
+    liCtx,
+    v3
   );
   const detections = {
     instance: allInstances,
@@ -17551,9 +21519,11 @@ function writeSlpToFile(file, labels, plan) {
     bbox: allBboxes,
     roi: allRois
   };
-  writeIdentityLinks(file, labels.identities, detections);
-  writeCategoryLinks(file, detections);
+  writeIdentityLinks(file, labels.identities, detections, v3);
+  writeCategoryLinks(file, detections, v3, labels.categories);
   writeEmbeddings(file, detections);
+  writePreviewH5(file, previewFrames, labels.videos);
+  v3?.carry.finish();
 }
 var LazySourceFallback = class extends Error {
   constructor() {
@@ -17587,6 +21557,19 @@ function makeLazySourceLabels(labels) {
       metadata: s.metadata
     });
   });
+  const remappedPreviews = labels.previewFrames.map((pf) => {
+    const newVideo = videoMap.get(pf.video);
+    if (!newVideo) return pf;
+    return new PreviewFrame({
+      video: newVideo,
+      frameIdx: pf.frameIdx,
+      origWidth: pf.origWidth,
+      origHeight: pf.origHeight,
+      width: pf.width,
+      height: pf.height,
+      data: pf.data
+    });
+  });
   const out = new Labels({
     videos: restoredVideos,
     skeletons: labels.skeletons,
@@ -17595,8 +21578,10 @@ function makeLazySourceLabels(labels) {
     sessions: labels.sessions,
     // safe: verified no swapped refs
     identities: labels.identities,
+    categories: labels.categories,
     provenance: labels.provenance,
-    rois: labels._staticRois
+    rois: labels._staticRois,
+    previewFrames: remappedPreviews
   });
   out._lazyFrameList = labels._lazyFrameList;
   out._lazyDataStore = labels._lazyDataStore;
@@ -17652,13 +21637,13 @@ function writeLazyFramesAndInstances(file, store) {
   writeLazyCompoundDataset(
     file,
     "points",
-    store.pointsData,
+    absentPointColumns(store.pointsData),
     POINT_COMPOUND_FIELDS
   );
   writeLazyCompoundDataset(
     file,
     "pred_points",
-    store.predPointsData,
+    absentPointColumns(store.predPointsData),
     PRED_POINT_COMPOUND_FIELDS
   );
 }
@@ -17677,22 +21662,34 @@ function writeLazyNegativeFrames(file, store) {
     NEGATIVE_FRAME_COMPOUND_FIELDS
   );
 }
-function writeSlpToFileLazy(file, labels) {
+function writeSlpToFileLazy(file, labels, layout = "v2", previewFrames = []) {
   const store = labels._lazyDataStore;
   if (!labels.isLazy || !store) {
     throw new Error(
       "writeSlpToFileLazy requires lazy Labels with a data store"
     );
   }
-  writeMetadata(file, labels);
+  const v3 = layout === "v3" ? { carry: new CarrySession(store.annotationCarry) } : null;
+  writeMetadata(file, labels, layout);
   writeVideos(file, labels.videos);
   writeVideoCrops(file, labels.videos);
   writeTracks(file, labels.tracks);
   writeSuggestions(file, labels.suggestions, labels.videos);
   writeIdentities(file, labels.identities);
-  writeSessions(file, labels.sessions, labels.videos, [], labels.identities);
-  writeLazyFramesAndInstances(file, store);
-  writeLazyNegativeFrames(file, store);
+  writeSessions(
+    file,
+    labels.sessions,
+    labels.videos,
+    [],
+    labels.identities,
+    v3
+  );
+  if (v3) {
+    writeLazyPoseTablesV3(file, store);
+  } else {
+    writeLazyFramesAndInstances(file, store);
+    writeLazyNegativeFrames(file, store);
+  }
   const allRois = [];
   const roiCtx = [];
   const allMasks = [];
@@ -17740,9 +21737,9 @@ function writeSlpToFileLazy(file, labels) {
     allLabelImages.push(li);
     liCtx.push([-1, -1]);
   }
-  writeRois(file, allRois, labels.videos, labels.tracks, void 0, roiCtx);
-  writeMasks(file, allMasks, labels.videos, labels.tracks, [], maskCtx);
-  writeBboxes(file, allBboxes, labels.videos, labels.tracks, [], bboxCtx);
+  writeRois(file, allRois, labels.videos, labels.tracks, void 0, roiCtx, v3);
+  writeMasks(file, allMasks, labels.videos, labels.tracks, [], maskCtx, v3);
+  writeBboxes(file, allBboxes, labels.videos, labels.tracks, [], bboxCtx, v3);
   writeCentroids(
     file,
     allCentroids,
@@ -17757,8 +21754,47 @@ function writeSlpToFileLazy(file, labels) {
     labels.videos,
     labels.tracks,
     [],
-    liCtx
+    liCtx,
+    v3
   );
+  const detections = {
+    instance: lazyInstanceDetections(store, labels.identities),
+    centroid: allCentroids,
+    mask: allMasks,
+    bbox: allBboxes,
+    roi: allRois
+  };
+  writeIdentityLinks(file, labels.identities, detections, v3);
+  writeCategoryLinks(file, detections, v3, labels.categories);
+  writeEmbeddings(file, detections);
+  writePreviewH5(file, previewFrames, labels.videos);
+  v3?.carry.finish();
+}
+function lazyInstanceDetections(store, identities) {
+  const rows = (store.instancesData.instance_type ?? []).length;
+  const out = Array.from({ length: rows }, () => ({}));
+  const catalog = store.identities ?? identities;
+  for (const [row, [idx, score]] of store._instanceIdentityLinks ?? []) {
+    const identity = catalog[idx];
+    if (out[row] && identity) {
+      out[row].identity = identity;
+      out[row].identityScore = score;
+    }
+  }
+  for (const [row, embedding] of store._instanceEmbeddings ?? []) {
+    if (out[row]) out[row].identityEmbedding = embedding;
+  }
+  const categories = store.categoryCatalog ?? [];
+  for (const [row, [idx, score]] of store._instanceCategoryLinks ?? []) {
+    if (out[row] && idx >= 0 && idx < categories.length) {
+      out[row].category = categories[idx];
+      out[row].categoryScore = score;
+    }
+  }
+  for (const [row, embedding] of store._instanceCategoryEmbeddings ?? []) {
+    if (out[row]) out[row].categoryEmbedding = embedding;
+  }
+  return out;
 }
 var DEFAULT_WRITE_WINDOW_FRAMES = 5e3;
 var WRITE_CHUNK_ROWS = 8192;
@@ -17821,9 +21857,46 @@ function appendMatrixRows(file, name, flat, rowCount, colCount, currentRows) {
     flat
   );
 }
+function v3PoseColumnTypes(table) {
+  return table === "frames" ? V3_FRAME_COLUMNS : table === "instances" ? V3_INSTANCE_COLUMNS : table === "points" ? V3_POINT_COLUMNS : V3_PRED_POINT_COLUMNS;
+}
+function createAppendableColumnTable(file, table) {
+  ensureGroup(file, table);
+  for (const [name, type] of v3PoseColumnTypes(table)) {
+    const dtype = type === "f8" ? "<d" : type === "i8" ? "<q" : "<B";
+    file.create_dataset({
+      name: `${table}/${name}`,
+      data: type === "i8" ? new BigInt64Array(0) : new Float64Array(0),
+      shape: [0],
+      maxshape: [null],
+      chunks: [WRITE_CHUNK_ROWS],
+      dtype
+    });
+  }
+}
+function appendColumnRows(file, table, current, n, columns) {
+  if (n === 0) return;
+  for (const [name, type] of v3PoseColumnTypes(table)) {
+    const ds = file.get(`${table}/${name}`);
+    ds.resize([current + n]);
+    const values = columns[name];
+    const data = type === "i8" ? BigInt64Array.from(Array.from(values, (v) => BigInt(Math.trunc(v)))) : type === "f8" ? Float64Array.from(values) : Uint8Array.from(values, (v) => v ? 1 : 0);
+    ds.write_slice([[current, current + n]], data);
+  }
+}
+function pushLabeled(target, instance) {
+  const nNodes = instance.skeleton.nodeNames.length;
+  const labeled = instance._labeled;
+  for (let i = 0; i < nNodes; i++) {
+    target.push(
+      i < instance._n && labeled && !labeled[i] && !instance._visible[i] ? 0 : 1
+    );
+  }
+}
 function newAnnBucket() {
   return { anns: [], ctx: [], inst: [] };
 }
+var savedToSourceWriters = /* @__PURE__ */ new WeakSet();
 var SlpStreamWriter = class {
   file;
   module;
@@ -17837,6 +21910,35 @@ var SlpStreamWriter = class {
   predPointRows = 0;
   negativeFrames = /* @__PURE__ */ new Set();
   closed = false;
+  /** The layout of the file, decided at open. */
+  layout;
+  /** Format 3.0: metadata of frame and instance rows, by output row. */
+  frameMeta = /* @__PURE__ */ new Map();
+  instanceMeta = /* @__PURE__ */ new Map();
+  metaKinds = {
+    instances: /* @__PURE__ */ new Map(),
+    frames: /* @__PURE__ */ new Map(),
+    bboxes: /* @__PURE__ */ new Map()
+  };
+  /**
+   * The header labels, which record layout and source state when the writer
+   * was opened with `savedToSource: true` and finishes.
+   */
+  headerLabels = null;
+  /** What a finished source save of the header labels records. */
+  rememberSave(labels) {
+    if (!savedToSourceWriters.has(this)) return;
+    rememberSavedLayout(labels, this.layout);
+    captureSourceState(labels, this.layout === "v3")();
+  }
+  /** The identity catalog written in the header. */
+  identities = [];
+  categories = [];
+  /**
+   * Format 3.0: the identity and category of each output instance row that
+   * has any (links and embeddings are written at finalize).
+   */
+  instanceDetections = /* @__PURE__ */ new Map();
   // Combined `${videoIndex}:${frameIdx}` keys already written, for dedup across
   // appendStore/appendFrames. First write wins: a later append that repeats a
   // key skips that frame entirely. Append overlays (appendFrames) BEFORE bulk
@@ -17856,14 +21958,131 @@ var SlpStreamWriter = class {
   // multi-store merge — a niche edge, tracked on #207).
   pendingLabelImages = { anns: [], ctx: [] };
   /** @internal — use {@link openSlpWriter}. */
-  constructor(module, file, memPath, header) {
+  constructor(module, file, memPath, header, layout = "v2", headerLabels = null) {
     this.module = module;
     this.file = file;
     this.memPath = memPath;
     this.videos = header.videos;
     this.skeletons = header.skeletons;
     this.tracks = header.tracks;
+    this.headerHas = {
+      identities: (header.identities ?? []).length > 0,
+      sessions: (header.sessions ?? []).length > 0
+    };
+    this.identities = header.identities ?? [];
+    this.categories = header.categories ?? [];
+    this.layout = layout;
+    this.headerLabels = headerLabels;
   }
+  /**
+   * Check, before anything of an append is written, that its content may go
+   * into this writer's layout (see {@link AppendStoreOptions.slpVersion}).
+   */
+  checkAppendLayout(slpVersion, facts) {
+    const version = checkSlpVersion(slpVersion);
+    if (version !== "auto" && version !== this.layout) {
+      throw new Error(
+        `This writer writes ${this.layout === "v3" ? "SLP format 3.0" : "the SLP 2.x layout"}, so it cannot append with slpVersion: "${version}". Open it with slpVersion: "${version}" instead.`
+      );
+    }
+    if (version === "auto" && this.layout === "v2" && facts.keep && !facts.editChoice) {
+      throw new Error(
+        'This content was loaded from an SLP format 3.0 file, but this writer writes the SLP 2.x layout, which would change its layout. Open the writer with slpVersion: "v3" to keep format 3.0, or append with slpVersion: "v2" to write the 2.x layout.'
+      );
+    }
+    return this.layout;
+  }
+  /** Format 3.0: remember metadata kinds read from a source. */
+  noteKinds(mark) {
+    const kinds = mark?.metadataKinds;
+    if (!kinds) return;
+    for (const table of ["instances", "frames", "bboxes"]) {
+      for (const [key, kind] of Object.entries(kinds[table])) {
+        if (this.metaKinds[table].get(key) !== "float") {
+          this.metaKinds[table].set(key, kind);
+        }
+      }
+    }
+  }
+  /**
+   * Append rows to the pose tables, from row-major buffers in the 2.x column
+   * order (frames: id, video, frame_idx, start, end; instances: the 10
+   * columns of `INSTANCES_FIELDS`; points: x, y, visible, complete[, score]).
+   * Format 3.0 drops the id columns and takes `is_negative` per frame and
+   * `labeled` per point.
+   */
+  appendPoseRows(frames, instances, userPoints, predPoints, v3) {
+    const nF = frames.length / 5;
+    const nI = instances.length / 10;
+    const nU = userPoints.length / 4;
+    const nP = predPoints.length / 5;
+    if (this.layout === "v2" || !v3) {
+      appendMatrixRows(this.file, "frames", frames, nF, 5, this.frameRows);
+      appendMatrixRows(
+        this.file,
+        "instances",
+        instances,
+        nI,
+        10,
+        this.instRows
+      );
+      appendMatrixRows(this.file, "points", userPoints, nU, 4, this.pointRows);
+      appendMatrixRows(
+        this.file,
+        "pred_points",
+        predPoints,
+        nP,
+        5,
+        this.predPointRows
+      );
+    } else {
+      const pick = (flat, width, j) => {
+        const n = flat.length / width;
+        const out = new Float64Array(n);
+        for (let i = 0; i < n; i++) out[i] = flat[i * width + j];
+        return out;
+      };
+      appendColumnRows(this.file, "frames", this.frameRows, nF, {
+        video: pick(frames, 5, 1),
+        frame_idx: pick(frames, 5, 2),
+        instance_id_start: pick(frames, 5, 3),
+        instance_id_end: pick(frames, 5, 4),
+        is_negative: v3.isNegative
+      });
+      appendColumnRows(this.file, "instances", this.instRows, nI, {
+        instance_type: pick(instances, 10, 1),
+        frame_id: pick(instances, 10, 2),
+        skeleton: pick(instances, 10, 3),
+        track: pick(instances, 10, 4),
+        from_predicted: pick(instances, 10, 5),
+        score: pick(instances, 10, 6),
+        point_id_start: pick(instances, 10, 7),
+        point_id_end: pick(instances, 10, 8),
+        tracking_score: pick(instances, 10, 9)
+      });
+      appendColumnRows(this.file, "points", this.pointRows, nU, {
+        x: pick(userPoints, 4, 0),
+        y: pick(userPoints, 4, 1),
+        visible: pick(userPoints, 4, 2),
+        verified: pick(userPoints, 4, 3),
+        labeled: v3.userLabeled
+      });
+      appendColumnRows(this.file, "pred_points", this.predPointRows, nP, {
+        x: pick(predPoints, 5, 0),
+        y: pick(predPoints, 5, 1),
+        visible: pick(predPoints, 5, 2),
+        verified: pick(predPoints, 5, 3),
+        labeled: v3.predLabeled,
+        score: pick(predPoints, 5, 4)
+      });
+    }
+    this.frameRows += nF;
+    this.instRows += nI;
+    this.pointRows += nU;
+    this.predPointRows += nP;
+  }
+  /** Whether the header written at open holds identities and sessions. */
+  headerHas;
   /**
    * Append every frame of `store` (in windows), rebasing its ids onto the
    * running file so the store's videos/instances/points/tracks land at the
@@ -17881,6 +22100,21 @@ var SlpStreamWriter = class {
    */
   appendStore(store, opts) {
     if (this.closed) throw new Error("SlpStreamWriter is closed");
+    refuseViewOnly(store);
+    const v3 = this.checkAppendLayout(opts?.slpVersion, storeLayoutFacts(store)) === "v3";
+    refuseFormat3StoreLosses(store, this.headerHas, v3);
+    const storeDetections = v3 ? lazyInstanceDetections(store, this.identities) : null;
+    if (v3) {
+      enforceV3Layout(storeLegacyLosses(store), opts?.unlabeledAs);
+      this.noteKinds(store.sourceFormat);
+    } else {
+      enforceLegacyLayout(storeLegacyLosses(store), opts?.unlabeledAs);
+    }
+    if (storeCarriedTables(store).length > 0) {
+      console.warn(
+        `Unknown columns (${storeCarriedTables(store).join(", ")}) were not saved: the streaming writer rebuilds the tables they belong to.`
+      );
+    }
     const windowFrames = opts?.windowFrames ?? DEFAULT_WRITE_WINDOW_FRAMES;
     const vOff = opts?.videoIndexOffset ?? 0;
     const tOff = opts?.trackOffset ?? 0;
@@ -17895,18 +22129,27 @@ var SlpStreamWriter = class {
     const instBase = this.instRows;
     const pointBase = this.pointRows;
     const predBase = this.predPointRows;
-    const px = store.pointsData.x, py = store.pointsData.y, pv = store.pointsData.visible, pc = store.pointsData.complete;
-    const qx = store.predPointsData.x, qy = store.predPointsData.y, qv = store.predPointsData.visible, qc = store.predPointsData.complete, qs = store.predPointsData.score;
+    const userPoints = absentPointColumns(store.pointsData);
+    const predPoints = absentPointColumns(store.predPointsData);
+    const px = userPoints.x, py = userPoints.y, pv = userPoints.visible, pc = userPoints.complete;
+    const qx = predPoints.x, qy = predPoints.y, qv = predPoints.visible, qc = predPoints.complete, qs = predPoints.score;
+    const pl = store.pointsData.labeled;
+    const ql = store.predPointsData.labeled;
+    const labeledAt = (col, vis, p) => !col || Number(col[p]) || numAt(vis, p) ? 1 : 0;
     const skippedRanges = [];
     const skippedKeys = /* @__PURE__ */ new Set();
+    const skipRows = hasSkippedInstanceRows(idn);
     for (let r = 0; r < nFrames; r++) {
       const key = `${remapVideo(numAt(fd.video, r))}:${numAt(fd.frame_idx, r)}`;
+      const iStart = numAt(fd.instance_id_start, r);
+      const iEnd = numAt(fd.instance_id_end, r);
       if (this.writtenFrames.has(key)) {
-        skippedRanges.push([
-          numAt(fd.instance_id_start, r),
-          numAt(fd.instance_id_end, r)
-        ]);
+        skippedRanges.push([iStart, iEnd]);
         skippedKeys.add(key);
+      } else if (skipRows) {
+        for (let j = iStart; j < iEnd; j++) {
+          if (skipsInstanceRow(idn, j)) skippedRanges.push([j, j + 1]);
+        }
       }
     }
     const outIdxOf = (idx) => {
@@ -17948,6 +22191,11 @@ var SlpStreamWriter = class {
         let ii = 0;
         let upi = 0;
         let ppi = 0;
+        const extra = v3 ? {
+          isNegative: [],
+          userLabeled: [],
+          predLabeled: []
+        } : void 0;
         for (let r = wStart; r < wEnd; r++) {
           const combinedVideo = remapVideo(numAt(fd.video, r));
           const frameIdx = numAt(fd.frame_idx, r);
@@ -17960,18 +22208,46 @@ var SlpStreamWriter = class {
           framesFlat[fi++] = newFrameId;
           framesFlat[fi++] = combinedVideo;
           framesFlat[fi++] = frameIdx;
+          let kept = iEnd - iStart;
+          if (skipRows) {
+            for (let j = iStart; j < iEnd; j++) {
+              if (skipsInstanceRow(idn, j)) kept--;
+            }
+          }
           framesFlat[fi++] = instBase + outInsts;
-          framesFlat[fi++] = instBase + outInsts + (iEnd - iStart);
-          if (store.negativeFrames.has(`${numAt(fd.video, r)}:${frameIdx}`)) {
+          framesFlat[fi++] = instBase + outInsts + kept;
+          const negative = store.negativeFrames.has(
+            `${numAt(fd.video, r)}:${frameIdx}`
+          );
+          if (negative && !v3) {
             this.negativeFrames.add(`${combinedVideo}:${frameIdx}`);
           }
+          if (extra) {
+            extra.isNegative.push(negative ? 1 : 0);
+            if (store.frameMetadata) {
+              const md = metadataRecord(store.frameMetadata, r);
+              if (Object.keys(md).length > 0)
+                this.frameMeta.set(newFrameId, md);
+            }
+          }
           for (let j = iStart; j < iEnd; j++) {
+            if (skipRows && skipsInstanceRow(idn, j)) continue;
             const type = numAt(idn.instance_type, j);
             const ptStart = numAt(idn.point_id_start, j);
             const ptEnd = numAt(idn.point_id_end, j);
             const trk = numAt(idn.track, j, -1);
             const fp = numAt(idn.from_predicted, j, -1);
             const fpOut = fp >= 0 ? outIdxOf(fp) : null;
+            const det = storeDetections?.[j];
+            if (det && Object.keys(det).length > 0) {
+              this.instanceDetections.set(instBase + outInsts, det);
+            }
+            if (extra && store.instanceMetadata) {
+              const md = metadataRecord(store.instanceMetadata, j);
+              if (Object.keys(md).length > 0) {
+                this.instanceMeta.set(instBase + outInsts, md);
+              }
+            }
             instFlat[ii++] = instBase + outInsts;
             instFlat[ii++] = type;
             instFlat[ii++] = newFrameId;
@@ -17988,6 +22264,7 @@ var SlpStreamWriter = class {
                 predPtsFlat[ppi++] = numAt(qv, p);
                 predPtsFlat[ppi++] = numAt(qc, p);
                 predPtsFlat[ppi++] = numAt(qs, p);
+                extra?.predLabeled.push(labeledAt(ql, qv, p));
               }
               predWritten += ptEnd - ptStart;
             } else {
@@ -17998,54 +22275,23 @@ var SlpStreamWriter = class {
                 userPtsFlat[upi++] = numAt(py, p);
                 userPtsFlat[upi++] = numAt(pv, p);
                 userPtsFlat[upi++] = numAt(pc, p);
+                extra?.userLabeled.push(labeledAt(pl, pv, p));
               }
               userWritten += ptEnd - ptStart;
             }
-            instFlat[ii++] = numAt(idn.tracking_score, j);
+            const ts = numAt(idn.tracking_score, j);
+            instFlat[ii++] = v3 && type === 0 && !ts ? Number.NaN : ts;
             outInsts++;
           }
           this.writtenFrames.add(key);
         }
-        const emFrames = fi / 5;
-        const emInsts = ii / 10;
-        const emUserPts = upi / 4;
-        const emPredPts = ppi / 5;
-        appendMatrixRows(
-          this.file,
-          "frames",
+        this.appendPoseRows(
           framesFlat.subarray(0, fi),
-          emFrames,
-          5,
-          this.frameRows
-        );
-        this.frameRows += emFrames;
-        appendMatrixRows(
-          this.file,
-          "instances",
           instFlat.subarray(0, ii),
-          emInsts,
-          10,
-          this.instRows
-        );
-        this.instRows += emInsts;
-        appendMatrixRows(
-          this.file,
-          "points",
           userPtsFlat.subarray(0, upi),
-          emUserPts,
-          4,
-          this.pointRows
-        );
-        this.pointRows += emUserPts;
-        appendMatrixRows(
-          this.file,
-          "pred_points",
           predPtsFlat.subarray(0, ppi),
-          emPredPts,
-          5,
-          this.predPointRows
+          extra
         );
-        this.predPointRows += emPredPts;
       }
       this.collectStoreAnnotations(
         store,
@@ -18066,10 +22312,36 @@ var SlpStreamWriter = class {
    * writer's header (by identity); `from_predicted` links are resolved among the
    * batch. Intended for a bounded batch (the corrected subset), so it is not
    * windowed. Interleave freely with {@link appendStore}.
+   *
+   * Before anything is written, each frame, instance and annotation is
+   * checked against the format 3.0 file it was loaded from, if any: a record
+   * loaded with `format3: "view"` throws {@link SlpViewOnlyError}; unlabelled
+   * points of records loaded with `"edit"` are written as absent; those of
+   * other records follow `options.unlabeledAs` (see {@link UnlabeledAs},
+   * default `"error"`).
    */
-  appendFrames(frames) {
+  appendFrames(frames, options) {
     if (this.closed) throw new Error("SlpStreamWriter is closed");
     if (frames.length === 0) return;
+    const v3 = this.checkAppendLayout(options?.slpVersion, framesLayoutFacts(frames)) === "v3";
+    if (v3) {
+      enforceV3Layout(framesLegacyLosses(frames), options?.unlabeledAs);
+      checkV3Metadata(frames);
+      refuseFormat3FrameIdentities(frames, this.headerHas.identities);
+      for (const frame of frames) {
+        this.noteKinds(sourceMarkOf(frame));
+        for (const inst of frame.instances) this.noteKinds(sourceMarkOf(inst));
+        for (const box of frame.bboxes) this.noteKinds(sourceMarkOf(box));
+      }
+    } else {
+      enforceLegacyLayout(framesLegacyLosses(frames), options?.unlabeledAs);
+      refuseFormat3FrameLosses(frames);
+    }
+    const extra = v3 ? {
+      isNegative: [],
+      userLabeled: [],
+      predLabeled: []
+    } : void 0;
     try {
       const frameBase = this.frameRows;
       const instBase = this.instRows;
@@ -18093,7 +22365,7 @@ var SlpStreamWriter = class {
           localId.set(inst, localInstId);
           const skeletonId = skeletonIdForWrite(this.skeletons, inst, frame);
           const trackId = inst.track ? this.tracks.indexOf(inst.track) : -1;
-          const trackingScore = inst.trackingScore ?? 0;
+          const trackingScore = v3 && !(inst instanceof PredictedInstance) && !inst.trackingScore ? Number.NaN : inst.trackingScore ?? 0;
           let type = 0;
           let score = 0;
           let ptStart = 0;
@@ -18104,12 +22376,23 @@ var SlpStreamWriter = class {
             ptStart = predPts.length;
             emitInstancePoints(predPts, inst, true);
             ptEnd = predPts.length;
+            if (extra) pushLabeled(extra.predLabeled, inst);
           } else {
             ptStart = userPts.length;
             emitInstancePoints(userPts, inst, false);
             ptEnd = userPts.length;
+            if (extra) pushLabeled(extra.userLabeled, inst);
             if (inst.fromPredicted)
               links.push([localInstId, inst.fromPredicted]);
+          }
+          if (extra && Object.keys(inst.metadata ?? {}).length > 0) {
+            this.instanceMeta.set(instBase + localInstId, inst.metadata);
+          }
+          if (extra) {
+            this.instanceDetections.set(
+              instBase + localInstId,
+              inst
+            );
           }
           instRows.push([
             localInstId,
@@ -18132,7 +22415,12 @@ var SlpStreamWriter = class {
           instanceStart,
           instRows.length
         ]);
-        if (frame.isNegative) {
+        if (extra) {
+          extra.isNegative.push(frame.isNegative ? 1 : 0);
+          if (Object.keys(frame.metadata ?? {}).length > 0) {
+            this.frameMeta.set(frameBase + localFrameId, frame.metadata);
+          }
+        } else if (frame.isNegative) {
           this.negativeFrames.add(`${videoIndex}:${frame.frameIdx}`);
         }
         this.collectFrameAnnotations(frame, videoIndex, instBase, localId);
@@ -18190,21 +22478,7 @@ var SlpStreamWriter = class {
         predFlat[o + 3] = r[3];
         predFlat[o + 4] = r[4];
       }
-      appendMatrixRows(this.file, "frames", framesFlat, nF, 5, this.frameRows);
-      this.frameRows += nF;
-      appendMatrixRows(this.file, "instances", instFlat, nI, 10, this.instRows);
-      this.instRows += nI;
-      appendMatrixRows(this.file, "points", userFlat, nU, 4, this.pointRows);
-      this.pointRows += nU;
-      appendMatrixRows(
-        this.file,
-        "pred_points",
-        predFlat,
-        nP,
-        5,
-        this.predPointRows
-      );
-      this.predPointRows += nP;
+      this.appendPoseRows(framesFlat, instFlat, userFlat, predFlat, extra);
     } catch (e) {
       this.dispose();
       throw e;
@@ -18303,6 +22577,7 @@ var SlpStreamWriter = class {
    * contained mutate→write→restore (source annotations are left unchanged).
    */
   writePendingAnnotations() {
+    const v3 = this.layout === "v3" ? { carry: new CarrySession(null) } : null;
     const writeBucket = (bucket, fn) => {
       if (bucket.anns.length === 0) return;
       const saved = bucket.anns.map(
@@ -18313,7 +22588,15 @@ var SlpStreamWriter = class {
           bucket.anns[i].instance = null;
           bucket.anns[i]._instanceIdx = bucket.inst[i] >= 0 ? bucket.inst[i] : null;
         }
-        fn(this.file, bucket.anns, this.videos, this.tracks, [], bucket.ctx);
+        fn(
+          this.file,
+          bucket.anns,
+          this.videos,
+          this.tracks,
+          [],
+          bucket.ctx,
+          v3
+        );
       } finally {
         for (let i = 0; i < bucket.anns.length; i++) {
           bucket.anns[i].instance = saved[i][0];
@@ -18332,13 +22615,50 @@ var SlpStreamWriter = class {
         this.videos,
         this.tracks,
         [],
-        this.pendingLabelImages.ctx
+        this.pendingLabelImages.ctx,
+        v3
       );
     }
   }
   /** Write pending `negative_frames` and close the HDF5 file (shared finalize). */
   finalizeFile() {
+    withBoolMetadataNotice(() => this.finalizeTables());
+    this.file.close();
+  }
+  /** Write the pending annotations, links, metadata and negative frames. */
+  finalizeTables() {
     this.writePendingAnnotations();
+    if (this.layout === "v3") {
+      const detections = {
+        instance: Array.from(
+          { length: this.instRows },
+          (_, i) => this.instanceDetections.get(i) ?? {}
+        ),
+        centroid: this.pendingCentroids.anns,
+        mask: this.pendingMasks.anns,
+        bbox: this.pendingBboxes.anns,
+        roi: this.pendingRois.anns
+      };
+      const v3 = { carry: new CarrySession(null) };
+      writeIdentityLinks(this.file, this.identities, detections, v3);
+      writeCategoryLinks(this.file, detections, v3, this.categories);
+      writeEmbeddings(this.file, detections);
+      for (const [table, map, rows] of [
+        ["frames", this.frameMeta, this.frameRows],
+        ["instances", this.instanceMeta, this.instRows]
+      ]) {
+        if (map.size === 0) continue;
+        const records = Array.from({ length: rows }, (_, i) => ({
+          metadata: map.get(i)
+        }));
+        const kinds = this.metaKinds[table];
+        writeMetadataColumns(
+          this.file,
+          table,
+          metadataColumnsOf(records, table, (key) => kinds.get(key))
+        );
+      }
+    }
     if (this.negativeFrames.size > 0) {
       const rows = [];
       for (const key of this.negativeFrames) {
@@ -18354,7 +22674,6 @@ var SlpStreamWriter = class {
         "<i8"
       );
     }
-    this.file.close();
   }
   /** Finalize the file (writes `negative_frames` if any) and return its bytes. */
   close() {
@@ -18364,6 +22683,7 @@ var SlpStreamWriter = class {
     const fs = getH5FileSystem(this.module);
     const bytes = fs.readFile(this.memPath);
     fs.unlink(this.memPath);
+    if (this.headerLabels) this.rememberSave(this.headerLabels);
     return bytes;
   }
   /**
@@ -18411,6 +22731,7 @@ var SlpStreamWriter = class {
         }
       }
       if (sink.close) await sink.close();
+      if (this.headerLabels) this.rememberSave(this.headerLabels);
     } finally {
       fs.unlink(this.memPath);
     }
@@ -18433,13 +22754,27 @@ var SlpStreamWriter = class {
     }
   }
 };
-async function openSlpWriter(header) {
+async function openSlpWriter(header, options) {
+  const sourceFormat = header.sourceFormat;
+  refuseViewOnly({ sourceFormat, sessions: header.sessions });
+  const headerLabels = header instanceof Labels ? header : null;
+  const layout = decideLayout(
+    [
+      {
+        remembered: headerLabels?._slpLayout ?? null,
+        editChoice: sourceFormat?.access === "edit",
+        keep: sourceFormat?.access === "keep" || sessionsKeep(header.sessions ?? []),
+        reasons: () => []
+      }
+    ],
+    options?.slpVersion
+  );
   const module = await getH5Module();
   ensureH5StagingDir(module);
   const memPath = `/tmp/sleap_stream_${Date.now()}_${Math.random().toString(16).slice(2)}.slp`;
   const file = new module.File(memPath, "w");
   try {
-    const headerLabels = new Labels({
+    const frameless = new Labels({
       labeledFrames: [],
       videos: header.videos,
       skeletons: header.skeletons,
@@ -18447,21 +22782,53 @@ async function openSlpWriter(header) {
       suggestions: header.suggestions ?? [],
       sessions: header.sessions ?? [],
       identities: header.identities ?? [],
+      categories: header.categories ?? [],
       provenance: header.provenance ?? {}
     });
-    writeMetadata(file, headerLabels);
-    writeVideos(file, headerLabels.videos);
-    writeVideoCrops(file, headerLabels.videos);
-    writeTracks(file, headerLabels.tracks);
-    writeSuggestions(file, headerLabels.suggestions, headerLabels.videos);
-    writeIdentities(file, headerLabels.identities);
+    writeMetadata(file, frameless, layout);
+    writeVideos(file, frameless.videos);
+    writeVideoCrops(file, frameless.videos);
+    writeTracks(file, frameless.tracks);
+    writeSuggestions(file, frameless.suggestions, frameless.videos);
+    writeIdentities(file, frameless.identities);
     writeSessions(
       file,
-      headerLabels.sessions,
-      headerLabels.videos,
+      frameless.sessions,
+      frameless.videos,
       [],
-      headerLabels.identities
+      frameless.identities,
+      layout === "v3" ? { carry: new CarrySession(null) } : null
     );
+    if (layout !== "v3") {
+      writeCategoryLinks(
+        file,
+        { instance: [], centroid: [], mask: [], bbox: [], roi: [] },
+        null,
+        frameless.categories
+      );
+    }
+    if (layout === "v3") {
+      for (const table of ["frames", "instances", "points", "pred_points"]) {
+        createAppendableColumnTable(file, table);
+      }
+      const writer2 = new SlpStreamWriter(
+        module,
+        file,
+        memPath,
+        {
+          videos: header.videos,
+          skeletons: header.skeletons,
+          tracks: header.tracks ?? [],
+          identities: header.identities ?? [],
+          categories: header.categories ?? [],
+          sessions: header.sessions ?? []
+        },
+        layout,
+        headerLabels
+      );
+      if (options?.savedToSource) savedToSourceWriters.add(writer2);
+      return writer2;
+    }
     createAppendableMatrixDataset(file, "frames", FRAMES_FIELDS, "<i8");
     createAppendableMatrixDataset(file, "instances", INSTANCES_FIELDS, "<d");
     createAppendableMatrixDataset(file, "points", POINTS_FIELDS, "<f8");
@@ -18482,11 +22849,22 @@ async function openSlpWriter(header) {
     }
     throw e;
   }
-  return new SlpStreamWriter(module, file, memPath, {
-    videos: header.videos,
-    skeletons: header.skeletons,
-    tracks: header.tracks ?? []
-  });
+  const writer = new SlpStreamWriter(
+    module,
+    file,
+    memPath,
+    {
+      videos: header.videos,
+      skeletons: header.skeletons,
+      tracks: header.tracks ?? [],
+      identities: header.identities ?? [],
+      sessions: header.sessions ?? []
+    },
+    layout,
+    headerLabels
+  );
+  if (options?.savedToSource) savedToSourceWriters.add(writer);
+  return writer;
 }
 function skeletonSignature(skeletons) {
   return JSON.stringify(
@@ -18501,6 +22879,21 @@ async function buildMergedWriter(stores, options) {
   if (stores.length === 0) {
     throw new Error("merging SLP stores requires at least one store");
   }
+  for (const store of stores) refuseViewOnly(store);
+  const layout = decideLayout(
+    stores.map(storeLayoutFacts),
+    options?.slpVersion
+  );
+  for (const store of stores) {
+    refuseFormat3StoreLosses(
+      store,
+      {
+        identities: (options?.identities ?? []).length > 0,
+        sessions: (options?.sessions ?? []).length > 0
+      },
+      layout === "v3"
+    );
+  }
   const sig = skeletonSignature(stores[0].skeletons);
   for (let i = 1; i < stores.length; i++) {
     if (skeletonSignature(stores[i].skeletons) !== sig) {
@@ -18511,15 +22904,19 @@ async function buildMergedWriter(stores, options) {
   }
   const videos = stores.flatMap((s) => s.videos);
   const tracks = stores.flatMap((s) => s.tracks);
-  const writer = await openSlpWriter({
-    skeletons: stores[0].skeletons,
-    videos,
-    tracks,
-    suggestions: options?.suggestions,
-    identities: options?.identities,
-    sessions: options?.sessions,
-    provenance: options?.provenance
-  });
+  const writer = await openSlpWriter(
+    {
+      skeletons: stores[0].skeletons,
+      videos,
+      tracks,
+      suggestions: options?.suggestions,
+      identities: options?.identities,
+      categories: options?.categories,
+      sessions: options?.sessions,
+      provenance: options?.provenance
+    },
+    { slpVersion: layout }
+  );
   try {
     let videoOffset = 0;
     let trackOffset = 0;
@@ -18529,7 +22926,8 @@ async function buildMergedWriter(stores, options) {
         trackOffset,
         skeletonOffset: 0,
         // shared skeletons (validated)
-        windowFrames: options?.windowFrames
+        windowFrames: options?.windowFrames,
+        slpVersion: layout
       });
       videoOffset += store.videos.length;
       trackOffset += store.tracks.length;
@@ -18549,17 +22947,54 @@ async function saveSlpMergedToSink(stores, sink, options) {
   await writer.writeToSink(sink, { chunkBytes: options?.chunkBytes });
 }
 async function saveSlpToBytes(labels, options) {
-  return writeSlpBytes(labels, options, { includeEmbeddedData: true });
+  const { bytes, commit } = await writeSlpBytes(labels, options, {
+    includeEmbeddedData: true
+  });
+  commit();
+  return bytes;
 }
 async function saveSlpStructureToBytes(labels, options) {
-  return writeSlpBytes(labels, options, { includeEmbeddedData: false });
+  const { bytes, commit } = await writeSlpBytes(labels, options, {
+    includeEmbeddedData: false
+  });
+  commit();
+  return bytes;
 }
 async function writeSlpBytes(labels, options, { includeEmbeddedData }) {
+  refuseViewOnly(labels);
+  const imageFormat = checkEmbedImageFormat(
+    options?.imageFormat,
+    options?.imageQuality
+  );
+  checkPreviewOption(options?.preview);
+  const layout = resolveSlpVersion(
+    labels,
+    checkSlpVersion(options?.slpVersion)
+  );
+  const bytes = await writeSlpBytesIn(labels, options, layout, {
+    includeEmbeddedData,
+    imageFormat
+  });
+  const commit = options?.savedToSource ? (() => {
+    const applySource = captureSourceState(labels, true);
+    return () => {
+      rememberSavedLayout(labels, layout);
+      applySource();
+    };
+  })() : () => {
+  };
+  return { bytes, commit };
+}
+async function writeSlpBytesIn(labels, options, layout, {
+  includeEmbeddedData,
+  imageFormat
+}) {
   const embedMode = options?.embed ?? false;
   const hasEmbeddedToPreserve = embedMode !== "source" && labels.videos.some(isRawCopyable);
   const doEmbed = embedMode !== false && embedMode !== "source" || hasEmbeddedToPreserve;
   if (labels.isLazy) {
-    if (doEmbed) {
+    const store = labels._lazyDataStore;
+    if (doEmbed || store && hasSkippedInstanceRows(store.instancesData) || layout === "v3" && store && !lazyStoreWritableAsV3(store)) {
       labels.materialize();
     } else {
       let lazyWriteLabels = labels;
@@ -18577,12 +23012,38 @@ async function writeSlpBytes(labels, options, { includeEmbeddedData }) {
         }
       }
       if (proceedWithFastPath) {
+        const lazyStore = lazyWriteLabels._lazyDataStore;
+        if (lazyStore && layout === "v3") {
+          const losses = storeLegacyLosses(lazyStore);
+          enforceV3Layout(losses, options?.unlabeledAs);
+          metadataColumnsOf(
+            [
+              ...lazyStore._undistributedBboxes,
+              ...[...lazyStore._bboxByFrame.values()].flat()
+            ],
+            "bboxes"
+          );
+        } else if (lazyStore) {
+          enforceLegacyLayout(
+            storeLegacyLosses(lazyStore),
+            options?.unlabeledAs
+          );
+          dropCarryForV2(lazyStore);
+        }
+        const lazyPreviews = await resolvePreviewFrames(labels, {
+          preview: options?.preview,
+          doEmbed,
+          targetVideos: lazyWriteLabels.videos,
+          readVideos: labels.videos
+        });
         const module2 = await getH5Module();
         ensureH5StagingDir(module2);
         const memPath2 = `/tmp/sleap_output_${Date.now()}_${Math.random().toString(16).slice(2)}.slp`;
         const file2 = new module2.File(memPath2, "w");
         try {
-          writeSlpToFileLazy(file2, lazyWriteLabels);
+          withBoolMetadataNotice(
+            () => writeSlpToFileLazy(file2, lazyWriteLabels, layout, lazyPreviews)
+          );
         } finally {
           file2.close();
         }
@@ -18591,6 +23052,30 @@ async function writeSlpBytes(labels, options, { includeEmbeddedData }) {
         fs2.unlink(memPath2);
         return bytes;
       }
+    }
+  }
+  if (layout === "v3") {
+    enforceV3Layout(
+      framesLegacyLosses(
+        labels.labeledFrames,
+        labels._staticRois,
+        labels._rawLegacyPoints
+      ),
+      options?.unlabeledAs
+    );
+    checkV3Metadata(labels.labeledFrames);
+  } else {
+    enforceLegacyLayout(
+      framesLegacyLosses(
+        labels.labeledFrames,
+        labels._staticRois,
+        labels._rawLegacyPoints
+      ),
+      options?.unlabeledAs
+    );
+    for (const table of carriedNotEdited(labels._carriedColumns)) {
+      const carried = labels._carriedColumns?.tables.get(table.slice(1));
+      if (carried) warnDropped(table.slice(1), carried, "legacy");
     }
   }
   let writeLabels2 = labels;
@@ -18603,16 +23088,21 @@ async function writeSlpBytes(labels, options, { includeEmbeddedData }) {
       labeledFrames: labels.labeledFrames.map((frame) => {
         const videoIdx = labels.videos.indexOf(frame.video);
         const restoredVideo = videoIdx >= 0 ? restoredVideos[videoIdx] : frame.video;
-        return new LabeledFrame({
-          video: restoredVideo,
-          frameIdx: frame.frameIdx,
-          instances: frame.instances,
-          centroids: frame.centroids,
-          bboxes: frame.bboxes,
-          masks: frame.masks,
-          labelImages: frame.labelImages,
-          rois: frame.rois
-        });
+        return keepSourceMark(
+          frame,
+          new LabeledFrame({
+            video: restoredVideo,
+            frameIdx: frame.frameIdx,
+            instances: frame.instances,
+            centroids: frame.centroids,
+            bboxes: frame.bboxes,
+            masks: frame.masks,
+            labelImages: frame.labelImages,
+            rois: frame.rois,
+            metadata: frame.metadata,
+            isNegative: frame.isNegative
+          })
+        );
       }),
       videos: restoredVideos,
       skeletons: labels.skeletons,
@@ -18621,8 +23111,23 @@ async function writeSlpBytes(labels, options, { includeEmbeddedData }) {
       sessions: labels.sessions,
       provenance: labels.provenance,
       rois: labels._staticRois,
-      identities: labels.identities
+      identities: labels.identities,
+      categories: labels.categories,
+      previewFrames: labels.previewFrames.map((pf) => {
+        const idx = labels.videos.indexOf(pf.video);
+        const targetVideo = idx >= 0 ? restoredVideos[idx] : pf.video;
+        return targetVideo === pf.video ? pf : new PreviewFrame({
+          video: targetVideo,
+          frameIdx: pf.frameIdx,
+          origWidth: pf.origWidth,
+          origHeight: pf.origHeight,
+          width: pf.width,
+          height: pf.height,
+          data: pf.data
+        });
+      })
     });
+    writeLabels2._carriedColumns = labels._carriedColumns;
   }
   const module = await getH5Module();
   ensureH5StagingDir(module);
@@ -18632,13 +23137,25 @@ async function writeSlpBytes(labels, options, { includeEmbeddedData }) {
     embedMode,
     options?.onProgress,
     options?.embedAllVideos ?? true,
-    { readFrames: includeEmbeddedData }
+    {
+      readFrames: includeEmbeddedData,
+      imageFormat,
+      imageQuality: embedQuality(options?.imageQuality)
+    }
   ) : null;
+  const previewFrames = await resolvePreviewFrames(labels, {
+    preview: options?.preview,
+    doEmbed,
+    targetVideos: writeLabels2.videos,
+    readVideos: labels.videos
+  });
   const fs = getH5FileSystem(module);
   const file = new module.File(memPath, "w");
   try {
     try {
-      writeSlpToFile(file, writeLabels2, plan);
+      withBoolMetadataNotice(
+        () => writeSlpToFile(file, writeLabels2, plan, layout, previewFrames)
+      );
       if (includeEmbeddedData && plan && plan.size > 0) {
         await writeEmbeddedVideoData(file, labels, plan, options?.onProgress);
       }
@@ -18654,14 +23171,16 @@ async function writeSlpBytes(labels, options, { includeEmbeddedData }) {
   }
 }
 async function writeSlp(filename, labels, options) {
-  const bytes = await saveSlpToBytes(labels, options);
-  if (_writeToFile) {
-    await _writeToFile(filename, bytes);
-  } else {
+  if (!_writeToFile) {
     throw new Error(
       "writeSlp requires a Node.js environment for file I/O. Use saveSlpToBytes() to get the SLP data as a Uint8Array in the browser."
     );
   }
+  const { bytes, commit } = await writeSlpBytes(labels, options, {
+    includeEmbeddedData: true
+  });
+  await _writeToFile(filename, bytes);
+  commit();
 }
 function buildMetadataJson(labels) {
   const { skeletons, nodes } = serializeSkeletons(labels.skeletons);
@@ -18677,7 +23196,7 @@ function buildMetadataJson(labels) {
   };
   return JSON.stringify(metadata);
 }
-function writeMetadata(file, labels) {
+function writeMetadata(file, labels, layout = "v2") {
   const metadataJson = buildMetadataJson(labels);
   const hasRoiInstance = labels.rois.some((roi) => roi.instance !== null);
   const hasIdentities = (labels.identities?.length ?? 0) > 0;
@@ -18714,9 +23233,14 @@ function writeMetadata(file, labels) {
   if (sessionsHaveFrameGroups(labels.sessions)) {
     formatId = Math.max(formatId, 2.8);
   }
+  if (layout === "v3") formatId = Math.max(formatId, SLP_FORMAT3_ID);
   file.create_group("metadata");
   const metadataGroup = file.get("metadata");
-  metadataGroup.create_attribute("format_id", formatId);
+  if (layout === "v3") {
+    metadataGroup.create_attribute("format_id", formatId, null, "<d");
+  } else {
+    metadataGroup.create_attribute("format_id", formatId);
+  }
   setStringAttr(metadataGroup, "json", metadataJson);
 }
 function serializeSkeletons(skeletons) {
@@ -18783,8 +23307,20 @@ function writeVideos(file, videos) {
   const payload = videos.map((video) => JSON.stringify(serializeVideo(video)));
   file.create_dataset({ name: "videos_json", data: payload });
 }
+function tiffBackendOf(backend) {
+  let cur = backend;
+  while (cur) {
+    if (cur instanceof TiffVideoBackend) return cur;
+    if (cur instanceof CropVideoBackend || cur instanceof GrayscaleVideoBackend) {
+      cur = cur.inner;
+    } else {
+      return null;
+    }
+  }
+  return null;
+}
 function serializeVideo(video) {
-  const backend = { ...video.backendMetadata ?? {} };
+  let backend = { ...video.backendMetadata ?? {} };
   if (Array.isArray(video.filename)) {
     backend.filenames = video.filename;
     backend.filename = video.filename[0] ?? "";
@@ -18828,6 +23364,30 @@ function serializeVideo(video) {
   delete backend.crop;
   delete backend.crop_fill;
   delete backend.source_shape;
+  const tiff = tiffBackendOf(liveBackend);
+  if (tiff) {
+    const {
+      type: _type,
+      shape,
+      filename,
+      grayscale: _grayscale,
+      keep_open: _keepOpen,
+      format: _format,
+      fps,
+      dataset: _dataset,
+      ...rest
+    } = backend;
+    backend = {
+      type: "TiffVideo",
+      shape: shape ?? null,
+      filename,
+      grayscale: video.grayscale,
+      keep_open: tiff.keepOpen,
+      format: tiff.format,
+      fps: fps ?? null,
+      ...rest
+    };
+  }
   const entry = {
     filename: video.filename,
     backend
@@ -18956,7 +23516,7 @@ function ownerCollections(c) {
     [OWNER_ROI, c.roi]
   ];
 }
-function writeIdentityLinks(file, identities, c) {
+function writeIdentityLinks(file, identities, c, v3) {
   if (!identities.length) return;
   const idToIdx = new Map(identities.map((id, i) => [id, i]));
   const rows = [];
@@ -18975,6 +23535,10 @@ function writeIdentityLinks(file, identities, c) {
   }
   if (!rows.length) return;
   if (!file.get("identity")) file.create_group("identity");
+  if (v3) {
+    writeLinkTableV3(file, "identity", rows, v3);
+    return;
+  }
   createMatrixDataset(
     file,
     "identity/links",
@@ -19033,24 +23597,14 @@ function writeEmbeddings(file, c) {
     (d) => d.categoryEmbedding
   );
 }
-function collectCategoryCatalog(c) {
-  const seen = /* @__PURE__ */ new Set();
-  const catalog = [];
-  for (const [, list] of ownerCollections(c)) {
-    for (const det of list) {
-      const cat = det.category;
-      if (cat && !seen.has(cat)) {
-        seen.add(cat);
-        catalog.push(cat);
-      }
+function writeCategoryLinks(file, c, v3, categories) {
+  const used = function* () {
+    for (const [, list] of ownerCollections(c)) {
+      for (const det of list) yield det.category;
     }
-  }
-  return catalog;
-}
-function writeCategoryLinks(file, c) {
-  const catalog = collectCategoryCatalog(c);
-  if (!catalog.length) return;
-  const catToIdx = new Map(catalog.map((n, i) => [n, i]));
+  };
+  const catalog = categoryCatalogForWrite(categories, used());
+  if (!catalog.names.length) return;
   const rows = [];
   for (const [ownerType, list] of ownerCollections(c)) {
     list.forEach((det, ownerId) => {
@@ -19059,14 +23613,30 @@ function writeCategoryLinks(file, c) {
       rows.push([
         ownerType,
         ownerId,
-        catToIdx.get(cat),
+        catalog.index.get(cat),
         det.categoryScore ?? Number.NaN
       ]);
     });
   }
-  if (!rows.length) return;
   file.create_group("categories");
-  file.create_dataset({ name: "categories/name", data: catalog });
+  file.create_dataset({ name: "categories/name", data: catalog.names });
+  const { owners, keys, values } = catalog.metadata;
+  if (owners.length) {
+    file.create_dataset({
+      name: "categories/meta_owner",
+      data: new Int32Array(owners),
+      shape: [owners.length],
+      dtype: "<i"
+      // int32, as Python writes it (see writeIdentities)
+    });
+    file.create_dataset({ name: "categories/meta_key", data: keys });
+    file.create_dataset({ name: "categories/meta_val", data: values });
+  }
+  if (!rows.length) return;
+  if (v3) {
+    writeLinkTableV3(file, "categories", rows, v3);
+    return;
+  }
   createMatrixDataset(
     file,
     "categories/links",
@@ -19075,17 +23645,46 @@ function writeCategoryLinks(file, c) {
     "<d"
   );
 }
+function writeLinkTableV3(file, catalog, rows, v3) {
+  const index = catalog === "identity" ? "identity" : "category";
+  const table = `${catalog}/links`;
+  writeColumnTable(
+    file,
+    table,
+    rowColumns(
+      rows,
+      ["owner_type", "owner_id", `${index}_idx`, `${index}_score`],
+      v3LinkColumns(index)
+    ),
+    {
+      resizable: true,
+      carried: v3.carry.columnsFor(
+        table,
+        rows.map((row) => [row[0], row[1], row[2]])
+      )
+    }
+  );
+}
 function anyDetection(labels, pred) {
   const any = (list) => list.some(pred);
   return labels.labeledFrames.some((f) => any(f.instances)) || any(labels.masks) || any(labels.centroids) || any(labels.bboxes) || any(labels.rois);
 }
 function hasPerDetectionIdentity(labels) {
+  const store = labels.isLazy ? labels._lazyDataStore : null;
+  if (store?._instanceIdentityLinks?.size || store?._instanceEmbeddings?.size) {
+    return true;
+  }
   return anyDetection(
     labels,
     (d) => d.identity != null || d.identityEmbedding != null
   );
 }
 function hasPerDetectionCategory(labels) {
+  if (labels.categories.length > 0) return true;
+  const store = labels.isLazy ? labels._lazyDataStore : null;
+  if (store?._instanceCategoryLinks?.size || store?._instanceCategoryEmbeddings?.size) {
+    return true;
+  }
   return anyDetection(
     labels,
     (d) => d.category != null && d.category !== "" || d.categoryEmbedding != null
@@ -19192,7 +23791,7 @@ function createGzipFloatMatrix(file, name, rows, ncols) {
     compression_opts: 1
   });
 }
-function writeSessions(file, sessions, videos, labeledFrames, identities) {
+function writeSessions(file, sessions, videos, labeledFrames, identities, v3) {
   const labeledFrameIndex = /* @__PURE__ */ new Map();
   labeledFrames.forEach((lf, idx) => {
     labeledFrameIndex.set(lf, idx);
@@ -19204,6 +23803,9 @@ function writeSessions(file, sessions, videos, labeledFrames, identities) {
   const igMeta = [];
   const pts3dRows = [];
   const predPts3dRows = [];
+  const fgOwners = [];
+  const igOwners = [];
+  const memberOwners = [];
   const sessionsJson = [];
   for (const session of sessions) {
     const { calibration, camcorder_to_video_idx_map } = sessionCalibrationDict(
@@ -19223,6 +23825,7 @@ function writeSessions(file, sessions, videos, labeledFrames, identities) {
           labeledFrameIndex
         )) {
           memberRows.push(m);
+          memberOwners.push([group, session.cameraGroup.cameras[m[0]]]);
         }
         const memberEnd = memberRows.length;
         let identityIdx = -1;
@@ -19265,6 +23868,7 @@ function writeSessions(file, sessions, videos, labeledFrames, identities) {
           }
           if (inst3d?.score != null) i3dScore = inst3d.score;
         }
+        igOwners.push([group]);
         igRows.push([
           identityIdx,
           score,
@@ -19281,6 +23885,7 @@ function writeSessions(file, sessions, videos, labeledFrames, identities) {
       }
       const igEnd = igRows.length;
       fgRows.push([frameGroup.frameIdx, igStart, igEnd]);
+      fgOwners.push([frameGroup]);
       fgMeta.push(
         frameGroup.metadata && Object.keys(frameGroup.metadata).length ? JSON.stringify(frameGroup.metadata) : ""
       );
@@ -19288,9 +23893,9 @@ function writeSessions(file, sessions, videos, labeledFrames, identities) {
     const fgEnd = fgRows.length;
     sessionsJson.push(
       JSON.stringify({
+        ...session.metadata ?? {},
         calibration,
         camcorder_to_video_idx_map,
-        metadata: session.metadata ?? {},
         fg_start: fgStart,
         fg_end: fgEnd
       })
@@ -19299,6 +23904,39 @@ function writeSessions(file, sessions, videos, labeledFrames, identities) {
   file.create_dataset({ name: "sessions_json", data: sessionsJson });
   if (fgRows.length > 0) {
     file.create_group("session_data");
+  }
+  if (fgRows.length > 0 && v3) {
+    const tables = [
+      [
+        "frame_groups",
+        fgRows,
+        SESSION_FRAME_GROUP_FIELDS,
+        V3_FRAME_GROUP_COLUMNS,
+        fgOwners
+      ],
+      [
+        "instance_groups",
+        igRows,
+        SESSION_INSTANCE_GROUP_FIELDS,
+        V3_INSTANCE_GROUP_COLUMNS,
+        igOwners
+      ],
+      [
+        "instance_group_members",
+        memberRows,
+        SESSION_INSTANCE_GROUP_MEMBER_FIELDS,
+        V3_MEMBER_COLUMNS,
+        memberOwners
+      ]
+    ];
+    for (const [name, rows, fields, spec, owners] of tables) {
+      const table = `session_data/${name}`;
+      writeColumnTable(file, table, rowColumns(rows, fields, spec), {
+        resizable: true,
+        carried: v3.carry.columnsFor(table, owners)
+      });
+    }
+  } else if (fgRows.length > 0) {
     createMatrixDataset(
       file,
       "session_data/frame_groups",
@@ -19320,6 +23958,8 @@ function writeSessions(file, sessions, videos, labeledFrames, identities) {
       SESSION_INSTANCE_GROUP_MEMBER_FIELDS,
       "<d"
     );
+  }
+  if (fgRows.length > 0) {
     if (pts3dRows.length > 0) {
       createGzipFloatMatrix(file, "session_data/points_3d", pts3dRows, 3);
     }
@@ -19355,10 +23995,12 @@ function emitInstancePoints(target, instance, predicted) {
       `Instance has ${pts.length} point(s) but its skeleton "${instance.skeleton.name ?? "?"}" has ${nNodes} node(s); padding/truncating to the node count so the written SLP stays self-consistent (a mismatch would break the Python reader).`
     );
   }
+  const labeled = instance._labeled;
   for (let i = 0; i < nNodes; i++) {
     const p = pts[i];
     if (p) {
-      const row = [p.xy[0], p.xy[1], p.visible ? 1 : 0, p.complete ? 1 : 0];
+      const absent = labeled !== null && !labeled[i] && !p.visible;
+      const row = absent ? [Number.NaN, Number.NaN, 0, p.complete ? 1 : 0] : [p.xy[0], p.xy[1], p.visible ? 1 : 0, p.complete ? 1 : 0];
       if (predicted) row.push(p.score ?? 0);
       target.push(row);
     } else {
@@ -19378,6 +24020,8 @@ function buildNegativeFrameRows(labels) {
   return rows;
 }
 function buildLabelTableRows(labels) {
+  refuseViewOnly(labels);
+  refuseViewOnlyRecords(labels.labeledFrames, labels._staticRois);
   const frames = [];
   const instances = [];
   const points = [];
@@ -19475,10 +24119,465 @@ function writeNegativeFrames(file, labels) {
     NEGATIVE_FRAME_COMPOUND_FIELDS
   );
 }
+var V3_FRAME_COLUMNS = [
+  ["video", "i8"],
+  ["frame_idx", "i8"],
+  ["instance_id_start", "i8"],
+  ["instance_id_end", "i8"],
+  ["is_negative", "bool"]
+];
+var V3_INSTANCE_COLUMNS = [
+  ["instance_type", "u1"],
+  ["frame_id", "i8"],
+  ["skeleton", "i8"],
+  ["track", "i8"],
+  ["from_predicted", "i8"],
+  ["score", "f8"],
+  ["point_id_start", "i8"],
+  ["point_id_end", "i8"],
+  ["tracking_score", "f8"]
+];
+var V3_POINT_COLUMNS = [
+  ["x", "f8"],
+  ["y", "f8"],
+  ["visible", "bool"],
+  ["verified", "bool"],
+  ["labeled", "bool"]
+];
+var V3_PRED_POINT_COLUMNS = [
+  ...V3_POINT_COLUMNS,
+  ["score", "f8"]
+];
+function emptyColumns(spec) {
+  return Object.fromEntries(spec.map(([name]) => [name, []]));
+}
+function emitInstancePointsV3(target, instance, predicted) {
+  const nNodes = instance.skeleton.nodeNames.length;
+  const n = instance._n;
+  if (n !== nNodes && !_spanWarned.has(instance.skeleton.name ?? "")) {
+    _spanWarned.add(instance.skeleton.name ?? "");
+    console.warn(
+      `Instance has ${n} point(s) but its skeleton "${instance.skeleton.name ?? "?"}" has ${nNodes} node(s); padding/truncating to the node count so the written SLP stays self-consistent (a mismatch would break the Python reader).`
+    );
+  }
+  const xy = instance._xy;
+  const visible = instance._visible;
+  const complete = instance._complete;
+  const labeledCol = instance._labeled;
+  const score = instance._score;
+  for (let i = 0; i < nNodes; i++) {
+    if (i < n) {
+      const vis = visible[i] ? 1 : 0;
+      const labeled = labeledCol && !labeledCol[i] && !vis ? 0 : 1;
+      target.x.push(labeled ? xy[2 * i] : Number.NaN);
+      target.y.push(labeled ? xy[2 * i + 1] : Number.NaN);
+      target.visible.push(vis);
+      target.verified.push(complete[i] ? 1 : 0);
+      target.labeled.push(labeled);
+      if (predicted) target.score.push(score ? score[i] : Number.NaN);
+    } else {
+      target.x.push(Number.NaN);
+      target.y.push(Number.NaN);
+      target.visible.push(0);
+      target.verified.push(0);
+      target.labeled.push(1);
+      if (predicted) target.score.push(0);
+    }
+  }
+}
+function buildPoseColumnsV3(labels) {
+  const frames = emptyColumns(V3_FRAME_COLUMNS);
+  const instances = emptyColumns(V3_INSTANCE_COLUMNS);
+  const points = emptyColumns(V3_POINT_COLUMNS);
+  const predPoints = emptyColumns(V3_PRED_POINT_COLUMNS);
+  const instanceIndex = /* @__PURE__ */ new Map();
+  const predictedLinks = [];
+  let nInstances = 0;
+  for (const labeledFrame of labels.labeledFrames) {
+    const frameId = frames.video.length;
+    const instanceStart = nInstances;
+    for (const instance of labeledFrame.instances) {
+      const instanceId = nInstances++;
+      instanceIndex.set(instance, instanceId);
+      const predicted = instance instanceof PredictedInstance;
+      const target = predicted ? predPoints : points;
+      const pointStart = target.x.length;
+      emitInstancePointsV3(target, instance, predicted);
+      if (!predicted && instance.fromPredicted) {
+        predictedLinks.push([instanceId, instance.fromPredicted]);
+      }
+      instances.instance_type.push(predicted ? 1 : 0);
+      instances.frame_id.push(frameId);
+      instances.skeleton.push(
+        skeletonIdForWrite(labels.skeletons, instance, labeledFrame)
+      );
+      instances.track.push(
+        instance.track ? labels.tracks.indexOf(instance.track) : -1
+      );
+      instances.from_predicted.push(-1);
+      instances.score.push(
+        predicted ? instance.score ?? 0 : 0
+      );
+      instances.point_id_start.push(pointStart);
+      instances.point_id_end.push(target.x.length);
+      instances.tracking_score.push(
+        !predicted && !instance.trackingScore ? Number.NaN : instance.trackingScore ?? Number.NaN
+      );
+    }
+    frames.video.push(Math.max(0, labels.videos.indexOf(labeledFrame.video)));
+    frames.frame_idx.push(labeledFrame.frameIdx);
+    frames.instance_id_start.push(instanceStart);
+    frames.instance_id_end.push(nInstances);
+    frames.is_negative.push(labeledFrame.isNegative ? 1 : 0);
+  }
+  for (const [instanceId, source] of predictedLinks) {
+    instances.from_predicted[instanceId] = instanceIndex.get(source) ?? -1;
+  }
+  return { frames, instances, points, predPoints };
+}
+function metadataKindHint(records, table) {
+  const kinds = /* @__PURE__ */ new Map();
+  const seen = /* @__PURE__ */ new Set();
+  for (const record of records) {
+    const mark = sourceMarkOf(record);
+    if (!mark?.metadataKinds || seen.has(mark)) continue;
+    seen.add(mark);
+    for (const [key, kind] of Object.entries(mark.metadataKinds[table])) {
+      if (kinds.get(key) !== "float") kinds.set(key, kind);
+    }
+  }
+  return (key) => kinds.get(key);
+}
+function specColumns(spec, columns) {
+  return spec.map(([name, type]) => ({ name, type, values: columns[name] }));
+}
+function poseCarryKeys(labels) {
+  const frames = [];
+  const instances = [];
+  const points = [];
+  const predPoints = [];
+  for (const frame of labels.labeledFrames) {
+    frames.push([frame]);
+    for (const instance of frame.instances) {
+      instances.push([instance]);
+      (instance instanceof PredictedInstance ? predPoints : points).push([
+        instance,
+        instance._xy
+      ]);
+    }
+  }
+  return { frames, instances, points, predPoints };
+}
+function writePoseTablesV3(file, labels, carry) {
+  const pose = buildPoseColumnsV3(labels);
+  const keys = poseCarryKeys(labels);
+  const allInstances = labels.labeledFrames.flatMap((f) => f.instances);
+  writeColumnTable(file, "points", specColumns(V3_POINT_COLUMNS, pose.points), {
+    carried: carry.columnsFor("points", keys.points)
+  });
+  writeColumnTable(
+    file,
+    "pred_points",
+    specColumns(V3_PRED_POINT_COLUMNS, pose.predPoints),
+    { carried: carry.columnsFor("pred_points", keys.predPoints) }
+  );
+  writeColumnTable(
+    file,
+    "instances",
+    specColumns(V3_INSTANCE_COLUMNS, pose.instances),
+    { carried: carry.columnsFor("instances", keys.instances) }
+  );
+  writeMetadataColumns(
+    file,
+    "instances",
+    metadataColumnsOf(
+      allInstances,
+      "instances",
+      metadataKindHint(allInstances, "instances")
+    )
+  );
+  writeColumnTable(file, "frames", specColumns(V3_FRAME_COLUMNS, pose.frames), {
+    carried: carry.columnsFor("frames", keys.frames)
+  });
+  writeMetadataColumns(
+    file,
+    "frames",
+    metadataColumnsOf(
+      labels.labeledFrames,
+      "frames",
+      metadataKindHint(labels.labeledFrames, "frames")
+    )
+  );
+}
+function checkV3Metadata(frames, extraBoxes = []) {
+  metadataColumnsOf(frames, "frames");
+  metadataColumnsOf(
+    frames.flatMap((f) => f.instances),
+    "instances"
+  );
+  metadataColumnsOf(
+    [...frames.flatMap((f) => f.bboxes), ...extraBoxes],
+    "bboxes"
+  );
+}
+function lazyStoreWritableAsV3(store) {
+  if (store.formatId < 1.1) return false;
+  const fd = store.framesData;
+  const idn = store.instancesData;
+  const nFrames = (fd.frame_idx ?? []).length;
+  const nInst = (idn.instance_type ?? []).length;
+  const frameIds = fd.frame_id ?? [];
+  const instIds = idn.instance_id ?? [];
+  for (let i = 0; i < frameIds.length; i++) {
+    if (Number(frameIds[i]) !== i) return false;
+  }
+  for (let i = 0; i < instIds.length; i++) {
+    if (Number(instIds[i]) !== i) return false;
+  }
+  let expected = 0;
+  for (let r = 0; r < nFrames; r++) {
+    const start = numAt(fd.instance_id_start, r);
+    const end = numAt(fd.instance_id_end, r);
+    if (start !== expected || end < start) return false;
+    for (let j = start; j < end; j++) {
+      if (numAt(idn.frame_id, j) !== r) return false;
+    }
+    expected = end;
+  }
+  if (expected !== nInst) return false;
+  if (store.negativeFrames.size > 0) {
+    const rows = /* @__PURE__ */ new Set();
+    for (let r = 0; r < nFrames; r++) {
+      rows.add(`${numAt(fd.video, r)}:${numAt(fd.frame_idx, r)}`);
+    }
+    for (const key of store.negativeFrames) if (!rows.has(key)) return false;
+  }
+  return true;
+}
+function writeLazyPoseTablesV3(file, store) {
+  const fd = store.framesData;
+  const idn = store.instancesData;
+  const nFrames = (fd.frame_idx ?? []).length;
+  const nInst = (idn.instance_type ?? []).length;
+  const videoIdMap = buildVideoIdMap(fd, store.videos);
+  const isNegative = new Uint8Array(nFrames);
+  const video = new Float64Array(nFrames);
+  for (let r = 0; r < nFrames; r++) {
+    const raw = numAt(fd.video, r);
+    video[r] = videoIdMap.get(raw) ?? raw;
+    if (store.negativeFrames.has(`${raw}:${numAt(fd.frame_idx, r)}`)) {
+      isNegative[r] = 1;
+    }
+  }
+  const formatId = store.formatId;
+  const trackingScore = new Float64Array(nInst);
+  for (let i = 0; i < nInst; i++) {
+    const raw = formatId < 1.2 ? 0 : numAt(idn.tracking_score, i);
+    const read = Number.isNaN(raw) && formatId < 3 ? 0 : raw;
+    trackingScore[i] = numAt(idn.instance_type, i) === 0 && !read ? Number.NaN : read;
+  }
+  const col = (table, name, def) => {
+    const values = table[name];
+    if (values && values.length === (table === fd ? nFrames : nInst)) {
+      return values;
+    }
+    return new Float64Array(table === fd ? nFrames : nInst).fill(def);
+  };
+  const pointColumns = (table, predicted) => {
+    const n = (table.x ?? []).length;
+    const x = Float64Array.from(table.x ?? [], Number);
+    const y = Float64Array.from(table.y ?? [], Number);
+    const visible = new Uint8Array(n);
+    const verified = new Uint8Array(n);
+    const labeled = new Uint8Array(n);
+    const vis = table.visible ?? [];
+    const ver = table.verified ?? table.complete ?? [];
+    const lab = table.labeled;
+    for (let i = 0; i < n; i++) {
+      visible[i] = Number(vis[i] ?? 0) ? 1 : 0;
+      verified[i] = Number(ver[i] ?? 0) ? 1 : 0;
+      labeled[i] = !lab || Number(lab[i]) || visible[i] ? 1 : 0;
+      if (!labeled[i]) {
+        x[i] = Number.NaN;
+        y[i] = Number.NaN;
+      }
+    }
+    const out = [
+      { name: "x", type: "f8", values: x },
+      { name: "y", type: "f8", values: y },
+      { name: "visible", type: "bool", values: visible },
+      { name: "verified", type: "bool", values: verified },
+      { name: "labeled", type: "bool", values: labeled }
+    ];
+    if (predicted) {
+      const score = table.score;
+      out.push({
+        name: "score",
+        type: "f8",
+        values: score && score.length === n ? Float64Array.from(score, Number) : new Float64Array(n).fill(Number.NaN)
+      });
+    }
+    return out;
+  };
+  const unknown = store.unknownColumns ?? {};
+  writeColumnTable(file, "points", pointColumns(store.pointsData, false), {
+    carried: unknown.points
+  });
+  writeColumnTable(
+    file,
+    "pred_points",
+    pointColumns(store.predPointsData, true),
+    {
+      carried: unknown.pred_points
+    }
+  );
+  writeColumnTable(
+    file,
+    "instances",
+    [
+      {
+        name: "instance_type",
+        type: "u1",
+        values: col(idn, "instance_type", 0)
+      },
+      { name: "frame_id", type: "i8", values: col(idn, "frame_id", 0) },
+      { name: "skeleton", type: "i8", values: col(idn, "skeleton", 0) },
+      { name: "track", type: "i8", values: col(idn, "track", -1) },
+      {
+        name: "from_predicted",
+        type: "i8",
+        values: col(idn, "from_predicted", -1)
+      },
+      { name: "score", type: "f8", values: col(idn, "score", 0) },
+      {
+        name: "point_id_start",
+        type: "i8",
+        values: col(idn, "point_id_start", 0)
+      },
+      { name: "point_id_end", type: "i8", values: col(idn, "point_id_end", 0) },
+      { name: "tracking_score", type: "f8", values: trackingScore }
+    ],
+    { carried: unknown.instances }
+  );
+  writeMetadataColumns(file, "instances", store.instanceMetadata);
+  writeColumnTable(
+    file,
+    "frames",
+    [
+      { name: "video", type: "i8", values: video },
+      { name: "frame_idx", type: "i8", values: col(fd, "frame_idx", 0) },
+      {
+        name: "instance_id_start",
+        type: "i8",
+        values: col(fd, "instance_id_start", 0)
+      },
+      {
+        name: "instance_id_end",
+        type: "i8",
+        values: col(fd, "instance_id_end", 0)
+      },
+      { name: "is_negative", type: "bool", values: isNegative }
+    ],
+    { carried: unknown.frames }
+  );
+  writeMetadataColumns(file, "frames", store.frameMetadata);
+}
 var H5T_ENUM_CLASS = 8;
 var H5T_FLOAT_CLASS = 1;
+function columnsToRows(spec, columns) {
+  const fields = spec.map(([name]) => name);
+  const n = (columns[fields[0]] ?? []).length;
+  const rows = new Array(n);
+  for (let i = 0; i < n; i++) rows[i] = fields.map((f) => columns[f][i]);
+  return { fields, rows };
+}
+function buildLabelTableUpdateV3(labels, opts) {
+  if (labels.isLazy) labels.materialize();
+  enforceV3Layout(
+    framesLegacyLosses(
+      labels.labeledFrames,
+      labels._staticRois,
+      labels._rawLegacyPoints
+    ),
+    opts?.unlabeledAs
+  );
+  const pose = buildPoseColumnsV3(labels);
+  const allInstances = labels.labeledFrames.flatMap((f) => f.instances);
+  const keys = poseCarryKeys(labels);
+  let aligned = true;
+  const carry = labels._carriedColumns;
+  for (const [table, k] of [
+    ["frames", keys.frames],
+    ["instances", keys.instances],
+    ["points", keys.points],
+    ["pred_points", keys.predPoints]
+  ]) {
+    const carried = carry?.tables.get(table);
+    if (!carried) continue;
+    const owners = carried.owners;
+    if (!owners || owners.length !== k.length || !owners.every(
+      (o, i) => o.length === k[i].length && o.every((x, j) => x === k[i][j])
+    )) {
+      aligned = false;
+    }
+  }
+  const update = {
+    frames: columnsToRows(V3_FRAME_COLUMNS, pose.frames),
+    instances: columnsToRows(V3_INSTANCE_COLUMNS, pose.instances),
+    points: columnsToRows(V3_POINT_COLUMNS, pose.points),
+    predPoints: columnsToRows(V3_PRED_POINT_COLUMNS, pose.predPoints),
+    layout: "v3",
+    metadata: {
+      instances: metadataColumnsOf(
+        allInstances,
+        "instances",
+        metadataKindHint(allInstances, "instances")
+      ),
+      frames: metadataColumnsOf(
+        labels.labeledFrames,
+        "frames",
+        metadataKindHint(labels.labeledFrames, "frames")
+      )
+    },
+    unknownColumnsAligned: aligned
+  };
+  if (opts?.metadataJson !== void 0) update.metadataJson = opts.metadataJson;
+  if (labels.sourceFormat) update.sourceFormat = labels.sourceFormat;
+  return update;
+}
 function buildLabelTableUpdate(labels, opts) {
+  refuseViewOnly(labels);
+  if (labels.isLazy) labels.materialize();
+  const layout = resolveSlpVersion(labels, checkSlpVersion(opts?.slpVersion), {
+    warn: false
+  });
+  if (layout === "v3") {
+    const update2 = buildLabelTableUpdateV3(labels, opts);
+    const facts = labelsLayoutFacts(labels);
+    if (facts.remembered !== "v3" && !facts.keep && !facts.editChoice && !getV3Defaults()) {
+      const reasons = facts.reasons();
+      if (reasons.length > 0) update2.layoutReasons = reasons;
+    }
+    return update2;
+  }
+  enforceLegacyLayout(
+    framesLegacyLosses(
+      labels.labeledFrames,
+      labels._staticRois,
+      labels._rawLegacyPoints
+    ),
+    opts?.unlabeledAs
+  );
   const r = buildLabelTableRows(labels);
+  let row = 0;
+  for (const frame of labels.labeledFrames) {
+    for (const instance of frame.instances) {
+      if (instance.trackingScore === 0 && hadNanTrackingScore(instance)) {
+        r.instances[row][9] = Number.NaN;
+      }
+      row += 1;
+    }
+  }
   const update = {
     frames: { fields: FRAMES_FIELDS, rows: r.frames },
     instances: { fields: INSTANCES_FIELDS, rows: r.instances },
@@ -19487,6 +24586,7 @@ function buildLabelTableUpdate(labels, opts) {
     negativeFrames: { fields: NEGATIVE_FRAMES_FIELDS, rows: r.negativeFrames }
   };
   if (opts?.metadataJson !== void 0) update.metadataJson = opts.metadataJson;
+  if (labels.sourceFormat) update.sourceFormat = labels.sourceFormat;
   return update;
 }
 function onDiskTableFromMeta(meta) {
@@ -19504,7 +24604,8 @@ function onDiskTableFromMeta(meta) {
         name: m.name,
         typeClass: m.type,
         size: m.size,
-        signed: m.signed
+        signed: m.signed,
+        ...m.enum_type?.members ? { enumMembers: { ...m.enum_type.members } } : {}
       }))
     };
   }
@@ -19515,13 +24616,135 @@ function onDiskTableFromMeta(meta) {
     chunked
   };
 }
+function onDiskColumnTableFromMeta(columns, metadata) {
+  const members = [];
+  let rows = 0;
+  for (const [name, meta] of Object.entries(columns)) {
+    const md = meta.metadata;
+    if (!Array.isArray(meta.shape) || meta.shape.length !== 1) continue;
+    rows = Math.max(rows, meta.shape[0] ?? 0);
+    members.push({
+      name,
+      typeClass: md?.type ?? -1,
+      size: md?.size,
+      signed: md?.signed,
+      rows: meta.shape[0] ?? 0,
+      ...md?.enum_type?.members ? { enumMembers: { ...md.enum_type.members } } : {}
+    });
+  }
+  const out = {
+    rows,
+    cols: members.length,
+    layout: "columns",
+    chunked: false,
+    members
+  };
+  if (metadata) {
+    out.metadata = {};
+    for (const [key, m] of Object.entries(metadata)) {
+      const kind = metadataKindFromH5(
+        {
+          ...m.values.metadata ?? {},
+          shape: m.values.shape ?? null
+        },
+        m.kindAttr
+      );
+      if (kind !== null) out.metadata[key] = { kind, present: m.present };
+    }
+  }
+  return out;
+}
+function onDiskTablesFromFile(file) {
+  const node = (path) => {
+    try {
+      return file.get(path) ?? null;
+    } catch {
+      return null;
+    }
+  };
+  const describe = (name) => {
+    const n = node(name);
+    if (!n) return void 0;
+    if (n.type !== "Group") {
+      return onDiskTableFromMeta({ shape: n.shape, metadata: n.metadata });
+    }
+    const columns = {};
+    for (const child of n.keys()) {
+      const ds = node(`${name}/${child}`);
+      if (ds && ds.type !== "Group") {
+        columns[child] = { shape: ds.shape, metadata: ds.metadata };
+      }
+    }
+    let metadata;
+    if (name === "instances" || name === "frames") {
+      metadata = {};
+      for (const key of readMetadataKeysInPlace(file, name)) {
+        {
+          const values = node(`${name}/metadata/${key}/values`);
+          let kindAttr;
+          try {
+            kindAttr = values.attrs?.kind?.value;
+          } catch {
+            kindAttr = void 0;
+          }
+          metadata[key] = {
+            values: { shape: values.shape, metadata: values.metadata },
+            kindAttr,
+            present: !!node(`${name}/metadata/${key}/present`)
+          };
+        }
+      }
+    }
+    return onDiskColumnTableFromMeta(columns, metadata);
+  };
+  return {
+    frames: describe("frames"),
+    instances: describe("instances"),
+    points: describe("points"),
+    predPoints: describe("pred_points"),
+    negativeFrames: describe("negative_frames")
+  };
+}
 function buildExpectedSidecars(labels) {
   return {
     tracksJson: buildTracksJson(labels.tracks),
     suggestionsJson: buildSuggestionsJson(labels.suggestions, labels.videos),
     metadataJson: buildMetadataJson(labels),
-    videos: buildVideoSignatures(labels.videos)
+    videos: buildVideoSignatures(labels.videos),
+    categories: categoryCatalogSignature(labels.categories),
+    ...labels._loadedCategories !== void 0 ? { loadedCategories: labels._loadedCategories } : {},
+    ...(() => {
+      const links = instanceLinksChanged(labels);
+      return { linksChanged: links.changed, hasInstanceLinks: links.linked };
+    })(),
+    ...labels._sourceLinksUnknown ? { linksUnknown: true } : {}
   };
+}
+function instanceLinksChanged(labels) {
+  const store = labels._lazyDataStore;
+  let linked = !!(labels._lazyFrameList && (store?._instanceIdentityLinks?.size || store?._instanceCategoryLinks?.size));
+  if (labels._lazyFrameList) {
+    for (const inst of editableInstances(labels)) {
+      if (inst.category || inst.identity) linked = true;
+      if (linksChanged(inst)) return { changed: true, linked: true };
+    }
+    return { changed: linked, linked };
+  }
+  const current = [];
+  for (const frame of labels.labeledFrames) {
+    for (const inst of frame.instances) {
+      if (inst.category || inst.identity) linked = true;
+      if (linksChanged(inst) || linkedRowMoved(inst, current.length)) {
+        return { changed: true, linked: true };
+      }
+      current.push(inst);
+    }
+  }
+  for (const [row, inst] of labels._linkedRows ?? []) {
+    if (current[row] !== inst) return { changed: true, linked: true };
+  }
+  if (labels._linkedRows?.size) linked = true;
+  return { changed: false, linked };
 }
 function sameStringArray(a, b) {
   const aa = a ?? [];
@@ -19531,6 +24754,109 @@ function sameStringArray(a, b) {
   return true;
 }
 function checkInPlaceWritable(update, onDisk, sidecars) {
+  refuseViewOnly(update);
+  const tables = checkTablesWritable(update, onDisk);
+  if (!tables.ok) return tables;
+  if (sidecars.expected.hasInstanceLinks && onDisk.instances && update.instances.rows.length !== onDisk.instances.rows) {
+    return {
+      ok: false,
+      reason: "instances were added or removed while some carry a category or identity; /categories/links and /identity/links index instance rows, which an in-place save cannot update \u2014 re-save the whole file instead"
+    };
+  }
+  return checkSidecarsUnchanged(update, sidecars);
+}
+function isH5pyBool(size, members) {
+  const names = Object.keys(members ?? {}).sort();
+  return (size ?? 1) === 1 && names.length === 2 && names[0] === "FALSE" && names[1] === "TRUE" && Number(members?.FALSE) === 0 && Number(members?.TRUE) === 1;
+}
+function writableNumeric(member) {
+  if (member.typeClass === 0 || member.typeClass === H5T_FLOAT_CLASS) {
+    return true;
+  }
+  return member.typeClass === H5T_ENUM_CLASS && isH5pyBool(member.size, member.enumMembers);
+}
+function checkTablesWritable(update, onDisk) {
+  const pose = [
+    ["frames", update.frames, onDisk.frames],
+    ["instances", update.instances, onDisk.instances],
+    ["points", update.points, onDisk.points],
+    ["pred_points", update.predPoints, onDisk.predPoints]
+  ];
+  if (update.layout === "v3") {
+    if (update.unknownColumnsAligned === false) {
+      return {
+        ok: false,
+        reason: "the records changed since loading, so the unknown columns kept from the file no longer line up \u2014 re-save the whole file instead"
+      };
+    }
+    for (const [name, table, od] of pose) {
+      if (!od || od.layout !== "columns") {
+        return {
+          ok: false,
+          reason: `table "${name}" is ${od ? "in the SLP 2.x layout" : "absent"} on disk but the update is in format 3.0` + (update.layoutReasons?.length ? ` (the labels hold what only format 3.0 stores: ${update.layoutReasons.join("; ")})` : "") + " \u2014 re-save the whole file instead"
+        };
+      }
+      if (table.rows.length !== od.rows) {
+        return {
+          ok: false,
+          reason: `table "${name}" row count changed (${od.rows} \u2192 ${table.rows.length}); format 3.0 columns are patched value by value only \u2014 re-save the whole file instead`
+        };
+      }
+      for (const field of table.fields) {
+        const member = od.members?.find((m) => m.name === field);
+        if (!member) {
+          return {
+            ok: false,
+            reason: `table "${name}" has no column "${field}" on disk \u2014 re-save the whole file instead`
+          };
+        }
+        if (!writableNumeric(member) || (member.rows ?? od.rows) !== od.rows) {
+          return {
+            ok: false,
+            reason: `column "${name}/${field}" cannot be patched in place (HDF5 type class ${member.typeClass}) \u2014 re-save the whole file instead`
+          };
+        }
+      }
+    }
+    for (const [name, od] of [
+      ["instances", onDisk.instances],
+      ["frames", onDisk.frames]
+    ]) {
+      const want = update.metadata?.[name] ?? {};
+      const have = od?.metadata ?? {};
+      const wantKeys = Object.keys(want).sort();
+      const haveKeys = Object.keys(have).sort();
+      if (wantKeys.join("\0") !== haveKeys.join("\0")) {
+        return {
+          ok: false,
+          reason: `the metadata keys of "${name}" changed \u2014 re-save the whole file instead`
+        };
+      }
+      for (const key of wantKeys) {
+        if (want[key].kind !== have[key].kind || want[key].present !== null !== have[key].present) {
+          return {
+            ok: false,
+            reason: `the metadata "${name}/${key}" changed kind or which records hold it \u2014 re-save the whole file instead`
+          };
+        }
+      }
+    }
+    return { ok: true };
+  }
+  if (update.sourceFormat?.formatId !== void 0 && update.sourceFormat.formatId >= 3) {
+    return {
+      ok: false,
+      reason: "the labels were loaded from a file in SLP format 3.0 and the update is in the 2.x layout, which an in-place save cannot write into that file \u2014 re-save the whole file instead"
+    };
+  }
+  for (const [name, , od] of pose) {
+    if (od?.layout === "columns") {
+      return {
+        ok: false,
+        reason: `table "${name}" is in SLP format 3.0 on disk but the update is in the 2.x layout \u2014 re-save the whole file instead`
+      };
+    }
+  }
   const checks = [
     ["frames", update.frames, onDisk.frames],
     ["instances", update.instances, onDisk.instances],
@@ -19541,11 +24867,11 @@ function checkInPlaceWritable(update, onDisk, sidecars) {
   for (const [name, table, od] of checks) {
     if (!od) continue;
     if (od.layout === "compound" && od.members) {
-      const enumMember = od.members.find((m) => m.typeClass === H5T_ENUM_CLASS);
-      if (enumMember) {
+      const bad = od.members.find((m) => !writableNumeric(m));
+      if (bad) {
         return {
           ok: false,
-          reason: `table "${name}" member "${enumMember.name}" is an HDF5 enum/bool (typeClass ${H5T_ENUM_CLASS}); h5wasm cannot write it \u2014 re-save the whole file instead`
+          reason: `table "${name}" member "${bad.name}" (HDF5 type class ${bad.typeClass}) cannot be written in place \u2014 re-save the whole file instead`
         };
       }
     }
@@ -19556,6 +24882,9 @@ function checkInPlaceWritable(update, onDisk, sidecars) {
       };
     }
   }
+  return { ok: true };
+}
+function checkSidecarsUnchanged(update, sidecars) {
   if (!sameStringArray(sidecars.onDisk.tracksJson, sidecars.expected.tracksJson)) {
     return {
       ok: false,
@@ -19569,6 +24898,26 @@ function checkInPlaceWritable(update, onDisk, sidecars) {
     return {
       ok: false,
       reason: "the suggestions changed; an in-place save cannot update suggestions_json \u2014 re-save the whole file instead"
+    };
+  }
+  if (sidecars.expected.linksUnknown) {
+    return {
+      ok: false,
+      reason: "the file was last saved from lazy labels with category or identity links, which a lazy save copies from the file read rather than from the frames edited; read the file again, or save it in full from materialized labels \u2014 re-save the whole file instead"
+    };
+  }
+  if (sidecars.expected.linksChanged) {
+    return {
+      ok: false,
+      reason: "an instance's category or identity changed; an in-place save cannot update /categories/links or /identity/links \u2014 re-save the whole file instead"
+    };
+  }
+  const current = sidecars.expected.categories;
+  const onDiskCategories = sidecars.onDisk.categories !== void 0 ? sidecars.onDisk.categories : sidecars.expected.loadedCategories;
+  if (current !== void 0 && (onDiskCategories === void 0 ? current !== null : onDiskCategories !== current)) {
+    return {
+      ok: false,
+      reason: "the category catalog changed; an in-place save cannot update /categories \u2014 re-save the whole file instead"
     };
   }
   if (!sameStringArray(sidecars.onDisk.videos, sidecars.expected.videos)) {
@@ -19588,8 +24937,10 @@ function checkInPlaceWritable(update, onDisk, sidecars) {
 function memberColumnTypedArray(member, values) {
   const size = member.size ?? 8;
   if (member.type === H5T_ENUM_CLASS) {
-    throw new Error(
-      `cannot write enum/bool compound member "${member.name}" in place`
+    const flags = values.map((v) => v ? 1 : 0);
+    return memberColumnTypedArray(
+      { name: member.name, type: 0, size, signed: member.signed },
+      flags
     );
   }
   if (member.type === H5T_FLOAT_CLASS) {
@@ -19603,6 +24954,83 @@ function memberColumnTypedArray(member, values) {
   if (size === 1) return (signed ? Int8Array : Uint8Array).from(values);
   if (size === 2) return (signed ? Int16Array : Uint16Array).from(values);
   return (signed ? Int32Array : Uint32Array).from(values);
+}
+function writeWithFileType(ds, write) {
+  const md = ds.metadata;
+  const asInt = (m) => m.type === H5T_ENUM_CLASS ? {
+    ...m,
+    type: 0,
+    signed: m.signed !== false,
+    enum_type: void 0
+  } : m;
+  const members = md?.compound_type?.members;
+  const enums = members ? members.filter((m) => m.type === H5T_ENUM_CLASS) : md?.type === H5T_ENUM_CLASS ? [md] : [];
+  if (enums.length === 0) {
+    write();
+    return;
+  }
+  for (const m of enums) {
+    if (!isH5pyBool(m.size, m.enum_type?.members)) {
+      throw new Error(
+        `in-place save: "${ds.path}" holds an enum other than a boolean, which this writer does not write \u2014 re-save the whole file instead`
+      );
+    }
+  }
+  ds._metadata = members ? {
+    ...md,
+    compound_type: { ...md.compound_type, members: members.map(asInt) }
+  } : asInt(md);
+  try {
+    write();
+  } finally {
+    delete ds._metadata;
+  }
+}
+var VERIFY_CHUNK_ROWS = 65536;
+function forEachSlice(ds, n, visit) {
+  for (let start = 0; start < n; start += VERIFY_CHUNK_ROWS) {
+    const end = Math.min(n, start + VERIFY_CHUNK_ROWS);
+    visit(ds.slice([[start, end]]), start);
+  }
+}
+function verifyEnumMembers(ds, diskName, members, table, rowCount) {
+  const checks = members.map((m, mi) => [mi, table.fields.indexOf(m.name), m]).filter(([, , m]) => m.type === H5T_ENUM_CLASS);
+  if (checks.length === 0) return;
+  forEachSlice(ds, rowCount, (rows, start) => {
+    for (let k = 0; k < rows.length; k++) {
+      const row = rows[k];
+      for (const [mi, ci, m] of checks) {
+        const got = Number(row?.[mi]);
+        const want = table.rows[start + k][ci] ? 1 : 0;
+        if (got !== want) {
+          throw new Error(
+            `in-place write of "${diskName}" member "${m.name}" did not take effect (row ${start + k}: wrote ${want}, read ${got}) \u2014 re-save the whole file instead`
+          );
+        }
+      }
+    }
+  });
+}
+function writeColumnInPlace(ds, values) {
+  const md = ds.metadata;
+  const n = values.length;
+  if (n === 0) return;
+  const data = memberColumnTypedArray(
+    { name: ds.path, type: md.type, size: md.size, signed: md.signed },
+    Array.from(values, Number)
+  );
+  writeWithFileType(ds, () => ds.write_slice([[0, n]], data));
+  if (md.type === H5T_ENUM_CLASS) {
+    forEachSlice(ds, n, (rows, start) => {
+      for (let k = 0; k < rows.length; k++) {
+        if (Number(rows[k]) !== (values[start + k] ? 1 : 0)) {
+          throw new Error(
+            `in-place write of "${ds.path}" did not take effect (row ${start + k}) \u2014 re-save the whole file instead`
+          );
+        }
+      }
+    });
+  }
 }
 function writeOneTableInPlace(file, diskName, table, dtype) {
   const rowCount = table.rows.length;
@@ -19640,7 +25068,8 @@ function writeOneTableInPlace(file, diskName, table, dtype) {
       const colVals = table.rows.map((row) => row[ci]);
       columns.set(m.name, memberColumnTypedArray(m, colVals));
     }
-    ds.write_slice([[0, rowCount]], columns);
+    writeWithFileType(ds, () => ds.write_slice([[0, rowCount]], columns));
+    verifyEnumMembers(ds, diskName, members, table, rowCount);
   } else {
     const flat = new Float64Array(rowCount * colCount);
     for (let i = 0; i < rowCount; i++) {
@@ -19658,6 +25087,19 @@ function writeOneTableInPlace(file, diskName, table, dtype) {
   }
 }
 function writeLabelTablesInPlace(file, update) {
+  refuseViewOnly(update);
+  if (update.layout === "v3") {
+    writeLabelColumnsInPlace(file, update);
+    writeMetadataJsonInPlace(file, update.metadataJson);
+    return;
+  }
+  for (const name of ["frames", "instances", "points", "pred_points"]) {
+    if (file.get(name)?.type === "Group") {
+      throw new Error(
+        `in-place save: "${name}" is in the SLP format 3.0 layout, which this version cannot patch \u2014 re-save the whole file instead`
+      );
+    }
+  }
   writeOneTableInPlace(file, "frames", update.frames, "<i8");
   writeOneTableInPlace(file, "instances", update.instances, "<d");
   writeOneTableInPlace(file, "points", update.points, "<f8");
@@ -19665,19 +25107,132 @@ function writeLabelTablesInPlace(file, update) {
   if (update.negativeFrames) {
     writeOneTableInPlace(file, "negative_frames", update.negativeFrames, "<i8");
   }
-  if (update.metadataJson !== void 0) {
+  writeMetadataJsonInPlace(file, update.metadataJson);
+}
+function writeLabelColumnsInPlace(file, update) {
+  const node = (path) => {
+    try {
+      return file.get(path) ?? null;
+    } catch {
+      return null;
+    }
+  };
+  const fail = (why) => {
+    throw new Error(`in-place save: ${why} \u2014 re-save the whole file instead`);
+  };
+  const writes = [];
+  for (const [name, table] of [
+    ["frames", update.frames],
+    ["instances", update.instances],
+    ["points", update.points],
+    ["pred_points", update.predPoints]
+  ]) {
+    if (node(name)?.type !== "Group") {
+      fail(`"${name}" is not in the SLP format 3.0 layout`);
+    }
+    table.fields.forEach((field, j) => {
+      const ds = node(`${name}/${field}`);
+      if (!ds || ds.type === "Group") fail(`"${name}/${field}" is missing`);
+      if (ds.shape?.length !== 1 || ds.shape[0] !== table.rows.length) {
+        fail(`"${name}/${field}" changed length`);
+      }
+      writes.push([ds, table.rows.map((row) => row[j])]);
+    });
+  }
+  for (const name of ["instances", "frames"]) {
+    const columns = update.metadata?.[name] ?? {};
+    const onDisk = readMetadataKeysInPlace(file, name);
+    if ([...onDisk].sort().join("\0") !== Object.keys(columns).sort().join("\0")) {
+      fail(`the metadata keys of "${name}" changed`);
+    }
+    for (const [key, column] of Object.entries(columns)) {
+      const values = node(`${name}/metadata/${key}/values`);
+      const present = node(`${name}/metadata/${key}/present`);
+      if (!values || values.shape?.[0] !== column.values.length) {
+        fail(`"${name}/metadata/${key}" changed length`);
+      }
+      if (!!present !== (column.present !== null)) {
+        fail(`which records hold "${name}/metadata/${key}" changed`);
+      }
+      if (column.kind === "str") {
+        const stored = Array.from(
+          values.value,
+          (v) => v instanceof Uint8Array ? new TextDecoder().decode(v) : String(v)
+        );
+        const same = stored.every(
+          (v, i) => column.present?.[i] === 0 || v === String(column.values[i])
+        );
+        if (!same) fail(`a string value of "${name}/metadata/${key}" changed`);
+      } else {
+        writes.push([
+          values,
+          Array.from(
+            column.values,
+            (v) => column.kind === "bool" ? v ? 1 : 0 : Number(v)
+          )
+        ]);
+      }
+      if (present && column.present) {
+        writes.push([present, Array.from(column.present, Number)]);
+      }
+    }
+  }
+  for (const [ds, values] of writes) writeColumnInPlace(ds, values);
+}
+function readMetadataKeysInPlace(file, table) {
+  const get = (path) => {
+    try {
+      return file.get(path) ?? null;
+    } catch {
+      return null;
+    }
+  };
+  const md = get(`${table}/metadata`);
+  if (!md || md.type !== "Group") return [];
+  const keys = [];
+  for (const key of md.keys()) {
+    const group = get(`${table}/metadata/${key}`);
+    if (!group || group.type !== "Group") continue;
+    if (!group.keys().includes("values")) continue;
+    const values = get(`${table}/metadata/${key}/values`);
+    if (!values || values.type === "Group") continue;
+    let kindAttr;
+    try {
+      kindAttr = values.attrs?.kind?.value;
+    } catch {
+      kindAttr = void 0;
+    }
+    const kind = metadataKindFromH5(
+      { ...values.metadata ?? {}, shape: values.shape },
+      kindAttr
+    );
+    if (kind !== null) keys.push(key);
+  }
+  return keys;
+}
+function writeMetadataJsonInPlace(file, metadataJson) {
+  if (metadataJson !== void 0) {
     const metadataGroup = file.get("metadata");
     if (metadataGroup) {
       try {
         metadataGroup.delete_attribute("json");
       } catch {
       }
-      setStringAttr(metadataGroup, "json", update.metadataJson);
+      setStringAttr(metadataGroup, "json", metadataJson);
     }
   }
 }
-async function planEmbedding(labels, embedMode, onProgress, embedAllVideos = true, { readFrames = true } = {}) {
+async function planEmbedding(labels, embedMode, onProgress, embedAllVideos = true, {
+  readFrames = true,
+  imageFormat = null,
+  imageQuality = null
+} = {}) {
   const plan = /* @__PURE__ */ new Map();
+  const encodingFor = (video) => imageFormat ? {
+    format: imageFormat,
+    quality: imageQuality,
+    gray: embeddedVideoAttrs(video)?.channels === 1
+  } : void 0;
   const isRealMode = embedMode !== false && embedMode !== "source";
   if (Array.isArray(embedMode)) {
     for (const [video] of embedMode) {
@@ -19691,14 +25246,39 @@ async function planEmbedding(labels, embedMode, onProgress, embedAllVideos = tru
   const toEncode = labels.videos.map(
     (video, vi) => isRealMode && video.backend && !isRawCopyable(video) ? selectEmbedFrames(labels, vi, embedMode) : []
   );
+  const toConvert = /* @__PURE__ */ new Map();
+  if (imageFormat) {
+    for (let vi = 0; vi < labels.videos.length; vi++) {
+      const video = labels.videos[vi];
+      if (!isRawCopyable(video)) continue;
+      await video.backend.ensureLoaded?.();
+      if (needsConversion(video, encodingFor(video))) {
+        toConvert.set(vi, video.embeddedFrameIndices ?? []);
+      }
+    }
+  }
   const progress = {
     done: 0,
-    total: toEncode.reduce((n, frames) => n + frames.length, 0),
+    total: toEncode.reduce((n, frames) => n + frames.length, 0) + (readFrames ? [...toConvert.values()].reduce((n, f) => n + f.length, 0) : 0),
     report: onProgress
   };
   for (let vi = 0; vi < labels.videos.length; vi++) {
     const video = labels.videos[vi];
-    if (isRawCopyable(video)) {
+    const converted = toConvert.get(vi);
+    if (converted) {
+      if (converted.length === 0) continue;
+      const encoding = encodingFor(video);
+      plan.set(vi, {
+        kind: "encode",
+        videoIndex: vi,
+        video,
+        frameNumbers: converted,
+        format: encoding.format,
+        channelOrder: "RGB",
+        encoding,
+        frameData: readFrames ? await convertEmbeddedFrames(video, converted, encoding, progress) : void 0
+      });
+    } else if (isRawCopyable(video)) {
       await video.backend.ensureLoaded?.();
       const frameNumbers = video.embeddedFrameIndices ?? [];
       if (frameNumbers.length === 0) continue;
@@ -19721,14 +25301,17 @@ async function planEmbedding(labels, embedMode, onProgress, embedAllVideos = tru
         videoIndex: vi,
         video,
         frameNumbers,
-        format: "png",
-        channelOrder: "RGB"
+        format: imageFormat ?? "png",
+        channelOrder: "RGB",
+        encoding: encodingFor(video)
       });
     } else if (isRealMode && video.backend) {
+      const encoding = encodingFor(video);
       const { frameData, encodedFormat } = await collectEncodedFrames(
         video,
         toEncode[vi],
-        progress
+        progress,
+        encoding
       );
       if (frameData.size === 0) continue;
       const frameNumbers = [...frameData.keys()].sort((a, b) => a - b);
@@ -19737,8 +25320,9 @@ async function planEmbedding(labels, embedMode, onProgress, embedAllVideos = tru
         videoIndex: vi,
         video,
         frameNumbers,
-        format: encodedFormat ?? video.backendMetadata?.format ?? "png",
+        format: encoding?.format ?? encodedFormat ?? video.backendMetadata?.format ?? "png",
         channelOrder: "RGB",
+        encoding,
         frameData
       });
     }
@@ -19752,8 +25336,9 @@ async function planEmbedding(labels, embedMode, onProgress, embedAllVideos = tru
         videoIndex: vi,
         video,
         frameNumbers: [],
-        format: "png",
+        format: imageFormat ?? "png",
         channelOrder: "RGB",
+        encoding: encodingFor(video),
         frameData: /* @__PURE__ */ new Map()
       });
     });
@@ -19761,12 +25346,20 @@ async function planEmbedding(labels, embedMode, onProgress, embedAllVideos = tru
   return plan;
 }
 async function buildSerializableEmbedPlan(labels, embedMode, sourcePath, options = {}) {
+  const imageFormat = checkEmbedImageFormat(
+    options.imageFormat,
+    options.imageQuality
+  );
   const plan = await planEmbedding(
     labels,
     embedMode,
     void 0,
     options.allowEncode ? options.embedAllVideos ?? true : false,
-    { readFrames: false }
+    {
+      readFrames: false,
+      imageFormat,
+      imageQuality: embedQuality(options.imageQuality)
+    }
   );
   const entries = [];
   const encodeEntries = [];
@@ -19777,6 +25370,8 @@ async function buildSerializableEmbedPlan(labels, embedMode, sourcePath, options
         videoIndex: entry.videoIndex,
         frameNumbers: [...entry.frameNumbers],
         format: entry.format,
+        // Only with a chosen format, so a plan without one is as before.
+        ...entry.encoding ? { formatChosen: true, quality: entry.encoding.quality } : {},
         channelOrder: entry.channelOrder,
         sourceVideoJson: sourceVideoDict(video),
         videoAttrs: embeddedVideoAttrs(video)
@@ -19785,7 +25380,7 @@ async function buildSerializableEmbedPlan(labels, embedMode, sourcePath, options
     }
     if (entry.kind !== "raw") {
       throw new Error(
-        `buildSerializableEmbedPlan: video${entry.videoIndex} would use the new-embed ("encode") path, which the streaming writer's worker half does not support - this path is re-save/raw-copy of an already-embedded pkg.slp ONLY (new-embed of a continuous video is a deferred follow-up).`
+        entry.video.hasEmbeddedImages ? `buildSerializableEmbedPlan: converting embedded video${entry.videoIndex} to imageFormat "${entry.format}" uses the "encode" path; pass allowEncode and write its encodeEntries with appendEncodedVideos.` : `buildSerializableEmbedPlan: video${entry.videoIndex} would use the new-embed ("encode") path; pass allowEncode and write its encodeEntries with appendEncodedVideos (without it, the plan is raw-copy only, for already-embedded videos).`
       );
     }
     const sourceDataset = entry.video.backend?.dataset ?? entry.video.backendMetadata.dataset;
@@ -19839,15 +25434,55 @@ function selectEmbedFrames(labels, videoIndex, embedMode) {
   return Array.from(frameIndices).sort((a, b) => a - b);
 }
 var EMBED_READ_ATTEMPTS = 3;
-async function collectEncodedFrames(video, sortedFrames, progress) {
+function storedChannels(video) {
+  let backend = video.backend;
+  while (backend instanceof GrayscaleVideoBackend || backend instanceof CropVideoBackend) {
+    backend = backend.inner;
+  }
+  return backend?.shape?.[3];
+}
+function needsConversion(video, encoding) {
+  const stored = (video.backend?.embeddedFormat ?? "png").toLowerCase();
+  if ((stored === "jpeg" ? "jpg" : stored) !== encoding.format) return true;
+  const channels = storedChannels(video);
+  return encoding.gray && channels != null && channels !== 1;
+}
+async function convertEmbeddedFrames(video, frameNumbers, encoding, progress) {
+  const frameData = /* @__PURE__ */ new Map();
+  for (const fn of frameNumbers) {
+    const blob = await video.getFrameBuffer(fn);
+    if (!blob || blob.length === 0) {
+      throw new Error(
+        `Couldn't read the stored image of frame ${fn} of "${Array.isArray(video.filename) ? video.filename[0] : video.filename}" to convert it. The package was not written.`
+      );
+    }
+    frameData.set(
+      fn,
+      await encodeFrameAs(blob, encoding, {
+        channelOrder: video.backend?.embeddedChannelOrder,
+        rawShape: video.backend?.shape
+      })
+    );
+    progress.done += 1;
+    reportProgress(
+      progress.report,
+      progress.done,
+      progress.total,
+      "Embedding frames"
+    );
+  }
+  return frameData;
+}
+async function collectEncodedFrames(video, sortedFrames, progress, encoding) {
   const frameData = /* @__PURE__ */ new Map();
   if (!video?.backend) return { frameData, encodedFormat: null };
   let encodedToPng = false;
   const frameCount = video.shape?.[0];
   const unreadable = [];
   for (const frameIdx of sortedFrames) {
+    const fileBytes = encoding ? await imageFileBytes(video.backend, frameIdx, encoding) : null;
     let frame = null;
-    for (let attempt = 0; attempt < EMBED_READ_ATTEMPTS && !frame; attempt++) {
+    for (let attempt = 0; attempt < EMBED_READ_ATTEMPTS && !frame && !fileBytes; attempt++) {
       frame = await video.getFrame(frameIdx, { pinned: true, prefetch: false });
     }
     progress.done += 1;
@@ -19857,12 +25492,33 @@ async function collectEncodedFrames(video, sortedFrames, progress) {
       progress.total,
       "Embedding frames"
     );
+    if (fileBytes) {
+      frameData.set(frameIdx, fileBytes);
+      continue;
+    }
     if (!frame) {
       if (frameCount == null || frameIdx < frameCount)
         unreadable.push(frameIdx);
       continue;
     }
+    if (encoding) {
+      frameData.set(
+        frameIdx,
+        await encodeFrameAs(frame, encoding, {
+          channelOrder: video.backend.embeddedChannelOrder,
+          rawShape: video.backend.shape
+        })
+      );
+      continue;
+    }
     let bytes = frameToBytes(frame);
+    const channelOrder = video.backend?.embeddedChannelOrder;
+    if (bytes && needsRedBlueSwap(bytes, channelOrder)) {
+      bytes = await encodeImageDataToPng(
+        await decodeEncoded(bytes, channelOrder)
+      );
+      encodedToPng = true;
+    }
     if (!bytes) {
       if (isImageBitmapLike(frame)) {
         bytes = await encodeBitmapToPng(frame);
@@ -19887,6 +25543,7 @@ function frameToBytes(frame) {
   if (frame instanceof Uint8Array) return frame;
   if (frame instanceof ArrayBuffer) return new Uint8Array(frame);
   if (ArrayBuffer.isView(frame)) {
+    assertByteFrame(frame);
     const view = frame;
     return new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
   }
@@ -19897,11 +25554,13 @@ function embeddedVideoAttrs(video) {
   const shape = (inner ? inner.shape : video.shape) ?? video.backendMetadata?.source_shape;
   if (!shape) return null;
   const fps = (inner ? inner.fps : video.fps) ?? null;
+  const tiff = tiffBackendOf(video.backend);
+  const channels = tiff && shape[3] !== 1 && shape[3] !== 3 ? tiff.displayChannels : shape[3];
   return {
     frames: shape[0],
     height: shape[1],
     width: shape[2],
-    channels: shape[3],
+    channels,
     fps
   };
 }
@@ -20180,7 +25839,244 @@ function createCompoundDataset(file, name, rows, fields) {
     JSON.stringify(fields.map(([fieldName]) => fieldName))
   );
 }
-function writeRois(file, rois, videos, tracks, instances, contexts) {
+var SPATIAL_COMPOUND_FIELDS = [
+  ["scale_x", "<f"],
+  // f4
+  ["scale_y", "<f"],
+  // f4
+  ["offset_x", "<f"],
+  // f4
+  ["offset_y", "<f"]
+  // f4
+];
+var ROI_COMPOUND_FIELDS = [
+  ["annotation_type", "<B"],
+  // u1
+  ["video", "<i"],
+  // i4
+  ["frame_idx", "<q"],
+  // i8
+  ["track", "<i"],
+  // i4
+  ["is_predicted", "<B"],
+  // u1
+  ["score", "<f"],
+  // f4
+  ["tracking_score", "<f"],
+  // f4
+  ["wkb_start", "<Q"],
+  // u8
+  ["wkb_end", "<Q"],
+  // u8
+  ["instance", "<i"]
+  // i4
+];
+var MASK_COMPOUND_FIELDS = [
+  ["height", "<I"],
+  // u4
+  ["width", "<I"],
+  // u4
+  ["annotation_type", "<B"],
+  // u1
+  ["video", "<i"],
+  // i4
+  ["frame_idx", "<q"],
+  // i8
+  ["track", "<i"],
+  // i4
+  ["instance", "<i"],
+  // i4
+  ["from_predicted", "<i"],
+  // i4
+  ["is_predicted", "<B"],
+  // u1
+  ["score", "<f"],
+  // f4
+  ["tracking_score", "<f"],
+  // f4
+  ["rle_start", "<Q"],
+  // u8
+  ["rle_end", "<Q"],
+  // u8
+  ...SPATIAL_COMPOUND_FIELDS
+];
+var scoreMapIndexFields = (index) => [
+  [index, "<I"],
+  // u4
+  ["data_start", "<Q"],
+  // u8
+  ["data_end", "<Q"],
+  // u8
+  ["height", "<I"],
+  // u4
+  ["width", "<I"],
+  // u4
+  ...SPATIAL_COMPOUND_FIELDS
+];
+var LABEL_IMAGE_COMPOUND_FIELDS = [
+  ["video", "<i"],
+  // i4
+  ["frame_idx", "<q"],
+  // i8
+  ["height", "<I"],
+  // u4
+  ["width", "<I"],
+  // u4
+  ["n_objects", "<I"],
+  // u4
+  ["objects_start", "<I"],
+  // u4
+  ["data_start", "<Q"],
+  // u8
+  ["data_end", "<Q"],
+  // u8
+  ["is_predicted", "<B"],
+  // u1
+  ["score", "<f"],
+  // f4
+  ...SPATIAL_COMPOUND_FIELDS
+];
+var LABEL_IMAGE_OBJECT_COMPOUND_FIELDS = [
+  ["label_id", "<i"],
+  // i4
+  ["track", "<i"],
+  // i4
+  ["instance", "<i"],
+  // i4
+  ["score", "<f"],
+  // f4
+  ["tracking_score", "<f"]
+  // f4
+];
+function createLegacyTable(file, name, rows, columns, fields) {
+  const data = /* @__PURE__ */ new Map();
+  for (const [field] of fields) {
+    const j = columns.indexOf(field);
+    if (j < 0) throw new Error(`${name}: no value for column ${field}`);
+    data.set(
+      field,
+      rows.map((row) => row[j])
+    );
+  }
+  file.create_dataset({ name, data, shape: [rows.length], dtype: fields });
+}
+function writeVlenStrings(file, name, values) {
+  file.create_dataset({
+    name,
+    data: values,
+    shape: [values.length],
+    dtype: "S"
+  });
+}
+function concatBytes2(chunks) {
+  const total = chunks.reduce((sum, c) => sum + c.length, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return out;
+}
+function rowColumns(rows, names, spec) {
+  return spec.map(([name, type]) => {
+    const j = names.indexOf(name);
+    if (j < 0) throw new Error(`no value for column ${name}`);
+    return { name, type, values: rows.map((row) => row[j]) };
+  });
+}
+function stringColumn(name, values) {
+  return { name, type: "str", values };
+}
+var V3_SPATIAL_COLUMNS = [
+  ["scale_x", "f8"],
+  ["scale_y", "f8"],
+  ["offset_x", "f8"],
+  ["offset_y", "f8"]
+];
+var V3_ROI_COLUMNS = [
+  ["annotation_type", "u1"],
+  ["video", "i8"],
+  ["frame_idx", "i8"],
+  ["track", "i8"],
+  ["instance", "i8"],
+  ["is_predicted", "bool"],
+  ["score", "f8"],
+  ["tracking_score", "f8"],
+  ["wkb_start", "i8"],
+  ["wkb_end", "i8"]
+];
+var V3_MASK_COLUMNS = [
+  ["height", "i8"],
+  ["width", "i8"],
+  ["annotation_type", "u1"],
+  ["video", "i8"],
+  ["frame_idx", "i8"],
+  ["track", "i8"],
+  ["instance", "i8"],
+  ["from_predicted", "i8"],
+  ["is_predicted", "bool"],
+  ["score", "f8"],
+  ["tracking_score", "f8"],
+  ["rle_start", "i8"],
+  ["rle_end", "i8"],
+  ...V3_SPATIAL_COLUMNS
+];
+var v3ScoreMapColumns = (index) => [
+  [index, "i8"],
+  ["data_start", "i8"],
+  ["data_end", "i8"],
+  ["height", "i8"],
+  ["width", "i8"],
+  ...V3_SPATIAL_COLUMNS
+];
+var V3_LABEL_IMAGE_COLUMNS = [
+  ["video", "i8"],
+  ["frame_idx", "i8"],
+  ["height", "i8"],
+  ["width", "i8"],
+  ["n_objects", "i8"],
+  ["objects_start", "i8"],
+  ["data_start", "i8"],
+  ["data_end", "i8"],
+  ["is_predicted", "bool"],
+  ["score", "f8"],
+  ...V3_SPATIAL_COLUMNS
+];
+var V3_LABEL_IMAGE_OBJECT_COLUMNS = [
+  ["label_id", "i8"],
+  ["track", "i8"],
+  ["instance", "i8"],
+  ["score", "f8"],
+  ["tracking_score", "f8"]
+];
+var v3LinkColumns = (catalog) => [
+  ["owner_type", "u1"],
+  ["owner_id", "i8"],
+  [`${catalog}_idx`, "i8"],
+  [`${catalog}_score`, "f8"]
+];
+var V3_FRAME_GROUP_COLUMNS = [
+  ["frame_idx", "i8"],
+  ["ig_start", "i8"],
+  ["ig_end", "i8"]
+];
+var V3_INSTANCE_GROUP_COLUMNS = [
+  ["identity_idx", "i8"],
+  ["score", "f8"],
+  ["instance_3d_score", "f8"],
+  ["pts3d_start", "i8"],
+  ["pts3d_end", "i8"],
+  ["pts3d_predicted", "bool"],
+  ["member_start", "i8"],
+  ["member_end", "i8"]
+];
+var V3_MEMBER_COLUMNS = [
+  ["camera", "i8"],
+  ["lf", "i8"],
+  ["inst", "i8"]
+];
+function writeRois(file, rois, videos, tracks, instances, contexts, v3) {
   if (!rois.length) return;
   const rows = [];
   const wkbChunks = [];
@@ -20219,7 +26115,42 @@ function writeRois(file, rois, videos, tracks, instances, contexts) {
     names.push(roi.name);
     sources.push(roi.source);
   }
-  createMatrixDataset(
+  if (v3) {
+    writeColumnTable(
+      file,
+      "rois",
+      [
+        ...rowColumns(
+          rows,
+          [
+            "annotation_type",
+            "video",
+            "frame_idx",
+            "track",
+            "score",
+            "tracking_score",
+            "wkb_start",
+            "wkb_end",
+            "instance",
+            "is_predicted"
+          ],
+          V3_ROI_COLUMNS
+        ),
+        stringColumn("name", names),
+        stringColumn("category", categories),
+        stringColumn("source", sources)
+      ],
+      {
+        carried: v3.carry.columnsFor(
+          "rois",
+          rois.map((r) => [r])
+        )
+      }
+    );
+    writeByteBuffer(file, "rois/wkb", concatBytes2(wkbChunks), true);
+    return;
+  }
+  createLegacyTable(
     file,
     "rois",
     rows,
@@ -20235,11 +26166,11 @@ function writeRois(file, rois, videos, tracks, instances, contexts) {
       "instance",
       "is_predicted"
     ],
-    "<f8"
+    ROI_COMPOUND_FIELDS
   );
-  writeStringDataset(file, "roi_categories", categories);
-  writeStringDataset(file, "roi_names", names);
-  writeStringDataset(file, "roi_sources", sources);
+  writeVlenStrings(file, "roi_categories", categories);
+  writeVlenStrings(file, "roi_names", names);
+  writeVlenStrings(file, "roi_sources", sources);
   const totalWkb = wkbChunks.reduce((sum, c) => sum + c.length, 0);
   const wkbFlat = new Uint8Array(totalWkb);
   let offset = 0;
@@ -20266,7 +26197,7 @@ function writeRois(file, rois, videos, tracks, instances, contexts) {
     });
   }
 }
-function writeMasks(file, masks, videos, tracks, instances, contexts) {
+function writeMasks(file, masks, videos, tracks, instances, contexts, v3) {
   if (!masks.length) return;
   const rows = [];
   const rleChunks = [];
@@ -20331,7 +26262,7 @@ function writeMasks(file, masks, videos, tracks, instances, contexts) {
           pm.scoreMap.byteOffset,
           pm.scoreMap.byteLength
         );
-        const compressed = deflate2(smBytes);
+        const compressed = deflate(smBytes);
         const smH = pm.scoreMap.length / mask.width;
         if (!Number.isInteger(smH)) {
           throw new Error(
@@ -20343,14 +26274,90 @@ function writeMasks(file, masks, videos, tracks, instances, contexts) {
           smOffset,
           smOffset + compressed.length,
           smH,
-          mask.width
+          mask.width,
+          pm.scoreMapScale[0],
+          pm.scoreMapScale[1],
+          pm.scoreMapOffset[0],
+          pm.scoreMapOffset[1]
         ]);
         scoreMapChunks.push(compressed);
         smOffset += compressed.length;
       }
     }
   }
-  createMatrixDataset(
+  if (v3) {
+    writeColumnTable(
+      file,
+      "masks",
+      [
+        ...rowColumns(
+          rows,
+          [
+            "height",
+            "width",
+            "annotation_type",
+            "video",
+            "frame_idx",
+            "track",
+            "score",
+            "rle_start",
+            "rle_end",
+            "is_predicted",
+            "instance",
+            "tracking_score",
+            "scale_x",
+            "scale_y",
+            "offset_x",
+            "offset_y",
+            "from_predicted"
+          ],
+          V3_MASK_COLUMNS
+        ),
+        stringColumn("name", names),
+        stringColumn("category", categories),
+        stringColumn("source", sources)
+      ],
+      {
+        carried: v3.carry.columnsFor(
+          "masks",
+          masks.map((m) => [m])
+        )
+      }
+    );
+    writeByteBuffer(file, "masks/rle", concatBytes2(rleChunks), true);
+    const smKeys = scoreMapIndexRows.map((row) => [masks[row[0]]]);
+    const smCarried = v3.carry.columnsFor("masks/score_maps", smKeys);
+    if (scoreMapIndexRows.length > 0) {
+      writeColumnTable(
+        file,
+        "masks/score_maps",
+        rowColumns(
+          scoreMapIndexRows,
+          [
+            "mask_idx",
+            "data_start",
+            "data_end",
+            "height",
+            "width",
+            "scale_x",
+            "scale_y",
+            "offset_x",
+            "offset_y"
+          ],
+          v3ScoreMapColumns("mask_idx")
+        ),
+        { carried: smCarried }
+      );
+      writeByteBuffer(
+        file,
+        "masks/score_maps/data",
+        concatBytes2(scoreMapChunks),
+        false
+      );
+    }
+    return;
+  }
+  createLegacyTable(
     file,
     "masks",
     rows,
@@ -20373,11 +26380,11 @@ function writeMasks(file, masks, videos, tracks, instances, contexts) {
       "offset_y",
       "from_predicted"
     ],
-    "<f8"
+    MASK_COMPOUND_FIELDS
   );
-  writeStringDataset(file, "mask_categories", categories);
-  writeStringDataset(file, "mask_names", names);
-  writeStringDataset(file, "mask_sources", sources);
+  writeVlenStrings(file, "mask_categories", categories);
+  writeVlenStrings(file, "mask_names", names);
+  writeVlenStrings(file, "mask_sources", sources);
   const totalRle = rleChunks.reduce((sum, c) => sum + c.length, 0);
   const rleFlat = new Uint8Array(totalRle);
   let offset = 0;
@@ -20404,12 +26411,22 @@ function writeMasks(file, masks, videos, tracks, instances, contexts) {
     });
   }
   if (scoreMapIndexRows.length > 0) {
-    createMatrixDataset(
+    createLegacyTable(
       file,
       "mask_score_map_index",
       scoreMapIndexRows,
-      ["mask_idx", "data_start", "data_end", "height", "width"],
-      "<f8"
+      [
+        "mask_idx",
+        "data_start",
+        "data_end",
+        "height",
+        "width",
+        "scale_x",
+        "scale_y",
+        "offset_x",
+        "offset_y"
+      ],
+      scoreMapIndexFields("mask_idx")
     );
     const totalSm = scoreMapChunks.reduce((sum, c) => sum + c.length, 0);
     const smFlat = new Uint8Array(totalSm);
@@ -20426,7 +26443,7 @@ function writeMasks(file, masks, videos, tracks, instances, contexts) {
     });
   }
 }
-function writeBboxes(file, bboxes, _videos, tracks, instances, contexts) {
+function writeBboxes(file, bboxes, _videos, tracks, instances, contexts, v3) {
   if (!bboxes.length) return;
   const n = bboxes.length;
   const x1 = new Float64Array(n);
@@ -20479,8 +26496,23 @@ function writeBboxes(file, bboxes, _videos, tracks, instances, contexts) {
   file.create_dataset({ name: "bboxes/category", data: categories });
   file.create_dataset({ name: "bboxes/name", data: names });
   file.create_dataset({ name: "bboxes/source", data: sources });
+  if (v3) {
+    for (const [name, column] of Object.entries(
+      v3.carry.columnsFor(
+        "bboxes",
+        bboxes.map((b) => [b])
+      )
+    )) {
+      writeColumnTable(file, "bboxes", [], { carried: { [name]: column } });
+    }
+    writeMetadataColumns(
+      file,
+      "bboxes",
+      metadataColumnsOf(bboxes, "bboxes", metadataKindHint(bboxes, "bboxes"))
+    );
+  }
 }
-function writeLabelImages(file, labelImages, _videos, tracks, instances, contexts) {
+function writeLabelImages(file, labelImages, _videos, tracks, instances, contexts, v3) {
   if (!labelImages.length) return;
   const endianCheck = new Uint8Array(new Uint16Array([258]).buffer);
   if (endianCheck[0] !== 2) {
@@ -20490,6 +26522,7 @@ function writeLabelImages(file, labelImages, _videos, tracks, instances, context
   const compressedChunks = [];
   let dataOffset = 0;
   const objectRows = [];
+  const objectOwners = [];
   const objectCategories = [];
   const objectNames = [];
   const sources = [];
@@ -20506,7 +26539,7 @@ function writeLabelImages(file, labelImages, _videos, tracks, instances, context
       li.data.byteOffset,
       li.data.byteLength
     );
-    const compressed = deflate2(pixelBytes);
+    const compressed = deflate(pixelBytes);
     const dataStart = dataOffset;
     const dataEnd = dataOffset + compressed.length;
     compressedChunks.push(compressed);
@@ -20534,6 +26567,7 @@ function writeLabelImages(file, labelImages, _videos, tracks, instances, context
       ]);
       objectCategories.push(info.category);
       objectNames.push(info.name);
+      objectOwners.push([info]);
       objectsOffset++;
     }
     rows.push([
@@ -20561,7 +26595,7 @@ function writeLabelImages(file, labelImages, _videos, tracks, instances, context
           pli.scoreMap.byteOffset,
           pli.scoreMap.byteLength
         );
-        const smCompressed = deflate2(smBytes);
+        const smCompressed = deflate(smBytes);
         const smH = pli.scoreMap.length / li.width;
         if (!Number.isInteger(smH)) {
           throw new Error(
@@ -20573,14 +26607,107 @@ function writeLabelImages(file, labelImages, _videos, tracks, instances, context
           smOffset,
           smOffset + smCompressed.length,
           smH,
-          li.width
+          li.width,
+          pli.scoreMapScale[0],
+          pli.scoreMapScale[1],
+          pli.scoreMapOffset[0],
+          pli.scoreMapOffset[1]
         ]);
         smChunks.push(smCompressed);
         smOffset += smCompressed.length;
       }
     }
   }
-  createMatrixDataset(
+  if (v3) {
+    const carry = v3.carry;
+    writeColumnTable(
+      file,
+      "label_images",
+      [
+        ...rowColumns(
+          rows,
+          [
+            "video",
+            "frame_idx",
+            "height",
+            "width",
+            "n_objects",
+            "objects_start",
+            "data_start",
+            "data_end",
+            "is_predicted",
+            "score",
+            "scale_x",
+            "scale_y",
+            "offset_x",
+            "offset_y"
+          ],
+          V3_LABEL_IMAGE_COLUMNS
+        ),
+        stringColumn("source", sources)
+      ],
+      {
+        carried: carry.columnsFor(
+          "label_images",
+          labelImages.map((li) => [li])
+        )
+      }
+    );
+    writeByteBuffer(
+      file,
+      "label_images/data",
+      concatBytes2(compressedChunks),
+      false
+    );
+    writeColumnTable(
+      file,
+      "label_images/objects",
+      [
+        ...rowColumns(
+          objectRows,
+          ["label_id", "track", "instance", "score", "tracking_score"],
+          V3_LABEL_IMAGE_OBJECT_COLUMNS
+        ),
+        stringColumn("name", objectNames),
+        stringColumn("category", objectCategories)
+      ],
+      { carried: carry.columnsFor("label_images/objects", objectOwners) }
+    );
+    const smCarried = carry.columnsFor(
+      "label_images/score_maps",
+      smIndexRows.map((row) => [labelImages[row[0]]])
+    );
+    if (smIndexRows.length > 0) {
+      writeColumnTable(
+        file,
+        "label_images/score_maps",
+        rowColumns(
+          smIndexRows,
+          [
+            "li_idx",
+            "data_start",
+            "data_end",
+            "height",
+            "width",
+            "scale_x",
+            "scale_y",
+            "offset_x",
+            "offset_y"
+          ],
+          v3ScoreMapColumns("li_idx")
+        ),
+        { carried: smCarried }
+      );
+      writeByteBuffer(
+        file,
+        "label_images/score_maps/data",
+        concatBytes2(smChunks),
+        false
+      );
+    }
+    return;
+  }
+  createLegacyTable(
     file,
     "label_images",
     rows,
@@ -20600,19 +26727,19 @@ function writeLabelImages(file, labelImages, _videos, tracks, instances, context
       "offset_x",
       "offset_y"
     ],
-    "<f8"
+    LABEL_IMAGE_COMPOUND_FIELDS
   );
-  writeStringDataset(file, "label_image_sources", sources);
+  writeVlenStrings(file, "label_image_sources", sources);
   if (objectRows.length > 0) {
-    createMatrixDataset(
+    createLegacyTable(
       file,
       "label_image_objects",
       objectRows,
       ["label_id", "track", "instance", "score", "tracking_score"],
-      "<f8"
+      LABEL_IMAGE_OBJECT_COMPOUND_FIELDS
     );
-    writeStringDataset(file, "label_image_obj_categories", objectCategories);
-    writeStringDataset(file, "label_image_obj_names", objectNames);
+    writeVlenStrings(file, "label_image_obj_categories", objectCategories);
+    writeVlenStrings(file, "label_image_obj_names", objectNames);
   }
   const totalData = compressedChunks.reduce((sum, c) => sum + c.length, 0);
   const dataFlat = new Uint8Array(totalData);
@@ -20628,12 +26755,22 @@ function writeLabelImages(file, labelImages, _videos, tracks, instances, context
     dtype: "<B"
   });
   if (smIndexRows.length > 0) {
-    createMatrixDataset(
+    createLegacyTable(
       file,
       "label_image_score_map_index",
       smIndexRows,
-      ["li_idx", "data_start", "data_end", "height", "width"],
-      "<f8"
+      [
+        "li_idx",
+        "data_start",
+        "data_end",
+        "height",
+        "width",
+        "scale_x",
+        "scale_y",
+        "offset_x",
+        "offset_y"
+      ],
+      scoreMapIndexFields("li_idx")
     );
     const totalSm = smChunks.reduce((sum, c) => sum + c.length, 0);
     const smFlat = new Uint8Array(totalSm);
@@ -20793,6 +26930,16 @@ function readStringAttr(attrs, name) {
 }
 
 // src/io/analysis-h5.ts
+var POINT_STATE_UNLABELED = 0;
+var POINT_STATE_OCCLUDED = 1;
+var POINT_STATE_VISIBLE = 2;
+var POINT_STATE_ABSENT = 3;
+var POINT_STATE_NAMES = ["unlabeled", "occluded", "visible", "absent"];
+var OWNER_INSTANCE2 = 0;
+var OWNER_CENTROID2 = 2;
+var OWNER_MASK2 = 3;
+var OWNER_BBOX2 = 4;
+var OWNER_ROI2 = 5;
 var PRESETS = {
   // Standard: (frame, track, node, xy) - intuitive Python indexing.
   standard: { frame: 0, track: 1, node: 2, xy: 3 },
@@ -20874,12 +27021,15 @@ function rowMajorStrides(shape) {
   return strides;
 }
 function transposeFlat(data, shape, axes) {
+  return transposeTyped(data, shape, axes, Float64Array);
+}
+function transposeTyped(data, shape, axes, Ctor) {
   const numShape = Array.from(shape, (s) => Number(s));
   const ndim = numShape.length;
   const inStrides = rowMajorStrides(numShape);
   const outShape = axes.map((a) => numShape[a]);
   const total = outShape.reduce((a, b) => a * b, 1);
-  const out = new Float64Array(total);
+  const out = new Ctor(total);
   const outStridesInInput = axes.map((a) => inStrides[a]);
   const idx = new Array(ndim).fill(0);
   for (let flat = 0; flat < total; flat++) {
@@ -20887,7 +27037,30 @@ function transposeFlat(data, shape, axes) {
     for (let d = 0; d < ndim; d++) {
       src += idx[d] * outStridesInInput[d];
     }
-    out[flat] = data[src];
+    out[flat] = Number(data[src]);
+    for (let d = ndim - 1; d >= 0; d--) {
+      idx[d]++;
+      if (idx[d] < outShape[d]) break;
+      idx[d] = 0;
+    }
+  }
+  return { data: out, shape: outShape };
+}
+function transposeStrings(data, shape, axes) {
+  const numShape = Array.from(shape, (s) => Number(s));
+  const ndim = numShape.length;
+  const inStrides = rowMajorStrides(numShape);
+  const outShape = axes.map((a) => numShape[a]);
+  const total = outShape.reduce((a, b) => a * b, 1);
+  const out = new Array(total);
+  const outStridesInInput = axes.map((a) => inStrides[a]);
+  const idx = new Array(ndim).fill(0);
+  for (let flat = 0; flat < total; flat++) {
+    let src = 0;
+    for (let d = 0; d < ndim; d++) {
+      src += idx[d] * outStridesInInput[d];
+    }
+    out[flat] = data[src] ?? "";
     for (let d = ndim - 1; d >= 0; d--) {
       idx[d]++;
       if (idx[d] < outShape[d]) break;
@@ -20908,7 +27081,94 @@ function renumberOrder(order, keep) {
   }
   return result;
 }
+function orderFromDims(dims) {
+  const order = {};
+  dims.forEach((rawDim, i) => {
+    const dim = rawDim === "xyz" ? "xy" : rawDim === "track_3d" ? "track" : rawDim;
+    order[dim] = i;
+  });
+  return order;
+}
 var textDecoder2 = new TextDecoder();
+function safeGet(parent, name) {
+  try {
+    return parent.get(name);
+  } catch {
+    return null;
+  }
+}
+function safeGetDs(parent, name) {
+  try {
+    return getDs(parent, name);
+  } catch {
+    return null;
+  }
+}
+function safeGetGroup(parent, name) {
+  const item = safeGet(parent, name);
+  if (item == null || typeof item !== "object") return null;
+  if ("value" in item) return null;
+  return item;
+}
+function groupKeys(group) {
+  if (!group || typeof group.keys !== "function") return [];
+  const k = group.keys();
+  return Array.isArray(k) ? k : [];
+}
+function dsShape(ds) {
+  if (!ds.shape) return [];
+  return Array.from(ds.shape, (s) => Number(s));
+}
+function toNumberArray2(value) {
+  if (value == null) return [];
+  if (typeof value === "number") return [value];
+  if (typeof value === "bigint") return [Number(value)];
+  if (ArrayBuffer.isView(value) && !(value instanceof DataView)) {
+    const arr = value;
+    const out = new Array(arr.length);
+    for (let i = 0; i < arr.length; i++) out[i] = Number(arr[i]);
+    return out;
+  }
+  if (Array.isArray(value)) {
+    const out = [];
+    const pushFlat = (x) => {
+      if (Array.isArray(x)) {
+        for (const el of x) pushFlat(el);
+      } else {
+        out.push(Number(x));
+      }
+    };
+    pushFlat(value);
+    return out;
+  }
+  return [Number(value)];
+}
+function decodeFlatStringArray(value) {
+  if (value == null) return [];
+  if (Array.isArray(value) && value.length > 0 && Array.isArray(value[0])) {
+    const out = [];
+    for (const row of value) {
+      for (const el of row) out.push(decodeStringElement(el));
+    }
+    return out;
+  }
+  return decodeStringArray(value);
+}
+function decodeScalarInt(value, fallback) {
+  if (value == null) return fallback;
+  if (typeof value === "number")
+    return Number.isFinite(value) ? value : fallback;
+  if (typeof value === "bigint") return Number(value);
+  if (ArrayBuffer.isView(value) && !(value instanceof DataView)) {
+    const av = value;
+    return av.length > 0 ? Number(av[0]) : fallback;
+  }
+  if (Array.isArray(value)) {
+    return value.length > 0 ? Number(value[0]) : fallback;
+  }
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
 function readDimsAttr(attrs) {
   if (!attrs || !("dims" in attrs)) return void 0;
   const raw = unwrapAttr(attrs["dims"]);
@@ -20927,18 +27187,211 @@ function readDimsAttr(attrs) {
   }
   return void 0;
 }
+function readBoolAttr(attrs, name, fallback = false) {
+  if (!attrs || !(name in attrs)) return fallback;
+  let raw = unwrapAttr(attrs[name]);
+  if (raw == null) return fallback;
+  if (ArrayBuffer.isView(raw) && !(raw instanceof DataView)) {
+    const av = raw;
+    raw = av.length > 0 ? av[0] : void 0;
+  } else if (Array.isArray(raw)) {
+    raw = raw.length > 0 ? raw[0] : void 0;
+  }
+  if (typeof raw === "boolean") return raw;
+  if (typeof raw === "number") return raw !== 0;
+  if (typeof raw === "bigint") return raw !== 0n;
+  if (typeof raw === "string") {
+    const low = raw.trim().toLowerCase();
+    if (low === "true" || low === "1") return true;
+    if (low === "false" || low === "0") return false;
+  }
+  return Boolean(raw);
+}
+function maskCredentialsDeep(value) {
+  if (typeof value === "string") {
+    if (value.includes("://")) {
+      return redactUrl(value);
+    }
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => maskCredentialsDeep(item));
+  }
+  if (value !== null && typeof value === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = maskCredentialsDeep(v);
+    }
+    return out;
+  }
+  return value;
+}
+function scalarMetadataKind(value) {
+  if (value === null || value === void 0) return null;
+  if (typeof value === "boolean") return "bool";
+  if (typeof value === "string") return "str";
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) return "float";
+    return Number.isInteger(value) ? "int" : "float";
+  }
+  if (typeof value === "bigint") return "int";
+  return null;
+}
+function prepareMetadataColumns(records, tableName) {
+  const kinds = /* @__PURE__ */ new Map();
+  for (const meta of records) {
+    if (!meta) continue;
+    for (const [key, val] of Object.entries(meta)) {
+      const k = scalarMetadataKind(val);
+      if (k === null) continue;
+      const seen = kinds.get(key);
+      if (seen === void 0 || seen === k) {
+        kinds.set(key, k);
+      } else if ((seen === "int" || seen === "float") && (k === "int" || k === "float")) {
+        kinds.set(key, "float");
+      } else {
+        throw new TypeError(
+          `Metadata key "${key}" of ${tableName} holds values of different kinds (${seen} and ${k}); every record must hold one kind (bool, int, float or str) per key.`
+        );
+      }
+    }
+  }
+  const n = records.length;
+  const cols = [];
+  for (const key of [...kinds.keys()].sort()) {
+    const kind = kinds.get(key);
+    const present = new Uint8Array(n);
+    let allPresent = true;
+    let intOverflow = false;
+    if (kind === "str") {
+      const vals = new Array(n).fill("");
+      for (let i = 0; i < n; i++) {
+        const v = records[i]?.[key];
+        if (v === null || v === void 0) {
+          allPresent = false;
+        } else {
+          vals[i] = String(v);
+          present[i] = 1;
+        }
+      }
+      cols.push({
+        key,
+        kind,
+        values: vals,
+        intOverflow: false,
+        present: allPresent ? null : present
+      });
+    } else if (kind === "bool") {
+      const vals = new Uint8Array(n);
+      for (let i = 0; i < n; i++) {
+        const v = records[i]?.[key];
+        if (v === null || v === void 0) {
+          allPresent = false;
+        } else {
+          vals[i] = v ? 1 : 0;
+          present[i] = 1;
+        }
+      }
+      cols.push({
+        key,
+        kind,
+        values: vals,
+        intOverflow: false,
+        present: allPresent ? null : present
+      });
+    } else if (kind === "int") {
+      for (let i = 0; i < n; i++) {
+        const v = records[i]?.[key];
+        if (v !== null && v !== void 0) {
+          const num = Number(v);
+          if (num < -2147483648 || num > 2147483647) {
+            intOverflow = true;
+            break;
+          }
+        }
+      }
+      const vals = intOverflow ? new Float64Array(n) : new Int32Array(n);
+      for (let i = 0; i < n; i++) {
+        const v = records[i]?.[key];
+        if (v === null || v === void 0) {
+          allPresent = false;
+        } else {
+          vals[i] = Number(v);
+          present[i] = 1;
+        }
+      }
+      cols.push({
+        key,
+        kind,
+        values: vals,
+        intOverflow,
+        present: allPresent ? null : present
+      });
+    } else {
+      const vals = new Float64Array(n).fill(Number.NaN);
+      for (let i = 0; i < n; i++) {
+        const v = records[i]?.[key];
+        if (v === null || v === void 0) {
+          allPresent = false;
+        } else {
+          vals[i] = Number(v);
+          present[i] = 1;
+        }
+      }
+      cols.push({
+        key,
+        kind,
+        values: vals,
+        intOverflow: false,
+        present: allPresent ? null : present
+      });
+    }
+  }
+  return cols;
+}
+function readMetadataKind(ds) {
+  const attr = readStringAttr(ds.attrs, "kind");
+  if (attr === "bool" || attr === "int" || attr === "float" || attr === "str") {
+    return attr;
+  }
+  const dtype = String(ds.dtype ?? "");
+  if (dtype.includes("S") || dtype.includes("U") || dtype.includes("O")) {
+    return "str";
+  }
+  if (dtype.includes("f") || dtype.includes("d")) return "float";
+  if (dtype === "unknown" || dtype.includes("?")) return "bool";
+  return "int";
+}
+function decodeMetadataValue(kind, raw) {
+  switch (kind) {
+    case "bool":
+      return Boolean(Number(raw));
+    case "int":
+      return Math.trunc(Number(raw));
+    case "float":
+      return Number(raw);
+    case "str":
+      return decodeStringElement(raw);
+  }
+}
 async function isAnalysisH5File(source) {
   try {
     if (typeof source === "string") {
-      const exists = await nodeFileExists(source);
-      if (exists === false) return false;
+      const exists2 = await nodeFileExists(source);
+      if (exists2 === false) return false;
     }
     const { file, close } = await openH5File(source);
     try {
       const f = file;
+      let keys = null;
       if (typeof f.keys === "function") {
-        const keys = f.keys();
-        return Array.isArray(keys) && keys.includes("track_occupancy");
+        keys = f.keys();
+      }
+      if (readStringAttr(f.attrs, "format") === "analysis") {
+        return true;
+      }
+      if (Array.isArray(keys)) {
+        return keys.includes("track_occupancy");
       }
       const item = f.get("track_occupancy");
       return typeof item === "object" && item !== null;
@@ -20949,99 +27402,230 @@ async function isAnalysisH5File(source) {
     return false;
   }
 }
+function read2dCanonical(ds, fallbackOrder2d, Ctor) {
+  const dims = readDimsAttr(ds.attrs);
+  const storedOrder = dims ? renumberOrder(orderFromDims(dims), ["frame", "track"]) : fallbackOrder2d;
+  const axes = getTransposeAxes(storedOrder, { frame: 0, track: 1 }, 2);
+  return transposeTyped(
+    ds.value,
+    dsShape(ds),
+    axes,
+    Ctor
+  );
+}
+function read3dCanonical(ds, fallbackOrder3d, Ctor) {
+  const dims = readDimsAttr(ds.attrs);
+  const storedOrder = dims ? renumberOrder(orderFromDims(dims), ["frame", "track", "node"]) : fallbackOrder3d;
+  const axes = getTransposeAxes(
+    storedOrder,
+    { frame: 0, track: 1, node: 2 },
+    3
+  );
+  return transposeTyped(
+    ds.value,
+    dsShape(ds),
+    axes,
+    Ctor
+  );
+}
+function read1dMetadataGroup(file, groupPath) {
+  const result = /* @__PURE__ */ new Map();
+  const grp = safeGetGroup(file, groupPath);
+  if (!grp) return result;
+  for (const key of groupKeys(grp)) {
+    const valDs = safeGetDs(file, `${groupPath}/${key}/values`);
+    if (!valDs) continue;
+    const kind = readMetadataKind(valDs);
+    const presentDs = safeGetDs(file, `${groupPath}/${key}/present`);
+    const present = presentDs ? toNumberArray2(presentDs.value) : null;
+    if (kind === "str") {
+      const strs = decodeFlatStringArray(valDs.value);
+      for (let i = 0; i < strs.length; i++) {
+        if (present && !present[i]) continue;
+        let rec = result.get(i);
+        if (!rec) {
+          rec = {};
+          result.set(i, rec);
+        }
+        rec[key] = strs[i];
+      }
+    } else {
+      const nums = toNumberArray2(valDs.value);
+      for (let i = 0; i < nums.length; i++) {
+        if (present && !present[i]) continue;
+        let rec = result.get(i);
+        if (!rec) {
+          rec = {};
+          result.set(i, rec);
+        }
+        rec[key] = decodeMetadataValue(kind, nums[i]);
+      }
+    }
+  }
+  return result;
+}
+function read2dInstanceMetadataGroup(file, groupPath, fallbackOrder2d) {
+  const result = /* @__PURE__ */ new Map();
+  const grp = safeGetGroup(file, groupPath);
+  if (!grp) return result;
+  for (const key of groupKeys(grp)) {
+    const valDs = safeGetDs(file, `${groupPath}/${key}/values`);
+    if (!valDs) continue;
+    const kind = readMetadataKind(valDs);
+    const dims = readDimsAttr(valDs.attrs);
+    const storedOrder = dims ? renumberOrder(orderFromDims(dims), ["frame", "track"]) : fallbackOrder2d;
+    const axes = getTransposeAxes(storedOrder, { frame: 0, track: 1 }, 2);
+    const presentDs = safeGetDs(file, `${groupPath}/${key}/present`);
+    const present = presentDs ? read2dCanonical(presentDs, storedOrder, Uint8Array).data : null;
+    if (kind === "str") {
+      const flat = decodeFlatStringArray(valDs.value);
+      const transposed = transposeStrings(flat, dsShape(valDs), axes).data;
+      for (let i = 0; i < transposed.length; i++) {
+        if (present && !present[i]) continue;
+        let rec = result.get(i);
+        if (!rec) {
+          rec = {};
+          result.set(i, rec);
+        }
+        rec[key] = transposed[i];
+      }
+    } else {
+      const transposed = transposeTyped(
+        valDs.value,
+        dsShape(valDs),
+        axes,
+        Float64Array
+      ).data;
+      for (let i = 0; i < transposed.length; i++) {
+        if (present && !present[i]) continue;
+        let rec = result.get(i);
+        if (!rec) {
+          rec = {};
+          result.set(i, rec);
+        }
+        rec[key] = decodeMetadataValue(kind, transposed[i]);
+      }
+    }
+  }
+  return result;
+}
+function read2dStack(file, dataPath, count, heights, widths, Ctor) {
+  const out = new Array(count);
+  const stackDs = safeGetDs(file, dataPath);
+  if (stackDs) {
+    const shape = dsShape(stackDs);
+    const h = shape[1] ?? heights[0] ?? 0;
+    const w = shape[2] ?? widths[0] ?? 0;
+    const stride = h * w;
+    const raw = stackDs.value;
+    for (let i = 0; i < count; i++) {
+      const slice = new Ctor(stride);
+      const base = i * stride;
+      for (let j = 0; j < stride; j++) {
+        slice[j] = Number(raw[base + j]);
+      }
+      out[i] = slice;
+    }
+    return out;
+  }
+  for (let i = 0; i < count; i++) {
+    const itemDs = safeGetDs(file, `${dataPath}/${i}`);
+    const len = (heights[i] ?? 0) * (widths[i] ?? 0);
+    const slice = new Ctor(len);
+    if (itemDs && itemDs.value != null && len > 0) {
+      const raw = itemDs.value;
+      for (let j = 0; j < len; j++) {
+        slice[j] = Number(raw[j]);
+      }
+    }
+    out[i] = slice;
+  }
+  return out;
+}
+function readScoreMapsGroup(file, groupPath, indexColName) {
+  const result = /* @__PURE__ */ new Map();
+  if (!safeGetGroup(file, groupPath)) return result;
+  const idxDs = safeGetDs(file, `${groupPath}/${indexColName}`);
+  if (!idxDs) return result;
+  const idxs = toNumberArray2(idxDs.value);
+  const m = idxs.length;
+  if (m === 0) return result;
+  const heights = toNumberArray2(safeGetDs(file, `${groupPath}/height`)?.value);
+  const widths = toNumberArray2(safeGetDs(file, `${groupPath}/width`)?.value);
+  const scaleX = toNumberArray2(safeGetDs(file, `${groupPath}/scale_x`)?.value);
+  const scaleY = toNumberArray2(safeGetDs(file, `${groupPath}/scale_y`)?.value);
+  const offsetX = toNumberArray2(
+    safeGetDs(file, `${groupPath}/offset_x`)?.value
+  );
+  const offsetY = toNumberArray2(
+    safeGetDs(file, `${groupPath}/offset_y`)?.value
+  );
+  const arrays = read2dStack(
+    file,
+    `${groupPath}/data`,
+    m,
+    heights,
+    widths,
+    Float32Array
+  );
+  for (let j = 0; j < m; j++) {
+    result.set(idxs[j], {
+      scoreMap: arrays[j],
+      scale: [scaleX[j] ?? 1, scaleY[j] ?? 1],
+      offset: [offsetX[j] ?? 0, offsetY[j] ?? 0]
+    });
+  }
+  return result;
+}
+function readGroupIdentityCategory(file, groupPath) {
+  const idIdxDs = safeGetDs(file, `${groupPath}/identity_idx`);
+  const idScoreDs = safeGetDs(file, `${groupPath}/identity_score`);
+  const catIdxDs = safeGetDs(file, `${groupPath}/category_idx`);
+  const catScoreDs = safeGetDs(file, `${groupPath}/category_score`);
+  return {
+    identityIdx: idIdxDs ? toNumberArray2(idIdxDs.value) : null,
+    identityScore: idScoreDs ? toNumberArray2(idScoreDs.value) : null,
+    categoryIdx: catIdxDs ? toNumberArray2(catIdxDs.value) : null,
+    categoryScore: catScoreDs ? toNumberArray2(catScoreDs.value) : null
+  };
+}
+function applyIdentityCategory(det, rowIdx, links, identities, categoryNames) {
+  if (links.identityIdx) {
+    const idx = links.identityIdx[rowIdx];
+    if (idx >= 0 && idx < identities.length) {
+      det.identity = identities[idx];
+      if (links.identityScore) {
+        const s = links.identityScore[rowIdx];
+        if (!Number.isNaN(s)) det.identityScore = s;
+      }
+    }
+  }
+  if (links.categoryIdx) {
+    const idx = links.categoryIdx[rowIdx];
+    if (idx >= 0 && idx < categoryNames.length) {
+      det.category = categoryNames[idx];
+      if (links.categoryScore) {
+        const s = links.categoryScore[rowIdx];
+        if (!Number.isNaN(s)) det.categoryScore = s;
+      }
+    }
+  } else if (links.categoryScore) {
+    const s = links.categoryScore[rowIdx];
+    if (!Number.isNaN(s)) det.categoryScore = s;
+  }
+}
 async function readLabels(filename, options) {
   const { file: rawFile, close } = await openH5File(filename);
   const file = rawFile;
   try {
     const fileAttrs = file.attrs ?? {};
-    const tracksDs = getDs(file, "tracks");
-    if (tracksDs == null) {
-      throw new Error("Analysis HDF5 file is missing the 'tracks' dataset.");
-    }
-    const tracksAttrs = tracksDs.attrs ?? {};
-    let storedOrder;
-    const tracksDims = readDimsAttr(tracksAttrs);
-    if (tracksDims) {
-      storedOrder = {};
-      tracksDims.forEach((dim, i) => {
-        storedOrder[dim] = i;
-      });
-    } else {
-      const transposeRaw = unwrapAttr(fileAttrs["transpose"]);
-      const wasTransposed = transposeRaw === void 0 ? true : Boolean(transposeRaw);
-      if (wasTransposed) {
-        storedOrder = PRESETS["matlab"];
-      } else {
-        storedOrder = { frame: 0, node: 1, xy: 2, track: 3 };
-      }
-    }
-    const canonicalOrder4d = { frame: 0, track: 1, node: 2, xy: 3 };
-    const canonicalOrder3d = { frame: 0, track: 1, node: 2 };
-    const canonicalOrder2d = { frame: 0, track: 1 };
-    const tracksShape = tracksDs.shape ?? [];
-    const axes4d = getTransposeAxes(storedOrder, canonicalOrder4d, 4);
-    const tracksT = transposeFlat(
-      tracksDs.value,
-      tracksShape,
-      axes4d
-    );
-    const [nFrames, nTracks, nNodes] = tracksT.shape;
-    const tracksData = tracksT.data;
-    const storedOrder3d = renumberOrder(storedOrder, [
-      "frame",
-      "track",
-      "node"
-    ]);
-    const storedOrder2d = renumberOrder(storedOrder, ["frame", "track"]);
-    const axes3d = getTransposeAxes(storedOrder3d, canonicalOrder3d, 3);
-    const axes2d = getTransposeAxes(storedOrder2d, canonicalOrder2d, 2);
-    const pointScoresDs = getDs(file, "point_scores");
-    const pointScoresData = pointScoresDs ? transposeFlat(
-      pointScoresDs.value,
-      pointScoresDs.shape ?? [],
-      axes3d
-    ).data : new Float64Array(nFrames * nTracks * nNodes).fill(NaN);
-    const instanceScoresDs = getDs(file, "instance_scores");
-    const instanceScoresData = instanceScoresDs ? transposeFlat(
-      instanceScoresDs.value,
-      instanceScoresDs.shape ?? [],
-      axes2d
-    ).data : new Float64Array(nFrames * nTracks).fill(NaN);
-    const trackingScoresDs = getDs(file, "tracking_scores");
-    const trackingScoresData = trackingScoresDs ? transposeFlat(
-      trackingScoresDs.value,
-      trackingScoresDs.shape ?? [],
-      axes2d
-    ).data : new Float64Array(nFrames * nTracks).fill(NaN);
-    const trackNamesDs = getDs(file, "track_names");
-    const trackNames = trackNamesDs ? decodeStringArray(trackNamesDs.value) : [];
-    const nodeNamesDs = getDs(file, "node_names");
-    const nodeNames = nodeNamesDs ? decodeStringArray(nodeNamesDs.value) : [];
-    const edgeNames = [];
-    const edgeNamesDs = getDs(file, "edge_names");
-    if (edgeNamesDs && edgeNamesDs.value != null) {
-      const raw = edgeNamesDs.value;
-      if (Array.isArray(raw) && raw.length > 0 && Array.isArray(raw[0])) {
-        for (const pair of raw) {
-          if (pair.length >= 2) {
-            edgeNames.push([
-              decodeStringElement(pair[0]),
-              decodeStringElement(pair[1])
-            ]);
-          }
-        }
-      } else {
-        const flat = decodeStringArray(raw);
-        for (let i = 0; i + 1 < flat.length; i += 2) {
-          edgeNames.push([flat[i], flat[i + 1]]);
-        }
-      }
-    }
     let videoPath = "";
-    const videoPathDs = getDs(file, "video_path");
+    const videoPathDs = safeGetDs(file, "video_path");
     if (videoPathDs) videoPath = decodeScalarString(videoPathDs.value);
+    const firstFrameDs = safeGetDs(file, "first_frame");
+    const firstFrame = firstFrameDs ? decodeScalarInt(firstFrameDs.value, 0) : 0;
     let provenance = {};
-    const provenanceDs = getDs(file, "provenance");
+    const provenanceDs = safeGetDs(file, "provenance");
     if (provenanceDs) {
       const raw = decodeScalarString(provenanceDs.value);
       if (raw) {
@@ -21082,68 +27666,973 @@ async function readLabels(filename, options) {
       video = new Video({ filename: videoPath });
       video.backendMetadata = videoBackendMetadata;
     }
-    const nodeNameSet = new Set(nodeNames);
-    const validEdges = edgeNames.filter(
-      ([s, d]) => nodeNameSet.has(s) && nodeNameSet.has(d)
-    );
-    const skeleton = new Skeleton({
-      nodes: nodeNames,
-      edges: validEdges,
-      name: skeletonName ? skeletonName : void 0
-    });
-    for (const pair of skeletonSymmetries) {
-      try {
-        skeleton.addSymmetry(pair[0], pair[1]);
-      } catch {
-      }
-    }
-    const tracks = trackNames.length ? trackNames.map((name) => new Track(name)) : [null];
-    const labeledFrames = [];
-    for (let frameIdx = 0; frameIdx < nFrames; frameIdx++) {
-      const instances = [];
-      for (let trackIdx = 0; trackIdx < nTracks; trackIdx++) {
-        const base4d = (frameIdx * nTracks + trackIdx) * nNodes * 2;
-        let allNaN = true;
-        for (let n = 0; n < nNodes * 2; n++) {
-          if (!Number.isNaN(tracksData[base4d + n])) {
-            allNaN = false;
-            break;
+    const nodeNamesDs = safeGetDs(file, "node_names");
+    const nodeNames = nodeNamesDs ? decodeStringArray(nodeNamesDs.value) : [];
+    const edgeNames = [];
+    const edgeNamesDs = safeGetDs(file, "edge_names");
+    if (edgeNamesDs && edgeNamesDs.value != null) {
+      const raw = edgeNamesDs.value;
+      if (Array.isArray(raw) && raw.length > 0 && Array.isArray(raw[0])) {
+        for (const pair of raw) {
+          if (pair.length >= 2) {
+            edgeNames.push([
+              decodeStringElement(pair[0]),
+              decodeStringElement(pair[1])
+            ]);
           }
         }
-        if (allNaN) continue;
-        const base3d = (frameIdx * nTracks + trackIdx) * nNodes;
-        const base2d = frameIdx * nTracks + trackIdx;
-        const instanceScore = instanceScoresData[base2d];
-        const trackingScore = trackingScoresData[base2d];
-        const pointsData = [];
-        for (let n = 0; n < nNodes; n++) {
-          const x = tracksData[base4d + n * 2];
-          const y = tracksData[base4d + n * 2 + 1];
-          const score = pointScoresData[base3d + n];
-          pointsData.push([x, y, score]);
+      } else {
+        const flat = decodeStringArray(raw);
+        for (let i = 0; i + 1 < flat.length; i += 2) {
+          edgeNames.push([flat[i], flat[i + 1]]);
         }
-        const inst = PredictedInstance.fromNumpy({
-          pointsData,
-          skeleton,
-          score: Number.isNaN(instanceScore) ? 0 : instanceScore,
-          track: tracks[trackIdx] ?? void 0,
-          trackingScore: Number.isNaN(trackingScore) ? void 0 : trackingScore
-        });
-        instances.push(inst);
-      }
-      if (instances.length > 0) {
-        labeledFrames.push(new LabeledFrame({ video, frameIdx, instances }));
       }
     }
+    let skeleton = null;
+    if (nodeNamesDs != null) {
+      const nodeNameSet = new Set(nodeNames);
+      const validEdges = edgeNames.filter(
+        ([s, d]) => nodeNameSet.has(s) && nodeNameSet.has(d)
+      );
+      skeleton = new Skeleton({
+        nodes: nodeNames,
+        edges: validEdges,
+        name: skeletonName ? skeletonName : void 0
+      });
+      for (const pair of skeletonSymmetries) {
+        try {
+          skeleton.addSymmetry(pair[0], pair[1]);
+        } catch {
+        }
+      }
+    }
+    const trackNamesDs = safeGetDs(file, "track_names");
+    const trackNames = trackNamesDs ? decodeStringArray(trackNamesDs.value) : [];
+    const tracks = trackNames.length ? trackNames.map((name) => new Track(name)) : [null];
+    const resolveTrack = (idx) => idx >= 0 && idx < tracks.length ? tracks[idx] : null;
+    const identityNamesDs = safeGetDs(file, "identity_names");
+    const identityNames = identityNamesDs ? decodeStringArray(identityNamesDs.value) : [];
+    const identityMetaDs = safeGetDs(file, "identity_metadata");
+    const identityMetaRaw = identityMetaDs ? decodeStringArray(identityMetaDs.value) : [];
+    const identities = identityNames.map((name, i) => {
+      let meta = {};
+      if (identityMetaRaw[i]) {
+        try {
+          const parsed = JSON.parse(identityMetaRaw[i]);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            meta = parsed;
+          }
+        } catch {
+          meta = {};
+        }
+      }
+      const color = typeof meta.color === "string" ? meta.color : void 0;
+      const { color: _color, ...rest } = meta;
+      return new Identity({ name, color, metadata: rest });
+    });
+    const categoryNamesDs = safeGetDs(file, "category_names");
+    const categoryNames = categoryNamesDs ? decodeStringArray(categoryNamesDs.value) : [];
+    const categoryMetaDs = safeGetDs(file, "category_metadata");
+    const categoryMetaRaw = categoryMetaDs ? decodeStringArray(categoryMetaDs.value) : [];
+    const categories = categoryNames.map((name, i) => {
+      const metadata = {};
+      if (categoryMetaRaw[i]) {
+        try {
+          const parsed = JSON.parse(categoryMetaRaw[i]);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            for (const [k, v] of Object.entries(parsed)) {
+              metadata[k] = typeof v === "string" ? v : JSON.stringify(v);
+            }
+          }
+        } catch {
+        }
+      }
+      return new Category({ name, metadata });
+    });
+    const frameMap = /* @__PURE__ */ new Map();
+    const getOrCreateFrame = (frameIdx) => {
+      let lf = frameMap.get(frameIdx);
+      if (!lf) {
+        lf = new LabeledFrame({ video, frameIdx });
+        frameMap.set(frameIdx, lf);
+      }
+      return lf;
+    };
+    const slotInstanceMap = /* @__PURE__ */ new Map();
+    const resolveInstanceSlot = (frameIdx, slot) => {
+      if (slot < 0) return null;
+      return slotInstanceMap.get(frameIdx)?.get(slot) ?? null;
+    };
+    const tracksDs = safeGetDs(file, "tracks");
+    let storedOrder2dDefault = { frame: 0, track: 1 };
+    if (tracksDs != null) {
+      const tracksAttrs = tracksDs.attrs ?? {};
+      const hasIncludeOccludedAttr = "include_occluded" in tracksAttrs;
+      const includeOccludedAttr = readBoolAttr(
+        tracksAttrs,
+        "include_occluded",
+        true
+      );
+      let storedOrder;
+      const tracksDims = readDimsAttr(tracksAttrs);
+      if (tracksDims) {
+        storedOrder = orderFromDims(tracksDims);
+      } else {
+        const transposeRaw = unwrapAttr(fileAttrs["transpose"]);
+        const wasTransposed = transposeRaw === void 0 ? true : Boolean(transposeRaw);
+        storedOrder = wasTransposed ? PRESETS["matlab"] : { frame: 0, node: 1, xy: 2, track: 3 };
+      }
+      const canonicalOrder4d = {
+        frame: 0,
+        track: 1,
+        node: 2,
+        xy: 3
+      };
+      const storedOrder3d = renumberOrder(storedOrder, [
+        "frame",
+        "track",
+        "node"
+      ]);
+      const storedOrder2d = renumberOrder(storedOrder, ["frame", "track"]);
+      storedOrder2dDefault = storedOrder2d;
+      const axes4d = getTransposeAxes(storedOrder, canonicalOrder4d, 4);
+      const tracksT = transposeFlat(
+        tracksDs.value,
+        dsShape(tracksDs),
+        axes4d
+      );
+      const [nFrames, nTracks, nNodes] = tracksT.shape;
+      const tracksData = tracksT.data;
+      if (!skeleton) {
+        skeleton = new Skeleton({
+          nodes: Array.from({ length: nNodes }, (_, i) => `node_${i}`)
+        });
+      }
+      const occDs = safeGetDs(file, "track_occupancy");
+      const occData = occDs ? read2dCanonical(occDs, { frame: 0, track: 1 }, Uint8Array).data : null;
+      const pointScoresDs = safeGetDs(file, "point_scores");
+      const pointScoresData = pointScoresDs ? read3dCanonical(pointScoresDs, storedOrder3d, Float64Array).data : new Float64Array(nFrames * nTracks * nNodes).fill(Number.NaN);
+      const pointStatesDs = safeGetDs(file, "point_states");
+      const pointStatesData = pointStatesDs ? read3dCanonical(pointStatesDs, storedOrder3d, Int8Array).data : null;
+      const pointLabeledDs = safeGetDs(file, "point_labeled");
+      const pointLabeledData = pointLabeledDs ? read3dCanonical(pointLabeledDs, storedOrder3d, Uint8Array).data : null;
+      const pointVerifiedDs = safeGetDs(file, "point_verified");
+      const pointVerifiedData = pointVerifiedDs ? read3dCanonical(pointVerifiedDs, storedOrder3d, Uint8Array).data : null;
+      const instanceScoresDs = safeGetDs(file, "instance_scores");
+      const instanceScoresData = instanceScoresDs ? read2dCanonical(instanceScoresDs, storedOrder2d, Float64Array).data : new Float64Array(nFrames * nTracks).fill(Number.NaN);
+      const trackingScoresDs = safeGetDs(file, "tracking_scores");
+      const trackingScoresData = trackingScoresDs ? read2dCanonical(trackingScoresDs, storedOrder2d, Float64Array).data : new Float64Array(nFrames * nTracks).fill(Number.NaN);
+      const isPredDs = safeGetDs(file, "instance_is_predicted");
+      const isPredData = isPredDs ? read2dCanonical(isPredDs, storedOrder2d, Uint8Array).data : null;
+      const instIdIndsDs = safeGetDs(file, "instance_identity_inds");
+      const instIdIndsData = instIdIndsDs ? read2dCanonical(instIdIndsDs, storedOrder2d, Int32Array).data : null;
+      const instIdScoresDs = safeGetDs(file, "instance_identity_scores");
+      const instIdScoresData = instIdScoresDs ? read2dCanonical(instIdScoresDs, storedOrder2d, Float64Array).data : null;
+      const instCatIndsDs = safeGetDs(file, "instance_category_inds");
+      const instCatIndsData = instCatIndsDs ? read2dCanonical(instCatIndsDs, storedOrder2d, Int32Array).data : null;
+      const instCatScoresDs = safeGetDs(file, "instance_category_scores");
+      const instCatScoresData = instCatScoresDs ? read2dCanonical(instCatScoresDs, storedOrder2d, Float64Array).data : null;
+      const instanceMetaMap = read2dInstanceMetadataGroup(
+        file,
+        "instance_metadata",
+        storedOrder2d
+      );
+      const hasRichStateInfo = pointStatesData != null || pointLabeledData != null || isPredData != null;
+      const skelNodeNames = skeleton.nodeNames;
+      for (let frameI = 0; frameI < nFrames; frameI++) {
+        const frameIdx = firstFrame + frameI;
+        const instances = [];
+        let frameSlots = null;
+        for (let trackI = 0; trackI < nTracks; trackI++) {
+          const base4d = (frameI * nTracks + trackI) * nNodes * 2;
+          const base3d = (frameI * nTracks + trackI) * nNodes;
+          const base2d = frameI * nTracks + trackI;
+          let allNaN = true;
+          for (let k = 0; k < nNodes * 2; k++) {
+            if (!Number.isNaN(tracksData[base4d + k])) {
+              allNaN = false;
+              break;
+            }
+          }
+          const occupied = occData != null ? occData[base2d] !== 0 : !allNaN;
+          if (hasRichStateInfo && occData != null) {
+            if (!occupied && allNaN) continue;
+          } else {
+            if (allNaN) continue;
+          }
+          const isPredicted = isPredData != null ? isPredData[base2d] !== 0 : true;
+          const instanceScore = instanceScoresData[base2d];
+          const trackingScore = trackingScoresData[base2d];
+          const track = trackI < tracks.length ? tracks[trackI] : null;
+          const metadata = instanceMetaMap.get(base2d);
+          const pts = new Array(nNodes);
+          for (let n = 0; n < nNodes; n++) {
+            let x = tracksData[base4d + n * 2];
+            let y = tracksData[base4d + n * 2 + 1];
+            const located = Number.isFinite(x) && Number.isFinite(y);
+            const complete = pointVerifiedData != null ? pointVerifiedData[base3d + n] !== 0 : false;
+            let visible;
+            let labeled;
+            if (pointStatesData != null) {
+              const st = pointStatesData[base3d + n];
+              if (st === POINT_STATE_VISIBLE) {
+                visible = true;
+                labeled = true;
+              } else if (st === POINT_STATE_OCCLUDED) {
+                visible = false;
+                labeled = true;
+                if (hasIncludeOccludedAttr && !includeOccludedAttr) {
+                  x = Number.NaN;
+                  y = Number.NaN;
+                }
+              } else if (st === POINT_STATE_ABSENT) {
+                visible = false;
+                labeled = true;
+                x = Number.NaN;
+                y = Number.NaN;
+              } else {
+                visible = false;
+                labeled = false;
+                x = Number.NaN;
+                y = Number.NaN;
+              }
+            } else if (pointLabeledData != null) {
+              if (located) {
+                visible = true;
+                labeled = true;
+              } else {
+                visible = false;
+                labeled = pointLabeledData[base3d + n] !== 0;
+              }
+            } else {
+              visible = located;
+              labeled = true;
+            }
+            const pt = {
+              xy: [x, y],
+              visible,
+              complete,
+              name: skelNodeNames[n]
+            };
+            if (!labeled) pt.labeled = false;
+            if (isPredicted) {
+              pt.score = pointScoresData[base3d + n];
+            }
+            pts[n] = pt;
+          }
+          const inst = isPredicted ? new PredictedInstance({
+            points: pts,
+            skeleton,
+            score: Number.isNaN(instanceScore) ? 0 : instanceScore,
+            track: track ?? void 0,
+            trackingScore: Number.isNaN(trackingScore) ? void 0 : trackingScore,
+            metadata
+          }) : new Instance({
+            points: pts,
+            skeleton,
+            track: track ?? void 0,
+            trackingScore: Number.isNaN(trackingScore) ? void 0 : trackingScore,
+            metadata
+          });
+          if (instIdIndsData != null) {
+            const idIdx = instIdIndsData[base2d];
+            if (idIdx >= 0 && idIdx < identities.length) {
+              inst.identity = identities[idIdx];
+              if (instIdScoresData != null) {
+                const s = instIdScoresData[base2d];
+                if (!Number.isNaN(s)) inst.identityScore = s;
+              }
+            }
+          }
+          if (instCatIndsData != null) {
+            const catIdx = instCatIndsData[base2d];
+            if (catIdx >= 0 && catIdx < categoryNames.length) {
+              inst.category = categoryNames[catIdx];
+              if (instCatScoresData != null) {
+                const s = instCatScoresData[base2d];
+                if (!Number.isNaN(s)) inst.categoryScore = s;
+              }
+            }
+          }
+          instances.push(inst);
+          if (!frameSlots) {
+            frameSlots = /* @__PURE__ */ new Map();
+            slotInstanceMap.set(frameIdx, frameSlots);
+          }
+          frameSlots.set(trackI, inst);
+        }
+        if (instances.length > 0) {
+          const lf = getOrCreateFrame(frameIdx);
+          lf.instances.push(...instances);
+        }
+      }
+    }
+    const frameNegDs = safeGetDs(file, "frame_is_negative");
+    if (frameNegDs) {
+      const negs = toNumberArray2(frameNegDs.value);
+      for (let i = 0; i < negs.length; i++) {
+        if (negs[i]) {
+          const lf = getOrCreateFrame(firstFrame + i);
+          lf.isNegative = true;
+        }
+      }
+    }
+    const frameMetaMap = read1dMetadataGroup(file, "frame_metadata");
+    for (const [frameI, meta] of frameMetaMap) {
+      const lf = getOrCreateFrame(firstFrame + frameI);
+      Object.assign(lf.metadata, meta);
+    }
+    const readCentroidsList = [];
+    if (safeGetGroup(file, "centroids")) {
+      const xs = toNumberArray2(safeGetDs(file, "centroids/x")?.value);
+      const ys = toNumberArray2(safeGetDs(file, "centroids/y")?.value);
+      const zs = toNumberArray2(safeGetDs(file, "centroids/z")?.value);
+      const frameIdxs = toNumberArray2(
+        safeGetDs(file, "centroids/frame_idx")?.value
+      );
+      const trackIdxs = toNumberArray2(
+        safeGetDs(file, "centroids/track_idx")?.value
+      );
+      const instSlots = toNumberArray2(
+        safeGetDs(file, "centroids/instance_slot")?.value
+      );
+      const isPreds = toNumberArray2(
+        safeGetDs(file, "centroids/is_predicted")?.value
+      );
+      const scores = toNumberArray2(safeGetDs(file, "centroids/score")?.value);
+      const tScores = toNumberArray2(
+        safeGetDs(file, "centroids/tracking_score")?.value
+      );
+      const cats = decodeStringArray(
+        safeGetDs(file, "centroids/category")?.value
+      );
+      const names = decodeStringArray(safeGetDs(file, "centroids/name")?.value);
+      const sources = decodeStringArray(
+        safeGetDs(file, "centroids/source")?.value
+      );
+      const links = readGroupIdentityCategory(file, "centroids");
+      for (let i = 0; i < xs.length; i++) {
+        const fIdx = frameIdxs[i] ?? 0;
+        const zVal = zs[i];
+        const tsVal = tScores[i];
+        const baseOpts = {
+          x: xs[i],
+          y: ys[i],
+          z: zVal === void 0 || Number.isNaN(zVal) ? null : zVal,
+          track: resolveTrack(trackIdxs[i] ?? -1),
+          trackingScore: tsVal === void 0 || Number.isNaN(tsVal) ? null : tsVal,
+          instance: resolveInstanceSlot(fIdx, instSlots[i] ?? -1),
+          category: cats[i] ?? "",
+          name: names[i] ?? "",
+          source: sources[i] ?? ""
+        };
+        const sc = scores[i];
+        const c = isPreds[i] ? new PredictedCentroid({
+          ...baseOpts,
+          score: sc === void 0 || Number.isNaN(sc) ? 0 : sc
+        }) : new UserCentroid(baseOpts);
+        applyIdentityCategory(c, i, links, identities, categoryNames);
+        readCentroidsList.push(c);
+        if (fIdx >= 0) {
+          getOrCreateFrame(fIdx).centroids.push(c);
+        }
+      }
+    }
+    const readBboxesList = [];
+    if (safeGetGroup(file, "bboxes")) {
+      const x1s = toNumberArray2(safeGetDs(file, "bboxes/x1")?.value);
+      const y1s = toNumberArray2(safeGetDs(file, "bboxes/y1")?.value);
+      const x2s = toNumberArray2(safeGetDs(file, "bboxes/x2")?.value);
+      const y2s = toNumberArray2(safeGetDs(file, "bboxes/y2")?.value);
+      const angles = toNumberArray2(safeGetDs(file, "bboxes/angle")?.value);
+      const frameIdxs = toNumberArray2(
+        safeGetDs(file, "bboxes/frame_idx")?.value
+      );
+      const trackIdxs = toNumberArray2(
+        safeGetDs(file, "bboxes/track_idx")?.value
+      );
+      const instSlots = toNumberArray2(
+        safeGetDs(file, "bboxes/instance_slot")?.value
+      );
+      const isPreds = toNumberArray2(
+        safeGetDs(file, "bboxes/is_predicted")?.value
+      );
+      const scores = toNumberArray2(safeGetDs(file, "bboxes/score")?.value);
+      const tScores = toNumberArray2(
+        safeGetDs(file, "bboxes/tracking_score")?.value
+      );
+      const cats = decodeStringArray(safeGetDs(file, "bboxes/category")?.value);
+      const names = decodeStringArray(safeGetDs(file, "bboxes/name")?.value);
+      const sources = decodeStringArray(
+        safeGetDs(file, "bboxes/source")?.value
+      );
+      const links = readGroupIdentityCategory(file, "bboxes");
+      const bboxMetaMap = read1dMetadataGroup(file, "bboxes/metadata");
+      for (let i = 0; i < x1s.length; i++) {
+        const fIdx = frameIdxs[i] ?? 0;
+        const tsVal = tScores[i];
+        const baseOpts = {
+          x1: x1s[i],
+          y1: y1s[i],
+          x2: x2s[i],
+          y2: y2s[i],
+          angle: angles[i] ?? 0,
+          track: resolveTrack(trackIdxs[i] ?? -1),
+          trackingScore: tsVal === void 0 || Number.isNaN(tsVal) ? null : tsVal,
+          instance: resolveInstanceSlot(fIdx, instSlots[i] ?? -1),
+          category: cats[i] ?? "",
+          name: names[i] ?? "",
+          source: sources[i] ?? "",
+          metadata: bboxMetaMap.get(i)
+        };
+        const sc = scores[i];
+        const b = isPreds[i] ? new PredictedBoundingBox({
+          ...baseOpts,
+          score: sc === void 0 || Number.isNaN(sc) ? 0 : sc
+        }) : new UserBoundingBox(baseOpts);
+        applyIdentityCategory(b, i, links, identities, categoryNames);
+        readBboxesList.push(b);
+        if (fIdx >= 0) {
+          getOrCreateFrame(fIdx).bboxes.push(b);
+        }
+      }
+    }
+    const readRoisList = [];
+    const staticRois = [];
+    if (safeGetGroup(file, "rois")) {
+      const geojsons = decodeStringArray(
+        safeGetDs(file, "rois/geojson")?.value
+      );
+      const frameIdxs = toNumberArray2(safeGetDs(file, "rois/frame_idx")?.value);
+      const trackIdxs = toNumberArray2(safeGetDs(file, "rois/track_idx")?.value);
+      const instSlots = toNumberArray2(
+        safeGetDs(file, "rois/instance_slot")?.value
+      );
+      const isPreds = toNumberArray2(
+        safeGetDs(file, "rois/is_predicted")?.value
+      );
+      const scores = toNumberArray2(safeGetDs(file, "rois/score")?.value);
+      const tScores = toNumberArray2(
+        safeGetDs(file, "rois/tracking_score")?.value
+      );
+      const cats = decodeStringArray(safeGetDs(file, "rois/category")?.value);
+      const names = decodeStringArray(safeGetDs(file, "rois/name")?.value);
+      const sources = decodeStringArray(safeGetDs(file, "rois/source")?.value);
+      const links = readGroupIdentityCategory(file, "rois");
+      for (let i = 0; i < geojsons.length; i++) {
+        const fIdx = frameIdxs[i] ?? -1;
+        const tsVal = tScores[i];
+        const geometry = JSON.parse(geojsons[i]);
+        const baseOpts = {
+          geometry,
+          name: names[i] ?? "",
+          category: cats[i] ?? "",
+          source: sources[i] ?? "",
+          video: videoPath || options?.video !== void 0 ? video : null,
+          track: resolveTrack(trackIdxs[i] ?? -1),
+          trackingScore: tsVal === void 0 || Number.isNaN(tsVal) ? null : tsVal,
+          instance: resolveInstanceSlot(fIdx, instSlots[i] ?? -1)
+        };
+        const sc = scores[i];
+        const roi = isPreds[i] ? new PredictedROI({
+          ...baseOpts,
+          score: sc === void 0 || Number.isNaN(sc) ? 0 : sc
+        }) : new UserROI(baseOpts);
+        applyIdentityCategory(roi, i, links, identities, categoryNames);
+        readRoisList.push(roi);
+        if (fIdx < 0) {
+          staticRois.push(roi);
+        } else {
+          getOrCreateFrame(fIdx).rois.push(roi);
+        }
+      }
+    }
+    const readMasksList = [];
+    if (safeGetGroup(file, "masks")) {
+      const heights = toNumberArray2(safeGetDs(file, "masks/height")?.value);
+      const widths = toNumberArray2(safeGetDs(file, "masks/width")?.value);
+      const nMasks = heights.length;
+      const frameIdxs = toNumberArray2(
+        safeGetDs(file, "masks/frame_idx")?.value
+      );
+      const trackIdxs = toNumberArray2(
+        safeGetDs(file, "masks/track_idx")?.value
+      );
+      const instSlots = toNumberArray2(
+        safeGetDs(file, "masks/instance_slot")?.value
+      );
+      const fromPreds = toNumberArray2(
+        safeGetDs(file, "masks/from_predicted")?.value
+      );
+      const isPreds = toNumberArray2(
+        safeGetDs(file, "masks/is_predicted")?.value
+      );
+      const scores = toNumberArray2(safeGetDs(file, "masks/score")?.value);
+      const tScores = toNumberArray2(
+        safeGetDs(file, "masks/tracking_score")?.value
+      );
+      const scaleXs = toNumberArray2(safeGetDs(file, "masks/scale_x")?.value);
+      const scaleYs = toNumberArray2(safeGetDs(file, "masks/scale_y")?.value);
+      const offsetXs = toNumberArray2(safeGetDs(file, "masks/offset_x")?.value);
+      const offsetYs = toNumberArray2(safeGetDs(file, "masks/offset_y")?.value);
+      const cats = decodeStringArray(safeGetDs(file, "masks/category")?.value);
+      const names = decodeStringArray(safeGetDs(file, "masks/name")?.value);
+      const sources = decodeStringArray(safeGetDs(file, "masks/source")?.value);
+      const links = readGroupIdentityCategory(file, "masks");
+      const scoreMaps = readScoreMapsGroup(
+        file,
+        "masks/score_maps",
+        "mask_idx"
+      );
+      const rasters = read2dStack(
+        file,
+        "masks/data",
+        nMasks,
+        heights,
+        widths,
+        Uint8Array
+      );
+      for (let i = 0; i < nMasks; i++) {
+        const fIdx = frameIdxs[i] ?? 0;
+        const h = heights[i];
+        const w = widths[i];
+        const tsVal = tScores[i];
+        const rleCounts = encodeRle(rasters[i], h, w);
+        const baseOpts = {
+          rleCounts,
+          height: h,
+          width: w,
+          name: names[i] ?? "",
+          category: cats[i] ?? "",
+          source: sources[i] ?? "",
+          track: resolveTrack(trackIdxs[i] ?? -1),
+          trackingScore: tsVal === void 0 || Number.isNaN(tsVal) ? null : tsVal,
+          instance: resolveInstanceSlot(fIdx, instSlots[i] ?? -1),
+          scale: [scaleXs[i] ?? 1, scaleYs[i] ?? 1],
+          offset: [offsetXs[i] ?? 0, offsetYs[i] ?? 0]
+        };
+        const sc = scores[i];
+        const sm = scoreMaps.get(i);
+        const mask = isPreds[i] ? new PredictedSegmentationMask({
+          ...baseOpts,
+          score: sc === void 0 || Number.isNaN(sc) ? 0 : sc,
+          scoreMap: sm?.scoreMap ?? null,
+          scoreMapScale: sm?.scale ?? [1, 1],
+          scoreMapOffset: sm?.offset ?? [0, 0]
+        }) : new UserSegmentationMask(baseOpts);
+        applyIdentityCategory(mask, i, links, identities, categoryNames);
+        readMasksList.push(mask);
+        if (fIdx >= 0) {
+          getOrCreateFrame(fIdx).masks.push(mask);
+        }
+      }
+      for (let i = 0; i < nMasks; i++) {
+        const fpIdx = fromPreds[i];
+        if (fpIdx !== void 0 && fpIdx >= 0 && fpIdx < nMasks && readMasksList[i] instanceof UserSegmentationMask && readMasksList[fpIdx] instanceof PredictedSegmentationMask) {
+          readMasksList[i].fromPredicted = readMasksList[fpIdx];
+        }
+      }
+    }
+    if (safeGetGroup(file, "label_images")) {
+      const heights = toNumberArray2(
+        safeGetDs(file, "label_images/height")?.value
+      );
+      const widths = toNumberArray2(
+        safeGetDs(file, "label_images/width")?.value
+      );
+      const nLis = heights.length;
+      const frameIdxs = toNumberArray2(
+        safeGetDs(file, "label_images/frame_idx")?.value
+      );
+      const nObjsArr = toNumberArray2(
+        safeGetDs(file, "label_images/n_objects")?.value
+      );
+      const objStarts = toNumberArray2(
+        safeGetDs(file, "label_images/objects_start")?.value
+      );
+      const isPreds = toNumberArray2(
+        safeGetDs(file, "label_images/is_predicted")?.value
+      );
+      const scores = toNumberArray2(
+        safeGetDs(file, "label_images/score")?.value
+      );
+      const scaleXs = toNumberArray2(
+        safeGetDs(file, "label_images/scale_x")?.value
+      );
+      const scaleYs = toNumberArray2(
+        safeGetDs(file, "label_images/scale_y")?.value
+      );
+      const offsetXs = toNumberArray2(
+        safeGetDs(file, "label_images/offset_x")?.value
+      );
+      const offsetYs = toNumberArray2(
+        safeGetDs(file, "label_images/offset_y")?.value
+      );
+      const sources = decodeStringArray(
+        safeGetDs(file, "label_images/source")?.value
+      );
+      const objLabelIds = toNumberArray2(
+        safeGetDs(file, "label_images/objects/label_id")?.value
+      );
+      const objTrackIdxs = toNumberArray2(
+        safeGetDs(file, "label_images/objects/track_idx")?.value
+      );
+      const objInstSlots = toNumberArray2(
+        safeGetDs(file, "label_images/objects/instance_slot")?.value
+      );
+      const objScores = toNumberArray2(
+        safeGetDs(file, "label_images/objects/score")?.value
+      );
+      const objTScores = toNumberArray2(
+        safeGetDs(file, "label_images/objects/tracking_score")?.value
+      );
+      const objNames = decodeStringArray(
+        safeGetDs(file, "label_images/objects/name")?.value
+      );
+      const objCats = decodeStringArray(
+        safeGetDs(file, "label_images/objects/category")?.value
+      );
+      const scoreMaps = readScoreMapsGroup(
+        file,
+        "label_images/score_maps",
+        "li_idx"
+      );
+      const rasters = read2dStack(
+        file,
+        "label_images/data",
+        nLis,
+        heights,
+        widths,
+        Int32Array
+      );
+      for (let i = 0; i < nLis; i++) {
+        const fIdx = frameIdxs[i] ?? 0;
+        const h = heights[i];
+        const w = widths[i];
+        const nObj = nObjsArr[i] ?? 0;
+        const objStart = objStarts[i] ?? 0;
+        const objects = /* @__PURE__ */ new Map();
+        for (let k = 0; k < nObj; k++) {
+          const row = objStart + k;
+          const lid = objLabelIds[row];
+          if (lid === void 0) continue;
+          const oScore = objScores[row];
+          const oTScore = objTScores[row];
+          objects.set(lid, {
+            track: resolveTrack(objTrackIdxs[row] ?? -1),
+            instance: resolveInstanceSlot(fIdx, objInstSlots[row] ?? -1),
+            name: objNames[row] ?? "",
+            category: objCats[row] ?? "",
+            score: oScore === void 0 || Number.isNaN(oScore) ? null : oScore,
+            trackingScore: oTScore === void 0 || Number.isNaN(oTScore) ? null : oTScore
+          });
+        }
+        const baseOpts = {
+          data: rasters[i],
+          height: h,
+          width: w,
+          objects,
+          source: sources[i] ?? "",
+          scale: [scaleXs[i] ?? 1, scaleYs[i] ?? 1],
+          offset: [offsetXs[i] ?? 0, offsetYs[i] ?? 0]
+        };
+        const sc = scores[i];
+        const sm = scoreMaps.get(i);
+        const li = isPreds[i] ? new PredictedLabelImage({
+          ...baseOpts,
+          score: sc === void 0 || Number.isNaN(sc) ? 0 : sc,
+          scoreMap: sm?.scoreMap ?? null,
+          scoreMapScale: sm?.scale ?? [1, 1],
+          scoreMapOffset: sm?.offset ?? [0, 0]
+        }) : new UserLabelImage(baseOpts);
+        if (fIdx >= 0) {
+          getOrCreateFrame(fIdx).labelImages.push(li);
+        }
+      }
+    }
+    const sessions = [];
+    const extraSessionVideos = [];
+    const camerasGrp = safeGetGroup(file, "cameras");
+    if (camerasGrp) {
+      const camNames = decodeStringArray(
+        safeGetDs(file, "cameras/camera_names")?.value
+      );
+      const camVideoPaths = decodeStringArray(
+        safeGetDs(file, "cameras/video_paths")?.value
+      );
+      const camSizeDs = safeGetDs(file, "cameras/size");
+      const camSizes = camSizeDs ? toNumberArray2(camSizeDs.value) : [];
+      const camMatrixDs = safeGetDs(file, "cameras/matrix");
+      const camMatrices = camMatrixDs ? toNumberArray2(camMatrixDs.value) : [];
+      const camDistDs = safeGetDs(file, "cameras/distortions");
+      const camDistShape = camDistDs ? dsShape(camDistDs) : [0, 0];
+      const camDistK = camDistShape[1] ?? 0;
+      const camDists = camDistDs ? toNumberArray2(camDistDs.value) : [];
+      const camRotDs = safeGetDs(file, "cameras/rotation");
+      const camRots = camRotDs ? toNumberArray2(camRotDs.value) : [];
+      const camTransDs = safeGetDs(file, "cameras/translation");
+      const camTrans = camTransDs ? toNumberArray2(camTransDs.value) : [];
+      const camIndexAttr = readNumberAttr(camerasGrp.attrs, "camera_index");
+      const cameraIndex = camIndexAttr !== void 0 ? camIndexAttr : 0;
+      let sessionMetaObj = {};
+      const smRaw = readStringAttr(camerasGrp.attrs, "session_metadata");
+      if (smRaw) {
+        try {
+          sessionMetaObj = JSON.parse(smRaw);
+        } catch {
+          sessionMetaObj = {};
+        }
+      }
+      const nCams = camNames.length;
+      const cameras = [];
+      for (let c = 0; c < nCams; c++) {
+        const rvec = camRots.length >= (c + 1) * 3 ? [camRots[c * 3], camRots[c * 3 + 1], camRots[c * 3 + 2]] : [0, 0, 0];
+        const tvec = camTrans.length >= (c + 1) * 3 ? [camTrans[c * 3], camTrans[c * 3 + 1], camTrans[c * 3 + 2]] : [0, 0, 0];
+        let matrix;
+        if (camMatrices.length >= (c + 1) * 9) {
+          const mBase = c * 9;
+          matrix = [
+            [
+              camMatrices[mBase],
+              camMatrices[mBase + 1],
+              camMatrices[mBase + 2]
+            ],
+            [
+              camMatrices[mBase + 3],
+              camMatrices[mBase + 4],
+              camMatrices[mBase + 5]
+            ],
+            [
+              camMatrices[mBase + 6],
+              camMatrices[mBase + 7],
+              camMatrices[mBase + 8]
+            ]
+          ];
+        }
+        let distortions;
+        if (camDistK > 0 && camDists.length >= (c + 1) * camDistK) {
+          distortions = camDists.slice(c * camDistK, (c + 1) * camDistK);
+        }
+        let size;
+        if (camSizes.length >= (c + 1) * 2) {
+          const s0 = camSizes[c * 2];
+          const s1 = camSizes[c * 2 + 1];
+          if (s0 > 0 || s1 > 0) size = [s0, s1];
+        }
+        cameras.push(
+          new Camera({
+            name: camNames[c],
+            rvec,
+            tvec,
+            matrix,
+            distortions,
+            size
+          })
+        );
+      }
+      const cameraGroup = new CameraGroup({
+        cameras,
+        metadata: sessionMetaObj.calibration ?? {}
+      });
+      const session = new RecordingSession({
+        cameraGroup,
+        metadata: sessionMetaObj.session ?? {}
+      });
+      for (let c = 0; c < nCams; c++) {
+        if (c === cameraIndex) {
+          session.addVideo(video, cameras[c]);
+        } else if (camVideoPaths[c]) {
+          const otherVid = new Video({ filename: camVideoPaths[c] });
+          extraSessionVideos.push(otherVid);
+          session.addVideo(otherVid, cameras[c]);
+        }
+      }
+      const tracks3dDs = safeGetDs(file, "tracks_3d");
+      if (tracks3dDs != null) {
+        const dims3dRaw = readDimsAttr(tracks3dDs.attrs);
+        const storedOrder3dFull = dims3dRaw ? orderFromDims(dims3dRaw) : PRESETS["standard"];
+        const axes4d3d = getTransposeAxes(
+          storedOrder3dFull,
+          { frame: 0, track: 1, node: 2, xy: 3 },
+          4
+        );
+        const tracks3dT = transposeFlat(
+          tracks3dDs.value,
+          dsShape(tracks3dDs),
+          axes4d3d
+        );
+        const [nFrames3d, nTracks3d, nNodes3d] = tracks3dT.shape;
+        const tracks3dData = tracks3dT.data;
+        const order3d3 = renumberOrder(storedOrder3dFull, [
+          "frame",
+          "track",
+          "node"
+        ]);
+        const order3d2 = renumberOrder(storedOrder3dFull, ["frame", "track"]);
+        const occ3dDs = safeGetDs(file, "track_occupancy_3d");
+        const occ3dData = occ3dDs ? read2dCanonical(occ3dDs, { frame: 0, track: 1 }, Uint8Array).data : null;
+        const ps3dDs = safeGetDs(file, "point_scores_3d");
+        const ps3dData = ps3dDs ? read3dCanonical(ps3dDs, order3d3, Float64Array).data : null;
+        const is3dDs = safeGetDs(file, "instance_scores_3d");
+        const is3dData = is3dDs ? read2dCanonical(is3dDs, order3d2, Float64Array).data : null;
+        const pred3dDs = safeGetDs(file, "instance_3d_is_predicted");
+        const pred3dData = pred3dDs ? read2dCanonical(pred3dDs, order3d2, Uint8Array).data : null;
+        const idInds3dDs = safeGetDs(file, "identity_inds_3d");
+        const idInds3d = idInds3dDs ? toNumberArray2(idInds3dDs.value) : [];
+        if (!skeleton) {
+          skeleton = new Skeleton({
+            nodes: Array.from({ length: nNodes3d }, (_, i) => `node_${i}`)
+          });
+        }
+        const primaryCam = cameraIndex >= 0 && cameraIndex < cameras.length ? cameras[cameraIndex] : void 0;
+        for (let frameI = 0; frameI < nFrames3d; frameI++) {
+          const frameIdx = firstFrame + frameI;
+          const instanceGroups = [];
+          for (let trackI = 0; trackI < nTracks3d; trackI++) {
+            const base4d = (frameI * nTracks3d + trackI) * nNodes3d * 3;
+            const base3d = (frameI * nTracks3d + trackI) * nNodes3d;
+            const base2d = frameI * nTracks3d + trackI;
+            let allNaN = true;
+            for (let k = 0; k < nNodes3d * 3; k++) {
+              if (!Number.isNaN(tracks3dData[base4d + k])) {
+                allNaN = false;
+                break;
+              }
+            }
+            const occ = occ3dData != null ? occ3dData[base2d] !== 0 : !allNaN;
+            if (!occ && allNaN) continue;
+            const pts3d = new Array(nNodes3d);
+            for (let n = 0; n < nNodes3d; n++) {
+              pts3d[n] = [
+                tracks3dData[base4d + n * 3],
+                tracks3dData[base4d + n * 3 + 1],
+                tracks3dData[base4d + n * 3 + 2]
+              ];
+            }
+            const rawScore = is3dData ? is3dData[base2d] : Number.NaN;
+            const score = Number.isNaN(rawScore) ? void 0 : rawScore;
+            const isPred = pred3dData != null ? pred3dData[base2d] !== 0 : false;
+            let inst3d;
+            if (isPred) {
+              let ptScores;
+              if (ps3dData != null) {
+                ptScores = new Array(nNodes3d);
+                for (let n = 0; n < nNodes3d; n++) {
+                  ptScores[n] = ps3dData[base3d + n];
+                }
+              }
+              inst3d = new PredictedInstance3D({
+                points: pts3d,
+                skeleton,
+                score,
+                pointScores: ptScores
+              });
+            } else {
+              inst3d = new Instance3D({
+                points: pts3d,
+                skeleton,
+                score
+              });
+            }
+            const idIdx = idInds3d[trackI];
+            const identity = idIdx !== void 0 && idIdx >= 0 && idIdx < identities.length ? identities[idIdx] : void 0;
+            instanceGroups.push(
+              new InstanceGroup({
+                instance3d: inst3d,
+                score,
+                identity
+              })
+            );
+          }
+          if (instanceGroups.length > 0) {
+            const lfByCam = /* @__PURE__ */ new Map();
+            const lf = frameMap.get(frameIdx);
+            if (primaryCam && lf) {
+              lfByCam.set(primaryCam, lf);
+            }
+            session.frameGroupByFrameIdx.set(
+              frameIdx,
+              new FrameGroup({
+                frameIdx,
+                instanceGroups,
+                labeledFrameByCamera: lfByCam
+              })
+            );
+          }
+        }
+      }
+      sessions.push(session);
+    }
+    if (safeGetGroup(file, "embeddings")) {
+      const attachEmbeddings = (prefix, assign) => {
+        const vecDs = safeGetDs(file, `embeddings/${prefix}_vectors`);
+        if (!vecDs) return;
+        const shape = dsShape(vecDs);
+        const m = shape[0] ?? 0;
+        const d = shape[1] ?? 0;
+        if (m === 0 || d === 0) return;
+        const vecs = toNumberArray2(vecDs.value);
+        const ownerTypes = toNumberArray2(
+          safeGetDs(file, `embeddings/${prefix}_owner_type`)?.value
+        );
+        const ownerFrames = toNumberArray2(
+          safeGetDs(file, `embeddings/${prefix}_owner_frame`)?.value
+        );
+        const ownerIdxs = toNumberArray2(
+          safeGetDs(file, `embeddings/${prefix}_owner_idx`)?.value
+        );
+        for (let i = 0; i < m; i++) {
+          const row = vecs.slice(i * d, (i + 1) * d);
+          const emb = new Embedding(row);
+          const oType = ownerTypes[i];
+          const oFrame = ownerFrames[i];
+          const oIdx = ownerIdxs[i];
+          if (oType === OWNER_INSTANCE2) {
+            const inst = resolveInstanceSlot(oFrame, oIdx);
+            if (inst) assign(inst, emb);
+          } else if (oType === OWNER_CENTROID2) {
+            const det = readCentroidsList[oIdx];
+            if (det) assign(det, emb);
+          } else if (oType === OWNER_MASK2) {
+            const det = readMasksList[oIdx];
+            if (det) assign(det, emb);
+          } else if (oType === OWNER_BBOX2) {
+            const det = readBboxesList[oIdx];
+            if (det) assign(det, emb);
+          } else if (oType === OWNER_ROI2) {
+            const det = readRoisList[oIdx];
+            if (det) assign(det, emb);
+          }
+        }
+      };
+      attachEmbeddings("identity", (t, e) => {
+        t.identityEmbedding = e;
+      });
+      attachEmbeddings("category", (t, e) => {
+        t.categoryEmbedding = e;
+      });
+    }
+    void storedOrder2dDefault;
+    const labeledFrames = [...frameMap.values()].sort(
+      (a, b) => a.frameIdx - b.frameIdx
+    );
     const realTracks = tracks.filter((t) => t != null);
+    const includePrimaryVideo = videoPath !== "" || options?.video !== void 0 || labeledFrames.length > 0 || sessions.length > 0;
+    const videos = includePrimaryVideo ? [video, ...extraSessionVideos] : [...extraSessionVideos];
     const labels = new Labels({
       labeledFrames,
-      videos: [video],
-      skeletons: [skeleton],
+      videos,
+      skeletons: skeleton ? [skeleton] : [],
       tracks: realTracks,
+      identities,
+      categories,
+      rois: staticRois,
+      sessions,
       provenance
     });
-    labels.provenance["filename"] = String(filename);
+    if (typeof filename === "string") {
+      labels.provenance["filename"] = filename;
+    }
     return labels;
   } finally {
     close();
@@ -21160,61 +28649,82 @@ function trackedFrameInstances(lf) {
   return trackToInstance;
 }
 function videoFrameCount(video) {
+  if (!video) return 0;
   const shape = video.shape;
   if (shape && shape.length > 0 && typeof shape[0] === "number") {
     return shape[0];
   }
   return 0;
 }
-function toAnalysisArrays(labels, video, allFrames, minOccupancy) {
-  const lfs = labels.find({ video });
-  if (!lfs.length) {
-    throw new Error(`No labeled frames in video: ${video.filename}`);
+function pointStateOf(inst, n) {
+  const xy = inst._xy;
+  const x = n * 2 < xy.length ? xy[n * 2] : Number.NaN;
+  const y = n * 2 + 1 < xy.length ? xy[n * 2 + 1] : Number.NaN;
+  const visible = n < inst._visible.length ? inst._visible[n] !== 0 : false;
+  const verified = n < inst._complete.length ? inst._complete[n] !== 0 : false;
+  const rawLabeled = inst._labeled != null && n < inst._labeled.length ? inst._labeled[n] !== 0 : true;
+  const effLabeled = rawLabeled || visible;
+  const located = Number.isFinite(x) && Number.isFinite(y);
+  let state;
+  if (!effLabeled) {
+    state = POINT_STATE_UNLABELED;
+  } else if (located && visible) {
+    state = POINT_STATE_VISIBLE;
+  } else if (located) {
+    state = POINT_STATE_OCCLUDED;
+  } else {
+    state = POINT_STATE_ABSENT;
   }
-  const frameIdxs = lfs.map((lf) => lf.frameIdx).sort((a, b) => a - b);
-  const firstFrame = allFrames ? 0 : frameIdxs[0];
-  let lastFrame = frameIdxs[frameIdxs.length - 1];
-  const videoLength = videoFrameCount(video);
-  if (videoLength > 0) {
-    lastFrame = Math.max(lastFrame, videoLength - 1);
-  }
-  const nFrames = lastFrame - firstFrame + 1;
-  const skeleton = labels.skeletons[0];
+  return { x, y, state, labeled: effLabeled, verified };
+}
+function buildExtendedPoseArrays(labels, rangeLfs, skeleton, firstFrame, nFrames, minOccupancy, includeOccluded) {
   const nodeCount = skeleton.nodeNames.length;
-  const untracked = labels.tracks.length === 0;
+  const poseLfs = rangeLfs.filter((lf) => lf.instances.length > 0);
+  const anyTrackedPose = labels.tracks.length > 0 && poseLfs.some((lf) => lf.instances.some((inst) => inst.track != null));
+  const untracked = !anyTrackedPose;
   let nTracks;
   let isSingleInstance = false;
   let trackToSlot = null;
+  let initialTracks = [];
   if (untracked) {
-    const nInstances = maxInstancesPerFrame(lfs);
+    const nInstances = maxInstancesPerFrame(poseLfs);
     isSingleInstance = nInstances === 1;
     nTracks = nInstances;
+    initialTracks = new Array(nTracks).fill(null);
   } else {
     nTracks = labels.tracks.length;
     trackToSlot = /* @__PURE__ */ new Map();
     labels.tracks.forEach((track, i) => {
       trackToSlot.set(track, i);
     });
+    initialTracks = [...labels.tracks];
   }
-  const occupancy = new Float64Array(nFrames * nTracks);
+  const occupancy = new Uint8Array(nFrames * nTracks);
   const locations = new Float64Array(nFrames * nTracks * nodeCount * 2).fill(
-    NaN
+    Number.NaN
   );
-  const pointScores = new Float64Array(nFrames * nTracks * nodeCount).fill(NaN);
-  const instanceScores = new Float64Array(nFrames * nTracks).fill(NaN);
-  const trackingScores = new Float64Array(nFrames * nTracks).fill(NaN);
+  const pointScores = new Float64Array(nFrames * nTracks * nodeCount).fill(
+    Number.NaN
+  );
+  const pointStates = new Int8Array(nFrames * nTracks * nodeCount);
+  const pointLabeled = new Uint8Array(nFrames * nTracks * nodeCount);
+  const pointVerified = new Uint8Array(nFrames * nTracks * nodeCount);
+  const instanceScores = new Float64Array(nFrames * nTracks).fill(Number.NaN);
+  const trackingScores = new Float64Array(nFrames * nTracks).fill(Number.NaN);
+  const instanceIsPredicted = new Uint8Array(nFrames * nTracks);
+  const slottedInstances = new Array(
+    nFrames * nTracks
+  ).fill(null);
   const lfMap = /* @__PURE__ */ new Map();
-  for (const lf of lfs) lfMap.set(lf.frameIdx, lf);
-  for (let frameIdx = firstFrame; frameIdx <= lastFrame; frameIdx++) {
-    const frameI = frameIdx - firstFrame;
+  for (const lf of poseLfs) lfMap.set(lf.frameIdx, lf);
+  let hasAnyVerified = false;
+  for (let frameI = 0; frameI < nFrames; frameI++) {
+    const frameIdx = firstFrame + frameI;
     const lf = lfMap.get(frameIdx);
     if (!lf) continue;
     const slotted = [];
     if (untracked) {
-      const insts = untrackedFrameInstances(
-        lf,
-        isSingleInstance
-      );
+      const insts = untrackedFrameInstances(lf, isSingleInstance);
       insts.forEach((inst, i) => {
         slotted.push([i, inst]);
       });
@@ -21226,27 +28736,36 @@ function toAnalysisArrays(labels, video, allFrames, minOccupancy) {
     }
     for (const [trackI, inst] of slotted) {
       if (trackI >= nTracks) continue;
-      occupancy[frameI * nTracks + trackI] = 1;
-      const xy = inst.numpy();
-      const locBase = (frameI * nTracks + trackI) * nodeCount * 2;
+      const base2d = frameI * nTracks + trackI;
+      const base3d = base2d * nodeCount;
+      const base4d = base3d * 2;
+      occupancy[base2d] = 1;
+      slottedInstances[base2d] = inst;
       for (let n = 0; n < nodeCount; n++) {
-        const row = xy[n] ?? [NaN, NaN];
-        locations[locBase + n * 2] = row[0];
-        locations[locBase + n * 2 + 1] = row[1];
+        const { x, y, state, labeled, verified } = pointStateOf(inst, n);
+        pointStates[base3d + n] = state;
+        pointLabeled[base3d + n] = labeled ? 1 : 0;
+        if (verified) {
+          pointVerified[base3d + n] = 1;
+          hasAnyVerified = true;
+        }
+        if (state === POINT_STATE_VISIBLE || includeOccluded && state === POINT_STATE_OCCLUDED) {
+          locations[base4d + n * 2] = x;
+          locations[base4d + n * 2 + 1] = y;
+        }
       }
       const ts = inst.trackingScore;
       if (ts !== void 0 && ts !== null) {
-        trackingScores[frameI * nTracks + trackI] = ts;
+        trackingScores[base2d] = ts;
       }
       if (inst instanceof PredictedInstance) {
-        const withScores = inst.numpy({ scores: true });
-        const psBase = (frameI * nTracks + trackI) * nodeCount;
+        instanceIsPredicted[base2d] = 1;
+        const sc = inst._score;
         for (let n = 0; n < nodeCount; n++) {
-          const row = withScores[n];
-          pointScores[psBase + n] = row ? row[2] : NaN;
+          pointScores[base3d + n] = sc && n < sc.length ? sc[n] : Number.NaN;
         }
         if (inst.score !== void 0 && inst.score !== null) {
-          instanceScores[frameI * nTracks + trackI] = inst.score;
+          instanceScores[base2d] = inst.score;
         }
       }
     }
@@ -21258,7 +28777,7 @@ function toAnalysisArrays(labels, video, allFrames, minOccupancy) {
     }
   }
   const keepMask = occupiedFrames.map(
-    (count) => count > 0 && count / nFrames >= minOccupancy
+    (count) => count > 0 && nFrames > 0 && count / nFrames >= minOccupancy
   );
   const keepIdxs = [];
   keepMask.forEach((keep, i) => {
@@ -21268,27 +28787,58 @@ function toAnalysisArrays(labels, video, allFrames, minOccupancy) {
   let finalOccupancy = occupancy;
   let finalLocations = locations;
   let finalPointScores = pointScores;
+  let finalPointStates = pointStates;
+  let finalPointLabeled = pointLabeled;
+  let finalPointVerified = pointVerified;
   let finalInstanceScores = instanceScores;
   let finalTrackingScores = trackingScores;
+  let finalInstanceIsPredicted = instanceIsPredicted;
+  let finalSlotted = slottedInstances;
+  let finalSurvivingTracks = initialTracks;
   if (keepIdxs.length !== nTracks) {
     finalNTracks = keepIdxs.length;
-    finalOccupancy = new Float64Array(nFrames * finalNTracks);
-    finalLocations = new Float64Array(nFrames * finalNTracks * nodeCount * 2);
-    finalPointScores = new Float64Array(nFrames * finalNTracks * nodeCount);
-    finalInstanceScores = new Float64Array(nFrames * finalNTracks);
-    finalTrackingScores = new Float64Array(nFrames * finalNTracks);
+    finalOccupancy = new Uint8Array(nFrames * finalNTracks);
+    finalLocations = new Float64Array(
+      nFrames * finalNTracks * nodeCount * 2
+    ).fill(Number.NaN);
+    finalPointScores = new Float64Array(
+      nFrames * finalNTracks * nodeCount
+    ).fill(Number.NaN);
+    finalPointStates = new Int8Array(nFrames * finalNTracks * nodeCount);
+    finalPointLabeled = new Uint8Array(nFrames * finalNTracks * nodeCount);
+    finalPointVerified = new Uint8Array(nFrames * finalNTracks * nodeCount);
+    finalInstanceScores = new Float64Array(nFrames * finalNTracks).fill(
+      Number.NaN
+    );
+    finalTrackingScores = new Float64Array(nFrames * finalNTracks).fill(
+      Number.NaN
+    );
+    finalInstanceIsPredicted = new Uint8Array(nFrames * finalNTracks);
+    finalSlotted = new Array(
+      nFrames * finalNTracks
+    ).fill(null);
+    finalSurvivingTracks = keepIdxs.map((oldT) => initialTracks[oldT]);
+    hasAnyVerified = false;
     for (let f = 0; f < nFrames; f++) {
       for (let newT = 0; newT < finalNTracks; newT++) {
         const oldT = keepIdxs[newT];
-        finalOccupancy[f * finalNTracks + newT] = occupancy[f * nTracks + oldT];
-        finalInstanceScores[f * finalNTracks + newT] = instanceScores[f * nTracks + oldT];
-        finalTrackingScores[f * finalNTracks + newT] = trackingScores[f * nTracks + oldT];
+        const new2d = f * finalNTracks + newT;
+        const old2d = f * nTracks + oldT;
+        finalOccupancy[new2d] = occupancy[old2d];
+        finalInstanceScores[new2d] = instanceScores[old2d];
+        finalTrackingScores[new2d] = trackingScores[old2d];
+        finalInstanceIsPredicted[new2d] = instanceIsPredicted[old2d];
+        finalSlotted[new2d] = slottedInstances[old2d];
         for (let n = 0; n < nodeCount; n++) {
-          finalPointScores[(f * finalNTracks + newT) * nodeCount + n] = pointScores[(f * nTracks + oldT) * nodeCount + n];
-          const newBase = ((f * finalNTracks + newT) * nodeCount + n) * 2;
-          const oldBase = ((f * nTracks + oldT) * nodeCount + n) * 2;
-          finalLocations[newBase] = locations[oldBase];
-          finalLocations[newBase + 1] = locations[oldBase + 1];
+          const new3d = new2d * nodeCount + n;
+          const old3d = old2d * nodeCount + n;
+          finalPointScores[new3d] = pointScores[old3d];
+          finalPointStates[new3d] = pointStates[old3d];
+          finalPointLabeled[new3d] = pointLabeled[old3d];
+          finalPointVerified[new3d] = pointVerified[old3d];
+          if (finalPointVerified[new3d]) hasAnyVerified = true;
+          finalLocations[new3d * 2] = locations[old3d * 2];
+          finalLocations[new3d * 2 + 1] = locations[old3d * 2 + 1];
         }
       }
     }
@@ -21297,14 +28847,21 @@ function toAnalysisArrays(labels, video, allFrames, minOccupancy) {
   if (untracked) {
     trackNames = Array.from({ length: finalNTracks }, (_, i) => `track_${i}`);
   } else {
-    trackNames = labels.tracks.filter((_, i) => keepMask[i]).map((t) => t.name);
+    trackNames = finalSurvivingTracks.map((t, i) => t?.name ?? `track_${i}`);
   }
   return {
     occupancy: finalOccupancy,
     locations: finalLocations,
     pointScores: finalPointScores,
+    pointStates: finalPointStates,
+    pointLabeled: finalPointLabeled,
+    pointVerified: finalPointVerified,
+    hasAnyVerified,
     instanceScores: finalInstanceScores,
     trackingScores: finalTrackingScores,
+    instanceIsPredicted: finalInstanceIsPredicted,
+    slottedInstances: finalSlotted,
+    survivingTracks: finalSurvivingTracks,
     trackNames,
     firstFrame,
     nFrames,
@@ -21320,6 +28877,22 @@ async function readPackageVersion() {
   }
   return "0.0.0";
 }
+function ensureGroup2(f, groupPath) {
+  let prefix = "";
+  for (const part of groupPath.split("/")) {
+    if (!part) continue;
+    prefix = prefix ? `${prefix}/${part}` : part;
+    let exists2 = false;
+    try {
+      exists2 = f.get(prefix) != null;
+    } catch {
+      exists2 = false;
+    }
+    if (!exists2) {
+      f.create_group(prefix);
+    }
+  }
+}
 function setRootAttr(f, name, value) {
   try {
     f.create_attribute(name, value);
@@ -21332,14 +28905,328 @@ function setRootAttr(f, name, value) {
   }
 }
 function videoFilenameString(video) {
+  if (!video) return "";
   const fn = video.filename;
   if (Array.isArray(fn)) return fn.length ? fn[0] : "";
   return fn ?? "";
+}
+function writeTypedDataset(f, name, data, shape, dtype, opts) {
+  const canCompress = (opts?.compress ?? true) && shape.length > 0 && shape.every((d) => d > 0);
+  if (canCompress) {
+    f.create_dataset({
+      name,
+      data,
+      shape,
+      dtype,
+      chunks: opts?.chunks ?? shape,
+      compression: "gzip",
+      compression_opts: 9
+    });
+  } else {
+    f.create_dataset({ name, data, shape, dtype });
+  }
+  const ds = f.get(name);
+  if (ds && opts?.dims) {
+    ds.create_attribute("dims", JSON.stringify(opts.dims));
+  }
+  return ds;
+}
+function writeStringDataset(f, name, data, shape, dims) {
+  const targetShape = shape ?? [data.length];
+  if (data.length === 0) {
+    f.create_dataset({ name, data: [], shape: targetShape, dtype: "S" });
+  } else {
+    f.create_dataset({ name, data: [...data], shape: targetShape });
+  }
+  const ds = f.get(name);
+  if (ds && dims) {
+    ds.create_attribute("dims", JSON.stringify(dims));
+  }
+  return ds;
+}
+function write1dMetadataGroup(f, groupPath, records, dimName) {
+  const cols = prepareMetadataColumns(records, groupPath);
+  if (cols.length === 0) return;
+  const n = records.length;
+  const dims = dimName ? [dimName] : void 0;
+  ensureGroup2(f, groupPath);
+  for (const col of cols) {
+    const base = `${groupPath}/${col.key}`;
+    ensureGroup2(f, base);
+    let valDs;
+    if (col.kind === "str") {
+      valDs = writeStringDataset(
+        f,
+        `${base}/values`,
+        col.values,
+        [n],
+        dims
+      );
+    } else if (col.kind === "bool") {
+      valDs = writeTypedDataset(
+        f,
+        `${base}/values`,
+        col.values,
+        [n],
+        "<B",
+        { dims }
+      );
+    } else if (col.kind === "int") {
+      valDs = col.intOverflow ? writeTypedDataset(
+        f,
+        `${base}/values`,
+        col.values,
+        [n],
+        "<d",
+        { dims }
+      ) : writeTypedDataset(
+        f,
+        `${base}/values`,
+        col.values,
+        [n],
+        "<i",
+        { dims }
+      );
+    } else {
+      valDs = writeTypedDataset(
+        f,
+        `${base}/values`,
+        col.values,
+        [n],
+        "<d",
+        { dims }
+      );
+    }
+    if (valDs) {
+      valDs.create_attribute("kind", col.kind);
+    }
+    if (col.present) {
+      writeTypedDataset(f, `${base}/present`, col.present, [n], "<B", { dims });
+    }
+  }
+}
+function write2dInstanceMetadataGroup(f, groupPath, records, canonicalShape, axes2d, dims2d) {
+  const cols = prepareMetadataColumns(records, groupPath);
+  if (cols.length === 0) return;
+  ensureGroup2(f, groupPath);
+  for (const col of cols) {
+    const base = `${groupPath}/${col.key}`;
+    ensureGroup2(f, base);
+    let valDs;
+    if (col.kind === "str") {
+      const t = transposeStrings(
+        col.values,
+        canonicalShape,
+        axes2d
+      );
+      valDs = writeStringDataset(f, `${base}/values`, t.data, t.shape, dims2d);
+    } else if (col.kind === "bool") {
+      const t = transposeTyped(
+        col.values,
+        canonicalShape,
+        axes2d,
+        Uint8Array
+      );
+      valDs = writeTypedDataset(f, `${base}/values`, t.data, t.shape, "<B", {
+        dims: dims2d
+      });
+    } else if (col.kind === "int") {
+      if (col.intOverflow) {
+        const t = transposeTyped(
+          col.values,
+          canonicalShape,
+          axes2d,
+          Float64Array
+        );
+        valDs = writeTypedDataset(f, `${base}/values`, t.data, t.shape, "<d", {
+          dims: dims2d
+        });
+      } else {
+        const t = transposeTyped(
+          col.values,
+          canonicalShape,
+          axes2d,
+          Int32Array
+        );
+        valDs = writeTypedDataset(f, `${base}/values`, t.data, t.shape, "<i", {
+          dims: dims2d
+        });
+      }
+    } else {
+      const t = transposeTyped(
+        col.values,
+        canonicalShape,
+        axes2d,
+        Float64Array
+      );
+      valDs = writeTypedDataset(f, `${base}/values`, t.data, t.shape, "<d", {
+        dims: dims2d
+      });
+    }
+    if (valDs) {
+      valDs.create_attribute("kind", col.kind);
+    }
+    if (col.present) {
+      const tp = transposeTyped(
+        col.present,
+        canonicalShape,
+        axes2d,
+        Uint8Array
+      );
+      writeTypedDataset(f, `${base}/present`, tp.data, tp.shape, "<B", {
+        dims: dims2d
+      });
+    }
+  }
+}
+function inferScoreMapShape(length, parentH, parentW, parentScale, smScale) {
+  if (length === 0) return [0, 0];
+  if (length === parentH * parentW) return [parentH, parentW];
+  if (parentScale[0] > 0 && parentScale[1] > 0) {
+    const scaledH = Math.round(parentH * smScale[1] / parentScale[1]);
+    const scaledW = Math.round(parentW * smScale[0] / parentScale[0]);
+    if (scaledH > 0 && scaledW > 0 && scaledH * scaledW === length) {
+      return [scaledH, scaledW];
+    }
+  }
+  if (parentW > 0 && length % parentW === 0) {
+    return [length / parentW, parentW];
+  }
+  return [1, length];
+}
+function write2dStack(f, dataPath, items, dtype, Ctor, batchDimName) {
+  const n = items.length;
+  if (n === 0) return;
+  const h0 = items[0].height;
+  const w0 = items[0].width;
+  const uniform = h0 > 0 && w0 > 0 && items.every((item) => item.height === h0 && item.width === w0);
+  if (uniform) {
+    const stride = h0 * w0;
+    const flat = new Ctor(n * stride);
+    for (let i = 0; i < n; i++) {
+      const src = items[i].data;
+      const base = i * stride;
+      for (let j = 0; j < stride; j++) {
+        flat[base + j] = src[j];
+      }
+    }
+    writeTypedDataset(f, dataPath, flat, [n, h0, w0], dtype, {
+      dims: [batchDimName, "height", "width"],
+      chunks: [1, h0, w0],
+      compress: true
+    });
+  } else {
+    ensureGroup2(f, dataPath);
+    for (let i = 0; i < n; i++) {
+      const item = items[i];
+      writeTypedDataset(
+        f,
+        `${dataPath}/${i}`,
+        item.data,
+        [item.height, item.width],
+        dtype,
+        {
+          dims: ["height", "width"],
+          compress: true
+        }
+      );
+    }
+  }
+}
+function writeScoreMapsGroup(f, groupPath, indexColName, entries) {
+  const m = entries.length;
+  if (m === 0) return;
+  ensureGroup2(f, groupPath);
+  const parentIdxs = new Int32Array(m);
+  const heights = new Int32Array(m);
+  const widths = new Int32Array(m);
+  const scaleX = new Float64Array(m);
+  const scaleY = new Float64Array(m);
+  const offsetX = new Float64Array(m);
+  const offsetY = new Float64Array(m);
+  for (let i = 0; i < m; i++) {
+    const e = entries[i];
+    parentIdxs[i] = e.parentIdx;
+    heights[i] = e.height;
+    widths[i] = e.width;
+    scaleX[i] = e.scale[0];
+    scaleY[i] = e.scale[1];
+    offsetX[i] = e.offset[0];
+    offsetY[i] = e.offset[1];
+  }
+  writeTypedDataset(f, `${groupPath}/${indexColName}`, parentIdxs, [m], "<i");
+  writeTypedDataset(f, `${groupPath}/height`, heights, [m], "<i");
+  writeTypedDataset(f, `${groupPath}/width`, widths, [m], "<i");
+  writeTypedDataset(f, `${groupPath}/scale_x`, scaleX, [m], "<d");
+  writeTypedDataset(f, `${groupPath}/scale_y`, scaleY, [m], "<d");
+  writeTypedDataset(f, `${groupPath}/offset_x`, offsetX, [m], "<d");
+  writeTypedDataset(f, `${groupPath}/offset_y`, offsetY, [m], "<d");
+  write2dStack(
+    f,
+    `${groupPath}/data`,
+    entries,
+    "<f",
+    Float32Array,
+    "score_map"
+  );
+}
+function writeGroupIdentityCategory(f, groupPath, items, identityToIdx, categoryToIdx) {
+  const n = items.length;
+  let anyId = false;
+  let anyCat = false;
+  for (const item of items) {
+    if (item.identity != null) anyId = true;
+    if (item.category || item.categoryScore != null) anyCat = true;
+  }
+  if (anyId) {
+    const idIdxs = new Int32Array(n).fill(-1);
+    const idScores = new Float64Array(n).fill(Number.NaN);
+    for (let i = 0; i < n; i++) {
+      const it = items[i];
+      if (it.identity != null) {
+        idIdxs[i] = identityToIdx.get(it.identity) ?? -1;
+        if (it.identityScore != null) idScores[i] = it.identityScore;
+      }
+    }
+    writeTypedDataset(f, `${groupPath}/identity_idx`, idIdxs, [n], "<i");
+    writeTypedDataset(f, `${groupPath}/identity_score`, idScores, [n], "<d");
+  }
+  if (anyCat) {
+    const catIdxs = new Int32Array(n).fill(-1);
+    const catScores = new Float64Array(n).fill(Number.NaN);
+    for (let i = 0; i < n; i++) {
+      const it = items[i];
+      if (it.category) {
+        catIdxs[i] = categoryToIdx.get(it.category) ?? -1;
+      }
+      if (it.categoryScore != null) catScores[i] = it.categoryScore;
+    }
+    writeTypedDataset(f, `${groupPath}/category_idx`, catIdxs, [n], "<i");
+    writeTypedDataset(f, `${groupPath}/category_score`, catScores, [n], "<d");
+  }
 }
 async function writeLabelsToBytes(labels, options) {
   const allFrames = options?.allFrames ?? true;
   const minOccupancy = options?.minOccupancy ?? 0;
   const saveMetadata = options?.saveMetadata ?? true;
+  const includeOccluded = options?.includeOccluded ?? false;
+  const saveEmbeddingVectors = options?.saveEmbeddingVectors ?? false;
+  const startFrame = options?.startFrame;
+  const endFrame = options?.endFrame;
+  const includeScores = options?.includeScores ?? true;
+  if (startFrame !== void 0 && startFrame < 0) {
+    throw new Error(`startFrame must be >= 0, got ${startFrame}.`);
+  }
+  if (startFrame !== void 0 && endFrame !== void 0 && endFrame <= startFrame) {
+    throw new Error(
+      `Empty frame range: startFrame=${startFrame}, endFrame=${endFrame}.`
+    );
+  }
+  if (endFrame !== void 0 && endFrame <= 0) {
+    throw new Error(
+      `Empty frame range: startFrame=${startFrame ?? 0}, endFrame=${endFrame}.`
+    );
+  }
   const { axisOrder, presetName } = getAxisOrder(
     options?.preset,
     options?.frameDim,
@@ -21355,8 +29242,215 @@ async function writeLabelsToBytes(labels, options) {
   } else {
     video = options.video;
   }
-  const arrays = toAnalysisArrays(labels, video, allFrames, minOccupancy);
-  const { nFrames, nTracks, nNodes } = arrays;
+  const allVideoLfs = video ? labels.find({ video }) : [];
+  const inFrameRange = (frameIdx) => {
+    if (startFrame !== void 0 && frameIdx < startFrame) return false;
+    if (endFrame !== void 0 && frameIdx >= endFrame) return false;
+    return true;
+  };
+  const rangeLfs = allVideoLfs.filter((lf) => inFrameRange(lf.frameIdx)).sort((a, b) => a.frameIdx - b.frameIdx);
+  const exportedStaticRois = labels.staticRois.filter(
+    (roi) => roi.video == null || video != null && roi.video === video
+  );
+  const session = video ? labels.sessions.find(
+    (s) => s.cameraByVideo.has(video) || s.videos.includes(video)
+  ) : void 0;
+  const sessionFrameGroups = [];
+  if (session) {
+    for (const fg of session.frameGroupByFrameIdx.values()) {
+      if (!inFrameRange(fg.frameIdx)) continue;
+      if (fg.instanceGroups.some(
+        (ig) => ig.instance3d?.points != null || ig.points != null
+      )) {
+        sessionFrameGroups.push(fg);
+      }
+    }
+    sessionFrameGroups.sort((a, b) => a.frameIdx - b.frameIdx);
+  }
+  if (rangeLfs.length === 0 && exportedStaticRois.length === 0 && sessionFrameGroups.length === 0 && !session) {
+    throw new Error(
+      `No labeled frames in video: ${videoFilenameString(video)}`
+    );
+  }
+  const allFrameIdxs = [];
+  for (const lf of rangeLfs) allFrameIdxs.push(lf.frameIdx);
+  for (const fg of sessionFrameGroups) allFrameIdxs.push(fg.frameIdx);
+  allFrameIdxs.sort((a, b) => a - b);
+  let firstFrame;
+  let lastFrame;
+  let nFrames;
+  const videoLength = videoFrameCount(video);
+  if (allFrameIdxs.length > 0) {
+    firstFrame = startFrame !== void 0 ? startFrame : allFrames ? 0 : allFrameIdxs[0];
+    if (endFrame !== void 0) {
+      lastFrame = endFrame - 1;
+    } else {
+      lastFrame = allFrameIdxs[allFrameIdxs.length - 1];
+      if (videoLength > 0) {
+        lastFrame = Math.max(lastFrame, videoLength - 1);
+      }
+    }
+    if (lastFrame < firstFrame) {
+      throw new Error(
+        `Empty frame range: startFrame=${firstFrame}, endFrame=${lastFrame + 1}.`
+      );
+    }
+    nFrames = lastFrame - firstFrame + 1;
+  } else {
+    firstFrame = startFrame ?? 0;
+    if (endFrame !== void 0) {
+      lastFrame = endFrame - 1;
+      if (lastFrame < firstFrame) {
+        throw new Error(
+          `Empty frame range: startFrame=${firstFrame}, endFrame=${lastFrame + 1}.`
+        );
+      }
+      nFrames = lastFrame - firstFrame + 1;
+    } else {
+      lastFrame = firstFrame - 1;
+      nFrames = 0;
+    }
+  }
+  let skeleton = labels.skeletons[0] ?? null;
+  if (!skeleton) {
+    for (const lf of rangeLfs) {
+      if (lf.instances.length > 0) {
+        skeleton = lf.instances[0].skeleton;
+        break;
+      }
+    }
+  }
+  if (!skeleton) {
+    for (const fg of sessionFrameGroups) {
+      for (const ig of fg.instanceGroups) {
+        if (ig.instance3d?.skeleton) {
+          skeleton = ig.instance3d.skeleton;
+          break;
+        }
+      }
+      if (skeleton) break;
+    }
+  }
+  const hasPose = skeleton != null && nFrames > 0 && rangeLfs.some((lf) => lf.instances.length > 0);
+  const pose = hasPose ? buildExtendedPoseArrays(
+    labels,
+    rangeLfs,
+    skeleton,
+    firstFrame,
+    nFrames,
+    minOccupancy,
+    includeOccluded
+  ) : null;
+  const frameInstanceSlots = /* @__PURE__ */ new Map();
+  if (pose) {
+    for (let f2 = 0; f2 < pose.nFrames; f2++) {
+      const fIdx = pose.firstFrame + f2;
+      for (let t = 0; t < pose.nTracks; t++) {
+        const inst = pose.slottedInstances[f2 * pose.nTracks + t];
+        if (!inst) continue;
+        let m = frameInstanceSlots.get(fIdx);
+        if (!m) {
+          m = /* @__PURE__ */ new Map();
+          frameInstanceSlots.set(fIdx, m);
+        }
+        m.set(inst, t);
+      }
+    }
+  }
+  const slotOfInstance = (frameIdx, inst) => {
+    if (!inst || frameIdx < 0) return -1;
+    return frameInstanceSlots.get(frameIdx)?.get(inst) ?? -1;
+  };
+  const centroids = [];
+  const bboxes = [];
+  const rois = [];
+  const masks = [];
+  const labelImages = [];
+  for (const roi of exportedStaticRois) {
+    rois.push({ frameIdx: -1, det: roi });
+  }
+  for (const lf of rangeLfs) {
+    for (const c of lf.centroids)
+      centroids.push({ frameIdx: lf.frameIdx, det: c });
+    for (const b of lf.bboxes) bboxes.push({ frameIdx: lf.frameIdx, det: b });
+    for (const r of lf.rois) rois.push({ frameIdx: lf.frameIdx, det: r });
+    for (const m of lf.masks) masks.push({ frameIdx: lf.frameIdx, det: m });
+    for (const li of lf.labelImages) {
+      labelImages.push({ frameIdx: lf.frameIdx, det: li });
+    }
+  }
+  const trackNames = [];
+  const trackToIdx = /* @__PURE__ */ new Map();
+  if (pose) {
+    pose.trackNames.forEach((name, idx) => {
+      trackNames.push(name);
+      const t = pose.survivingTracks[idx];
+      if (t) trackToIdx.set(t, idx);
+    });
+  }
+  const registerTrack = (track) => {
+    if (!track) return -1;
+    const existing = trackToIdx.get(track);
+    if (existing !== void 0) return existing;
+    const idx = trackNames.length;
+    trackNames.push(track.name);
+    trackToIdx.set(track, idx);
+    return idx;
+  };
+  for (const { det } of centroids) registerTrack(det.track);
+  for (const { det } of bboxes) registerTrack(det.track);
+  for (const { det } of rois) registerTrack(det.track);
+  for (const { det } of masks) registerTrack(det.track);
+  for (const { det } of labelImages) {
+    for (const lid of [...det.objects.keys()].sort((a, b) => a - b)) {
+      registerTrack(det.objects.get(lid).track);
+    }
+  }
+  const identities = [];
+  const identityToIdx = /* @__PURE__ */ new Map();
+  const registerIdentity = (id) => {
+    if (!id || identityToIdx.has(id)) return;
+    identityToIdx.set(id, identities.length);
+    identities.push(id);
+  };
+  for (const id of labels.identities) registerIdentity(id);
+  if (pose) {
+    for (const inst of pose.slottedInstances) {
+      if (inst) registerIdentity(inst.identity);
+    }
+  }
+  for (const { det } of centroids) registerIdentity(det.identity);
+  for (const { det } of bboxes) registerIdentity(det.identity);
+  for (const { det } of rois) registerIdentity(det.identity);
+  for (const { det } of masks) registerIdentity(det.identity);
+  for (const fg of sessionFrameGroups) {
+    for (const ig of fg.instanceGroups) registerIdentity(ig.identity);
+  }
+  const categoryNames = [];
+  const categoryToIdx = /* @__PURE__ */ new Map();
+  const categoryMetadata = [];
+  for (const category of labels.categories) {
+    if (!categoryToIdx.has(category.name)) {
+      categoryToIdx.set(category.name, categoryNames.length);
+    }
+    categoryNames.push(category.name);
+    categoryMetadata.push({ ...category.metadata });
+  }
+  const registerCategory = (cat) => {
+    if (!cat || categoryToIdx.has(cat)) return;
+    categoryToIdx.set(cat, categoryNames.length);
+    categoryNames.push(cat);
+    categoryMetadata.push({});
+  };
+  if (pose) {
+    for (const inst of pose.slottedInstances) {
+      if (inst) registerCategory(inst.category);
+    }
+  }
+  for (const { det } of centroids) registerCategory(det.category);
+  for (const { det } of bboxes) registerCategory(det.category);
+  for (const { det } of rois) registerCategory(det.category);
+  for (const { det } of masks) registerCategory(det.category);
   const canonicalOrder4d = { frame: 0, track: 1, node: 2, xy: 3 };
   const canonicalOrder3d = { frame: 0, track: 1, node: 2 };
   const canonicalOrder2d = { frame: 0, track: 1 };
@@ -21371,131 +29465,1098 @@ async function writeLabelsToBytes(labels, options) {
     targetOrderOccupancy,
     2
   );
-  const locationsT = transposeFlat(
-    arrays.locations,
-    [nFrames, nTracks, nNodes, 2],
-    axes4d
-  );
-  const pointScoresT = transposeFlat(
-    arrays.pointScores,
-    [nFrames, nTracks, nNodes],
-    axes3d
-  );
-  const instanceScoresT = transposeFlat(
-    arrays.instanceScores,
-    [nFrames, nTracks],
-    axes2d
-  );
-  const trackingScoresT = transposeFlat(
-    arrays.trackingScores,
-    [nFrames, nTracks],
-    axes2d
-  );
-  const occupancyT = transposeFlat(
-    arrays.occupancy,
-    [nFrames, nTracks],
-    axesOccupancy
-  );
   const dims4d = getDimsTuple(axisOrder, 4);
   const dims3d = getDimsTuple(targetOrder3d, 3);
   const dims2d = getDimsTuple(targetOrder2d, 2);
   const dimsOccupancy = getDimsTuple(targetOrderOccupancy, 2);
-  const skeleton = labels.skeletons[0];
-  const nodeNames = skeleton.nodeNames;
-  const edgeNames = skeleton.edges.map(
-    (e) => [e.source.name, e.destination.name]
-  );
-  const edgeInds = skeleton.edgeIndices;
   const version = await readPackageVersion();
   const module = await getH5Module();
   ensureH5StagingDir(module);
   const memPath = `/tmp/analysis_${Date.now()}_${Math.random().toString(16).slice(2)}.h5`;
   const f = new module.File(memPath, "w");
   try {
-    const writeNumeric = (name, data, shape, dimNames) => {
-      const canCompress = shape.length > 0 && shape.every((d) => d > 0);
-      if (canCompress) {
-        f.create_dataset({
-          name,
-          data,
-          shape,
-          dtype: "<f8",
-          chunks: shape,
-          compression: "gzip",
-          compression_opts: 9
-        });
-      } else {
-        f.create_dataset({ name, data, shape, dtype: "<f8" });
+    if (pose) {
+      const { nFrames: pf, nTracks: pt, nNodes: pn } = pose;
+      const locationsT = transposeTyped(
+        pose.locations,
+        [pf, pt, pn, 2],
+        axes4d,
+        Float64Array
+      );
+      const tracksDs = writeTypedDataset(
+        f,
+        "tracks",
+        locationsT.data,
+        locationsT.shape,
+        "<d",
+        { dims: dims4d }
+      );
+      if (tracksDs) {
+        tracksDs.create_attribute(
+          "include_occluded",
+          new Uint8Array([includeOccluded ? 1 : 0]),
+          [],
+          "<B"
+        );
       }
-      const ds = f.get(name);
-      if (ds) ds.create_attribute("dims", JSON.stringify(dimNames));
-    };
-    writeNumeric("tracks", locationsT.data, locationsT.shape, dims4d);
-    writeNumeric(
-      "track_occupancy",
-      occupancyT.data,
-      occupancyT.shape,
-      dimsOccupancy
-    );
-    writeNumeric("point_scores", pointScoresT.data, pointScoresT.shape, dims3d);
-    writeNumeric(
-      "instance_scores",
-      instanceScoresT.data,
-      instanceScoresT.shape,
-      dims2d
-    );
-    writeNumeric(
-      "tracking_scores",
-      trackingScoresT.data,
-      trackingScoresT.shape,
-      dims2d
-    );
-    f.create_dataset({ name: "track_names", data: arrays.trackNames });
-    f.create_dataset({ name: "node_names", data: nodeNames });
-    const edgeFlat = [];
-    for (const [s, d] of edgeNames) {
-      edgeFlat.push(s, d);
+      const occT = transposeTyped(
+        pose.occupancy,
+        [pf, pt],
+        axesOccupancy,
+        Uint8Array
+      );
+      writeTypedDataset(f, "track_occupancy", occT.data, occT.shape, "<B", {
+        dims: dimsOccupancy
+      });
+      if (includeScores) {
+        const psT = transposeTyped(
+          pose.pointScores,
+          [pf, pt, pn],
+          axes3d,
+          Float64Array
+        );
+        writeTypedDataset(f, "point_scores", psT.data, psT.shape, "<d", {
+          dims: dims3d
+        });
+      }
+      const statesT = transposeTyped(
+        pose.pointStates,
+        [pf, pt, pn],
+        axes3d,
+        Int8Array
+      );
+      const statesDs = writeTypedDataset(
+        f,
+        "point_states",
+        statesT.data,
+        statesT.shape,
+        "<b",
+        { dims: dims3d }
+      );
+      if (statesDs) {
+        statesDs.create_attribute(
+          "state_names",
+          JSON.stringify(POINT_STATE_NAMES)
+        );
+      }
+      const labeledT = transposeTyped(
+        pose.pointLabeled,
+        [pf, pt, pn],
+        axes3d,
+        Uint8Array
+      );
+      writeTypedDataset(
+        f,
+        "point_labeled",
+        labeledT.data,
+        labeledT.shape,
+        "<B",
+        { dims: dims3d }
+      );
+      if (pose.hasAnyVerified) {
+        const verifiedT = transposeTyped(
+          pose.pointVerified,
+          [pf, pt, pn],
+          axes3d,
+          Uint8Array
+        );
+        writeTypedDataset(
+          f,
+          "point_verified",
+          verifiedT.data,
+          verifiedT.shape,
+          "<B",
+          { dims: dims3d }
+        );
+      }
+      if (includeScores) {
+        const isT = transposeTyped(
+          pose.instanceScores,
+          [pf, pt],
+          axes2d,
+          Float64Array
+        );
+        writeTypedDataset(f, "instance_scores", isT.data, isT.shape, "<d", {
+          dims: dims2d
+        });
+        const tsT = transposeTyped(
+          pose.trackingScores,
+          [pf, pt],
+          axes2d,
+          Float64Array
+        );
+        writeTypedDataset(f, "tracking_scores", tsT.data, tsT.shape, "<d", {
+          dims: dims2d
+        });
+      }
+      const predT = transposeTyped(
+        pose.instanceIsPredicted,
+        [pf, pt],
+        axes2d,
+        Uint8Array
+      );
+      writeTypedDataset(
+        f,
+        "instance_is_predicted",
+        predT.data,
+        predT.shape,
+        "<B",
+        { dims: dims2d }
+      );
+      let anyInstId = false;
+      let anyInstCat = false;
+      const instIdInds = new Int32Array(pf * pt).fill(-1);
+      const instIdScores = new Float64Array(pf * pt).fill(Number.NaN);
+      const instCatInds = new Int32Array(pf * pt).fill(-1);
+      const instCatScores = new Float64Array(pf * pt).fill(Number.NaN);
+      for (let i = 0; i < pose.slottedInstances.length; i++) {
+        const inst = pose.slottedInstances[i];
+        if (!inst) continue;
+        if (inst.identity != null) {
+          anyInstId = true;
+          instIdInds[i] = identityToIdx.get(inst.identity) ?? -1;
+          if (inst.identityScore != null) instIdScores[i] = inst.identityScore;
+        }
+        if (inst.category) {
+          anyInstCat = true;
+          instCatInds[i] = categoryToIdx.get(inst.category) ?? -1;
+          if (inst.categoryScore != null) {
+            instCatScores[i] = inst.categoryScore;
+          }
+        }
+      }
+      if (anyInstId) {
+        const idIndsT = transposeTyped(
+          instIdInds,
+          [pf, pt],
+          axes2d,
+          Int32Array
+        );
+        const idScoresT = transposeTyped(
+          instIdScores,
+          [pf, pt],
+          axes2d,
+          Float64Array
+        );
+        writeTypedDataset(
+          f,
+          "instance_identity_inds",
+          idIndsT.data,
+          idIndsT.shape,
+          "<i",
+          { dims: dims2d }
+        );
+        writeTypedDataset(
+          f,
+          "instance_identity_scores",
+          idScoresT.data,
+          idScoresT.shape,
+          "<d",
+          { dims: dims2d }
+        );
+      }
+      if (anyInstCat) {
+        const catIndsT = transposeTyped(
+          instCatInds,
+          [pf, pt],
+          axes2d,
+          Int32Array
+        );
+        const catScoresT = transposeTyped(
+          instCatScores,
+          [pf, pt],
+          axes2d,
+          Float64Array
+        );
+        writeTypedDataset(
+          f,
+          "instance_category_inds",
+          catIndsT.data,
+          catIndsT.shape,
+          "<i",
+          { dims: dims2d }
+        );
+        writeTypedDataset(
+          f,
+          "instance_category_scores",
+          catScoresT.data,
+          catScoresT.shape,
+          "<d",
+          { dims: dims2d }
+        );
+      }
+      const instMetas = pose.slottedInstances.map((inst) => inst?.metadata);
+      write2dInstanceMetadataGroup(
+        f,
+        "instance_metadata",
+        instMetas,
+        [pf, pt],
+        axes2d,
+        dims2d
+      );
+    }
+    if (pose || trackNames.length > 0) {
+      writeStringDataset(f, "track_names", trackNames);
+    }
+    if (skeleton) {
+      const nodeNames = skeleton.nodeNames;
+      const edgeNames = skeleton.edges.map(
+        (e) => [e.source.name, e.destination.name]
+      );
+      const edgeInds = skeleton.edgeIndices;
+      writeStringDataset(f, "node_names", nodeNames);
+      const edgeFlat = [];
+      for (const [s, d] of edgeNames) {
+        edgeFlat.push(s, d);
+      }
+      writeStringDataset(f, "edge_names", edgeFlat, [edgeNames.length, 2]);
+      f.create_dataset({
+        name: "edge_inds",
+        data: Int32Array.from(edgeInds.flat()),
+        shape: [edgeInds.length, 2],
+        dtype: "<i"
+      });
+    }
+    if (nFrames > 0) {
+      const lfByIdx = /* @__PURE__ */ new Map();
+      for (const lf of rangeLfs) lfByIdx.set(lf.frameIdx, lf);
+      const negArr = new Uint8Array(nFrames);
+      let anyNegative = false;
+      const frameMetas = new Array(nFrames).fill(
+        null
+      );
+      for (let i = 0; i < nFrames; i++) {
+        const lf = lfByIdx.get(firstFrame + i);
+        if (!lf) continue;
+        if (lf.isNegative) {
+          negArr[i] = 1;
+          anyNegative = true;
+        }
+        if (lf.metadata && Object.keys(lf.metadata).length > 0) {
+          frameMetas[i] = lf.metadata;
+        }
+      }
+      if (anyNegative) {
+        writeTypedDataset(f, "frame_is_negative", negArr, [nFrames], "<B", {
+          dims: ["frame"]
+        });
+      }
+      write1dMetadataGroup(f, "frame_metadata", frameMetas, "frame");
+    }
+    if (identities.length > 0) {
+      writeStringDataset(
+        f,
+        "identity_names",
+        identities.map((id) => id.name)
+      );
+      const hasAnyIdMeta = identities.some(
+        (id) => id.color != null || id.metadata != null && Object.keys(id.metadata).length > 0
+      );
+      if (hasAnyIdMeta) {
+        const metaStrs = identities.map((id) => {
+          const obj = { ...id.metadata ?? {} };
+          if (id.color != null && obj.color == null) obj.color = id.color;
+          return JSON.stringify(obj);
+        });
+        writeStringDataset(f, "identity_metadata", metaStrs);
+      }
+    }
+    if (categoryNames.length > 0) {
+      writeStringDataset(f, "category_names", categoryNames);
+      if (categoryMetadata.some((m) => Object.keys(m).length > 0)) {
+        writeStringDataset(
+          f,
+          "category_metadata",
+          categoryMetadata.map((m) => JSON.stringify(m))
+        );
+      }
+    }
+    if (centroids.length > 0) {
+      const n = centroids.length;
+      ensureGroup2(f, "centroids");
+      const xs = new Float64Array(n);
+      const ys = new Float64Array(n);
+      const zs = new Float64Array(n).fill(Number.NaN);
+      const frameIdxs = new Int32Array(n);
+      const trackIdxs = new Int32Array(n).fill(-1);
+      const instSlots = new Int32Array(n).fill(-1);
+      const isPreds = new Uint8Array(n);
+      const scores = new Float64Array(n).fill(Number.NaN);
+      const tScores = new Float64Array(n).fill(Number.NaN);
+      const cats = new Array(n);
+      const names = new Array(n);
+      const sources = new Array(n);
+      for (let i = 0; i < n; i++) {
+        const { frameIdx, det } = centroids[i];
+        xs[i] = det.x;
+        ys[i] = det.y;
+        if (det.z != null) zs[i] = det.z;
+        frameIdxs[i] = frameIdx;
+        trackIdxs[i] = det.track ? trackToIdx.get(det.track) ?? -1 : -1;
+        instSlots[i] = slotOfInstance(frameIdx, det.instance);
+        if (det instanceof PredictedCentroid) {
+          isPreds[i] = 1;
+          scores[i] = det.score;
+        }
+        if (det.trackingScore != null) tScores[i] = det.trackingScore;
+        cats[i] = det.category ?? "";
+        names[i] = det.name ?? "";
+        sources[i] = det.source ?? "";
+      }
+      writeTypedDataset(f, "centroids/x", xs, [n], "<d");
+      writeTypedDataset(f, "centroids/y", ys, [n], "<d");
+      writeTypedDataset(f, "centroids/z", zs, [n], "<d");
+      writeTypedDataset(f, "centroids/frame_idx", frameIdxs, [n], "<i");
+      writeTypedDataset(f, "centroids/track_idx", trackIdxs, [n], "<i");
+      writeTypedDataset(f, "centroids/instance_slot", instSlots, [n], "<i");
+      writeTypedDataset(f, "centroids/is_predicted", isPreds, [n], "<B");
+      writeTypedDataset(f, "centroids/score", scores, [n], "<d");
+      writeTypedDataset(f, "centroids/tracking_score", tScores, [n], "<d");
+      writeStringDataset(f, "centroids/category", cats);
+      writeStringDataset(f, "centroids/name", names);
+      writeStringDataset(f, "centroids/source", sources);
+      writeGroupIdentityCategory(
+        f,
+        "centroids",
+        centroids.map((c) => c.det),
+        identityToIdx,
+        categoryToIdx
+      );
+    }
+    if (bboxes.length > 0) {
+      const n = bboxes.length;
+      ensureGroup2(f, "bboxes");
+      const x1s = new Float64Array(n);
+      const y1s = new Float64Array(n);
+      const x2s = new Float64Array(n);
+      const y2s = new Float64Array(n);
+      const angles = new Float64Array(n);
+      const frameIdxs = new Int32Array(n);
+      const trackIdxs = new Int32Array(n).fill(-1);
+      const instSlots = new Int32Array(n).fill(-1);
+      const isPreds = new Uint8Array(n);
+      const scores = new Float64Array(n).fill(Number.NaN);
+      const tScores = new Float64Array(n).fill(Number.NaN);
+      const cats = new Array(n);
+      const names = new Array(n);
+      const sources = new Array(n);
+      const metas = new Array(n).fill(null);
+      for (let i = 0; i < n; i++) {
+        const { frameIdx, det } = bboxes[i];
+        x1s[i] = det.x1;
+        y1s[i] = det.y1;
+        x2s[i] = det.x2;
+        y2s[i] = det.y2;
+        angles[i] = det.angle;
+        frameIdxs[i] = frameIdx;
+        trackIdxs[i] = det.track ? trackToIdx.get(det.track) ?? -1 : -1;
+        instSlots[i] = slotOfInstance(frameIdx, det.instance);
+        if (det instanceof PredictedBoundingBox) {
+          isPreds[i] = 1;
+          scores[i] = det.score;
+        }
+        if (det.trackingScore != null) tScores[i] = det.trackingScore;
+        cats[i] = det.category ?? "";
+        names[i] = det.name ?? "";
+        sources[i] = det.source ?? "";
+        if (det.metadata && Object.keys(det.metadata).length > 0) {
+          metas[i] = det.metadata;
+        }
+      }
+      writeTypedDataset(f, "bboxes/x1", x1s, [n], "<d");
+      writeTypedDataset(f, "bboxes/y1", y1s, [n], "<d");
+      writeTypedDataset(f, "bboxes/x2", x2s, [n], "<d");
+      writeTypedDataset(f, "bboxes/y2", y2s, [n], "<d");
+      writeTypedDataset(f, "bboxes/angle", angles, [n], "<d");
+      writeTypedDataset(f, "bboxes/frame_idx", frameIdxs, [n], "<i");
+      writeTypedDataset(f, "bboxes/track_idx", trackIdxs, [n], "<i");
+      writeTypedDataset(f, "bboxes/instance_slot", instSlots, [n], "<i");
+      writeTypedDataset(f, "bboxes/is_predicted", isPreds, [n], "<B");
+      writeTypedDataset(f, "bboxes/score", scores, [n], "<d");
+      writeTypedDataset(f, "bboxes/tracking_score", tScores, [n], "<d");
+      writeStringDataset(f, "bboxes/category", cats);
+      writeStringDataset(f, "bboxes/name", names);
+      writeStringDataset(f, "bboxes/source", sources);
+      writeGroupIdentityCategory(
+        f,
+        "bboxes",
+        bboxes.map((b) => b.det),
+        identityToIdx,
+        categoryToIdx
+      );
+      write1dMetadataGroup(f, "bboxes/metadata", metas, null);
+    }
+    if (rois.length > 0) {
+      const n = rois.length;
+      ensureGroup2(f, "rois");
+      const geojsons = new Array(n);
+      const frameIdxs = new Int32Array(n);
+      const trackIdxs = new Int32Array(n).fill(-1);
+      const instSlots = new Int32Array(n).fill(-1);
+      const isPreds = new Uint8Array(n);
+      const scores = new Float64Array(n).fill(Number.NaN);
+      const tScores = new Float64Array(n).fill(Number.NaN);
+      const cats = new Array(n);
+      const names = new Array(n);
+      const sources = new Array(n);
+      for (let i = 0; i < n; i++) {
+        const { frameIdx, det } = rois[i];
+        geojsons[i] = JSON.stringify(det.geometry);
+        frameIdxs[i] = frameIdx;
+        trackIdxs[i] = det.track ? trackToIdx.get(det.track) ?? -1 : -1;
+        instSlots[i] = slotOfInstance(frameIdx, det.instance);
+        if (det instanceof PredictedROI) {
+          isPreds[i] = 1;
+          scores[i] = det.score;
+        }
+        if (det.trackingScore != null) tScores[i] = det.trackingScore;
+        cats[i] = det.category ?? "";
+        names[i] = det.name ?? "";
+        sources[i] = det.source ?? "";
+      }
+      writeStringDataset(f, "rois/geojson", geojsons);
+      writeTypedDataset(f, "rois/frame_idx", frameIdxs, [n], "<i");
+      writeTypedDataset(f, "rois/track_idx", trackIdxs, [n], "<i");
+      writeTypedDataset(f, "rois/instance_slot", instSlots, [n], "<i");
+      writeTypedDataset(f, "rois/is_predicted", isPreds, [n], "<B");
+      writeTypedDataset(f, "rois/score", scores, [n], "<d");
+      writeTypedDataset(f, "rois/tracking_score", tScores, [n], "<d");
+      writeStringDataset(f, "rois/category", cats);
+      writeStringDataset(f, "rois/name", names);
+      writeStringDataset(f, "rois/source", sources);
+      writeGroupIdentityCategory(
+        f,
+        "rois",
+        rois.map((r) => r.det),
+        identityToIdx,
+        categoryToIdx
+      );
+    }
+    if (masks.length > 0) {
+      const n = masks.length;
+      ensureGroup2(f, "masks");
+      const maskToIdx = /* @__PURE__ */ new Map();
+      for (let i = 0; i < masks.length; i++) {
+        maskToIdx.set(masks[i].det, i);
+      }
+      const heights = new Int32Array(n);
+      const widths = new Int32Array(n);
+      const frameIdxs = new Int32Array(n);
+      const trackIdxs = new Int32Array(n).fill(-1);
+      const instSlots = new Int32Array(n).fill(-1);
+      const fromPreds = new Int32Array(n).fill(-1);
+      const isPreds = new Uint8Array(n);
+      const scores = new Float64Array(n).fill(Number.NaN);
+      const tScores = new Float64Array(n).fill(Number.NaN);
+      const scaleXs = new Float64Array(n);
+      const scaleYs = new Float64Array(n);
+      const offsetXs = new Float64Array(n);
+      const offsetYs = new Float64Array(n);
+      const cats = new Array(n);
+      const names = new Array(n);
+      const sources = new Array(n);
+      const rasterItems = [];
+      const scoreMapEntries = [];
+      for (let i = 0; i < n; i++) {
+        const { frameIdx, det } = masks[i];
+        heights[i] = det.height;
+        widths[i] = det.width;
+        frameIdxs[i] = frameIdx;
+        trackIdxs[i] = det.track ? trackToIdx.get(det.track) ?? -1 : -1;
+        instSlots[i] = slotOfInstance(frameIdx, det.instance);
+        if (det instanceof UserSegmentationMask && det.fromPredicted != null) {
+          fromPreds[i] = maskToIdx.get(det.fromPredicted) ?? -1;
+        }
+        if (det instanceof PredictedSegmentationMask) {
+          isPreds[i] = 1;
+          scores[i] = det.score;
+          if (det.scoreMap) {
+            const [smH, smW] = inferScoreMapShape(
+              det.scoreMap.length,
+              det.height,
+              det.width,
+              det.scale,
+              det.scoreMapScale
+            );
+            scoreMapEntries.push({
+              parentIdx: i,
+              data: det.scoreMap,
+              height: smH,
+              width: smW,
+              scale: det.scoreMapScale,
+              offset: det.scoreMapOffset
+            });
+          }
+        }
+        if (det.trackingScore != null) tScores[i] = det.trackingScore;
+        scaleXs[i] = det.scale[0];
+        scaleYs[i] = det.scale[1];
+        offsetXs[i] = det.offset[0];
+        offsetYs[i] = det.offset[1];
+        cats[i] = det.category ?? "";
+        names[i] = det.name ?? "";
+        sources[i] = det.source ?? "";
+        rasterItems.push({
+          data: det.data,
+          height: det.height,
+          width: det.width
+        });
+      }
+      write2dStack(f, "masks/data", rasterItems, "<B", Uint8Array, "mask");
+      writeTypedDataset(f, "masks/height", heights, [n], "<i");
+      writeTypedDataset(f, "masks/width", widths, [n], "<i");
+      writeTypedDataset(f, "masks/frame_idx", frameIdxs, [n], "<i");
+      writeTypedDataset(f, "masks/track_idx", trackIdxs, [n], "<i");
+      writeTypedDataset(f, "masks/instance_slot", instSlots, [n], "<i");
+      writeTypedDataset(f, "masks/from_predicted", fromPreds, [n], "<i");
+      writeTypedDataset(f, "masks/is_predicted", isPreds, [n], "<B");
+      writeTypedDataset(f, "masks/score", scores, [n], "<d");
+      writeTypedDataset(f, "masks/tracking_score", tScores, [n], "<d");
+      writeTypedDataset(f, "masks/scale_x", scaleXs, [n], "<d");
+      writeTypedDataset(f, "masks/scale_y", scaleYs, [n], "<d");
+      writeTypedDataset(f, "masks/offset_x", offsetXs, [n], "<d");
+      writeTypedDataset(f, "masks/offset_y", offsetYs, [n], "<d");
+      writeStringDataset(f, "masks/category", cats);
+      writeStringDataset(f, "masks/name", names);
+      writeStringDataset(f, "masks/source", sources);
+      writeGroupIdentityCategory(
+        f,
+        "masks",
+        masks.map((m) => m.det),
+        identityToIdx,
+        categoryToIdx
+      );
+      writeScoreMapsGroup(f, "masks/score_maps", "mask_idx", scoreMapEntries);
+    }
+    if (labelImages.length > 0) {
+      const n = labelImages.length;
+      ensureGroup2(f, "label_images");
+      const frameIdxs = new Int32Array(n);
+      const heights = new Int32Array(n);
+      const widths = new Int32Array(n);
+      const nObjsArr = new Int32Array(n);
+      const objStarts = new Int32Array(n);
+      const isPreds = new Uint8Array(n);
+      const scores = new Float64Array(n).fill(Number.NaN);
+      const scaleXs = new Float64Array(n);
+      const scaleYs = new Float64Array(n);
+      const offsetXs = new Float64Array(n);
+      const offsetYs = new Float64Array(n);
+      const sources = new Array(n);
+      const objLabelIds = [];
+      const objTrackIdxs = [];
+      const objInstSlots = [];
+      const objScores = [];
+      const objTScores = [];
+      const objNames = [];
+      const objCats = [];
+      const rasterItems = [];
+      const scoreMapEntries = [];
+      let objOffset = 0;
+      for (let i = 0; i < n; i++) {
+        const { frameIdx, det } = labelImages[i];
+        frameIdxs[i] = frameIdx;
+        heights[i] = det.height;
+        widths[i] = det.width;
+        objStarts[i] = objOffset;
+        const sortedIds = [...det.objects.keys()].sort((a, b) => a - b);
+        nObjsArr[i] = sortedIds.length;
+        for (const lid of sortedIds) {
+          const info = det.objects.get(lid);
+          objLabelIds.push(lid);
+          objTrackIdxs.push(
+            info.track ? trackToIdx.get(info.track) ?? -1 : -1
+          );
+          objInstSlots.push(slotOfInstance(frameIdx, info.instance));
+          objScores.push(info.score != null ? info.score : Number.NaN);
+          objTScores.push(
+            info.trackingScore != null ? info.trackingScore : Number.NaN
+          );
+          objNames.push(info.name ?? "");
+          objCats.push(info.category ?? "");
+          objOffset++;
+        }
+        if (det instanceof PredictedLabelImage) {
+          isPreds[i] = 1;
+          scores[i] = det.score;
+          if (det.scoreMap) {
+            const [smH, smW] = inferScoreMapShape(
+              det.scoreMap.length,
+              det.height,
+              det.width,
+              det.scale,
+              det.scoreMapScale
+            );
+            scoreMapEntries.push({
+              parentIdx: i,
+              data: det.scoreMap,
+              height: smH,
+              width: smW,
+              scale: det.scoreMapScale,
+              offset: det.scoreMapOffset
+            });
+          }
+        }
+        scaleXs[i] = det.scale[0];
+        scaleYs[i] = det.scale[1];
+        offsetXs[i] = det.offset[0];
+        offsetYs[i] = det.offset[1];
+        sources[i] = det.source ?? "";
+        rasterItems.push({
+          data: det.data,
+          height: det.height,
+          width: det.width
+        });
+      }
+      write2dStack(
+        f,
+        "label_images/data",
+        rasterItems,
+        "<i",
+        Int32Array,
+        "label_image"
+      );
+      writeTypedDataset(f, "label_images/frame_idx", frameIdxs, [n], "<i");
+      writeTypedDataset(f, "label_images/height", heights, [n], "<i");
+      writeTypedDataset(f, "label_images/width", widths, [n], "<i");
+      writeTypedDataset(f, "label_images/n_objects", nObjsArr, [n], "<i");
+      writeTypedDataset(f, "label_images/objects_start", objStarts, [n], "<i");
+      writeTypedDataset(f, "label_images/is_predicted", isPreds, [n], "<B");
+      writeTypedDataset(f, "label_images/score", scores, [n], "<d");
+      writeTypedDataset(f, "label_images/scale_x", scaleXs, [n], "<d");
+      writeTypedDataset(f, "label_images/scale_y", scaleYs, [n], "<d");
+      writeTypedDataset(f, "label_images/offset_x", offsetXs, [n], "<d");
+      writeTypedDataset(f, "label_images/offset_y", offsetYs, [n], "<d");
+      writeStringDataset(f, "label_images/source", sources);
+      const nObjTotal = objLabelIds.length;
+      ensureGroup2(f, "label_images/objects");
+      writeTypedDataset(
+        f,
+        "label_images/objects/label_id",
+        Int32Array.from(objLabelIds),
+        [nObjTotal],
+        "<i"
+      );
+      writeTypedDataset(
+        f,
+        "label_images/objects/track_idx",
+        Int32Array.from(objTrackIdxs),
+        [nObjTotal],
+        "<i"
+      );
+      writeTypedDataset(
+        f,
+        "label_images/objects/instance_slot",
+        Int32Array.from(objInstSlots),
+        [nObjTotal],
+        "<i"
+      );
+      writeTypedDataset(
+        f,
+        "label_images/objects/score",
+        Float64Array.from(objScores),
+        [nObjTotal],
+        "<d"
+      );
+      writeTypedDataset(
+        f,
+        "label_images/objects/tracking_score",
+        Float64Array.from(objTScores),
+        [nObjTotal],
+        "<d"
+      );
+      writeStringDataset(f, "label_images/objects/name", objNames);
+      writeStringDataset(f, "label_images/objects/category", objCats);
+      writeScoreMapsGroup(
+        f,
+        "label_images/score_maps",
+        "li_idx",
+        scoreMapEntries
+      );
+    }
+    if (session) {
+      const cameras = session.cameraGroup.cameras;
+      const nCams = cameras.length;
+      ensureGroup2(f, "cameras");
+      const camNames = new Array(nCams);
+      const camVideoPaths = new Array(nCams);
+      const camVideoInds = new Int32Array(nCams).fill(-1);
+      const camSizes = new Int32Array(nCams * 2);
+      const camMatrices = new Float64Array(nCams * 9);
+      let maxDistK = 5;
+      for (const cam of cameras) {
+        if (cam.distortions && cam.distortions.length > maxDistK) {
+          maxDistK = cam.distortions.length;
+        }
+      }
+      const camDists = new Float64Array(nCams * maxDistK);
+      const camRots = new Float64Array(nCams * 3);
+      const camTrans = new Float64Array(nCams * 3);
+      let exportedCamIdx = -1;
+      for (let c = 0; c < nCams; c++) {
+        const cam = cameras[c];
+        camNames[c] = cam.name ?? `cam_${c}`;
+        const camVid = session.videoByCamera.get(cam);
+        if (camVid === video) exportedCamIdx = c;
+        camVideoPaths[c] = camVid ? maskCredentialsDeep(videoFilenameString(camVid)) : "";
+        camVideoInds[c] = camVid ? labels.videos.indexOf(camVid) : -1;
+        if (cam.size && cam.size.length === 2) {
+          camSizes[c * 2] = cam.size[0];
+          camSizes[c * 2 + 1] = cam.size[1];
+        }
+        const m = cam.matrix ?? [
+          [1, 0, 0],
+          [0, 1, 0],
+          [0, 0, 1]
+        ];
+        const mBase = c * 9;
+        for (let r = 0; r < 3; r++) {
+          for (let col = 0; col < 3; col++) {
+            camMatrices[mBase + r * 3 + col] = m[r]?.[col] ?? (r === col ? 1 : 0);
+          }
+        }
+        if (cam.distortions) {
+          for (let k = 0; k < cam.distortions.length; k++) {
+            camDists[c * maxDistK + k] = cam.distortions[k];
+          }
+        }
+        for (let k = 0; k < 3; k++) {
+          camRots[c * 3 + k] = cam.rvec?.[k] ?? 0;
+          camTrans[c * 3 + k] = cam.tvec?.[k] ?? 0;
+        }
+      }
+      writeStringDataset(f, "cameras/camera_names", camNames);
+      writeStringDataset(f, "cameras/video_paths", camVideoPaths);
+      writeTypedDataset(f, "cameras/video_inds", camVideoInds, [nCams], "<i", {
+        compress: false
+      });
+      writeTypedDataset(f, "cameras/size", camSizes, [nCams, 2], "<i", {
+        compress: false
+      });
+      writeTypedDataset(f, "cameras/matrix", camMatrices, [nCams, 3, 3], "<d", {
+        compress: false
+      });
+      writeTypedDataset(
+        f,
+        "cameras/distortions",
+        camDists,
+        [nCams, maxDistK],
+        "<d",
+        { compress: false }
+      );
+      writeTypedDataset(f, "cameras/rotation", camRots, [nCams, 3], "<d", {
+        compress: false
+      });
+      writeTypedDataset(f, "cameras/translation", camTrans, [nCams, 3], "<d", {
+        compress: false
+      });
+      const camGrp = f.get("cameras");
+      if (camGrp) {
+        camGrp.create_attribute(
+          "camera_index",
+          new Int32Array([exportedCamIdx]),
+          [],
+          "<i"
+        );
+        camGrp.create_attribute(
+          "session_metadata",
+          JSON.stringify(
+            maskCredentialsDeep({
+              session: session.metadata ?? {},
+              calibration: session.cameraGroup.metadata ?? {}
+            })
+          )
+        );
+      }
+      if (sessionFrameGroups.length > 0 && nFrames > 0) {
+        const id3dList = [];
+        const id3dToSlot = /* @__PURE__ */ new Map();
+        let maxUnidentified = 0;
+        let nNodes3d = skeleton ? skeleton.nodeNames.length : 0;
+        for (const fg of sessionFrameGroups) {
+          let unidCount = 0;
+          for (const ig of fg.instanceGroups) {
+            const pts = ig.instance3d?.points ?? ig.points;
+            if (!pts) continue;
+            if (nNodes3d === 0) nNodes3d = pts.length;
+            if (ig.identity) {
+              if (!id3dToSlot.has(ig.identity)) {
+                id3dToSlot.set(ig.identity, id3dList.length);
+                id3dList.push(ig.identity);
+              }
+            } else {
+              unidCount++;
+            }
+          }
+          if (unidCount > maxUnidentified) maxUnidentified = unidCount;
+        }
+        const nTracks3d = id3dList.length + maxUnidentified;
+        if (nTracks3d > 0 && nNodes3d > 0) {
+          const tracks3d = new Float64Array(
+            nFrames * nTracks3d * nNodes3d * 3
+          ).fill(Number.NaN);
+          const occ3d = new Uint8Array(nFrames * nTracks3d);
+          const ps3d = new Float64Array(nFrames * nTracks3d * nNodes3d).fill(
+            Number.NaN
+          );
+          const is3d = new Float64Array(nFrames * nTracks3d).fill(Number.NaN);
+          const pred3d = new Uint8Array(nFrames * nTracks3d);
+          for (const fg of sessionFrameGroups) {
+            const frameI = fg.frameIdx - firstFrame;
+            if (frameI < 0 || frameI >= nFrames) continue;
+            let nextUnid = id3dList.length;
+            for (const ig of fg.instanceGroups) {
+              const pts = ig.instance3d?.points ?? ig.points;
+              if (!pts) continue;
+              const slot = ig.identity ? id3dToSlot.get(ig.identity) : nextUnid++;
+              if (slot >= nTracks3d) continue;
+              const base2d = frameI * nTracks3d + slot;
+              const base3d = base2d * nNodes3d;
+              const base4d = base3d * 3;
+              occ3d[base2d] = 1;
+              for (let n = 0; n < nNodes3d; n++) {
+                const p = pts[n];
+                if (p) {
+                  tracks3d[base4d + n * 3] = p[0] ?? Number.NaN;
+                  tracks3d[base4d + n * 3 + 1] = p[1] ?? Number.NaN;
+                  tracks3d[base4d + n * 3 + 2] = p[2] ?? Number.NaN;
+                }
+              }
+              const sc = ig.instance3d?.score ?? ig.score;
+              if (sc !== void 0 && sc !== null) is3d[base2d] = sc;
+              if (ig.instance3d instanceof PredictedInstance3D) {
+                pred3d[base2d] = 1;
+                if (ig.instance3d.pointScores) {
+                  for (let n = 0; n < nNodes3d; n++) {
+                    ps3d[base3d + n] = ig.instance3d.pointScores[n] ?? Number.NaN;
+                  }
+                }
+              }
+            }
+          }
+          const dims4d3d = dims4d.map((d) => d === "xy" ? "xyz" : d);
+          const tracks3dT = transposeTyped(
+            tracks3d,
+            [nFrames, nTracks3d, nNodes3d, 3],
+            axes4d,
+            Float64Array
+          );
+          writeTypedDataset(
+            f,
+            "tracks_3d",
+            tracks3dT.data,
+            tracks3dT.shape,
+            "<d",
+            { dims: dims4d3d }
+          );
+          const occ3dT = transposeTyped(
+            occ3d,
+            [nFrames, nTracks3d],
+            axesOccupancy,
+            Uint8Array
+          );
+          writeTypedDataset(
+            f,
+            "track_occupancy_3d",
+            occ3dT.data,
+            occ3dT.shape,
+            "<B",
+            { dims: dimsOccupancy }
+          );
+          if (includeScores) {
+            const ps3dT = transposeTyped(
+              ps3d,
+              [nFrames, nTracks3d, nNodes3d],
+              axes3d,
+              Float64Array
+            );
+            writeTypedDataset(
+              f,
+              "point_scores_3d",
+              ps3dT.data,
+              ps3dT.shape,
+              "<d",
+              { dims: dims3d }
+            );
+            const is3dT = transposeTyped(
+              is3d,
+              [nFrames, nTracks3d],
+              axes2d,
+              Float64Array
+            );
+            writeTypedDataset(
+              f,
+              "instance_scores_3d",
+              is3dT.data,
+              is3dT.shape,
+              "<d",
+              { dims: dims2d }
+            );
+          }
+          const pred3dT = transposeTyped(
+            pred3d,
+            [nFrames, nTracks3d],
+            axes2d,
+            Uint8Array
+          );
+          writeTypedDataset(
+            f,
+            "instance_3d_is_predicted",
+            pred3dT.data,
+            pred3dT.shape,
+            "<B",
+            { dims: dims2d }
+          );
+          const trackNames3d = [
+            ...id3dList.map((id) => id.name),
+            ...Array.from(
+              { length: maxUnidentified },
+              (_, i) => `track_3d_${i}`
+            )
+          ];
+          const identityInds3d = new Int32Array(nTracks3d).fill(-1);
+          id3dList.forEach((id, i) => {
+            identityInds3d[i] = identityToIdx.get(id) ?? -1;
+          });
+          writeStringDataset(f, "track_names_3d", trackNames3d);
+          writeTypedDataset(
+            f,
+            "identity_inds_3d",
+            identityInds3d,
+            [nTracks3d],
+            "<i",
+            { compress: false }
+          );
+        }
+      }
+    }
+    if (saveEmbeddingVectors) {
+      const collectEmbeddings = (getter, label) => {
+        const vectors = [];
+        const ownerTypes = [];
+        const ownerFrames = [];
+        const ownerIdxs = [];
+        let dim = -1;
+        const add = (ownerType, ownerFrame, ownerIdx, emb) => {
+          if (!emb) return;
+          if (dim === -1) dim = emb.vector.length;
+          if (emb.vector.length !== dim) {
+            throw new Error(
+              `All ${label} embedding vectors must share one dimension; got ${emb.vector.length} and ${dim}.`
+            );
+          }
+          vectors.push(emb.vector);
+          ownerTypes.push(ownerType);
+          ownerFrames.push(ownerFrame);
+          ownerIdxs.push(ownerIdx);
+        };
+        if (pose) {
+          for (let frameI = 0; frameI < pose.nFrames; frameI++) {
+            const fIdx = pose.firstFrame + frameI;
+            for (let t = 0; t < pose.nTracks; t++) {
+              const inst = pose.slottedInstances[frameI * pose.nTracks + t];
+              if (inst) add(OWNER_INSTANCE2, fIdx, t, getter(inst));
+            }
+          }
+        }
+        for (let i = 0; i < centroids.length; i++) {
+          add(OWNER_CENTROID2, -1, i, getter(centroids[i].det));
+        }
+        for (let i = 0; i < masks.length; i++) {
+          add(OWNER_MASK2, -1, i, getter(masks[i].det));
+        }
+        for (let i = 0; i < bboxes.length; i++) {
+          add(OWNER_BBOX2, -1, i, getter(bboxes[i].det));
+        }
+        for (let i = 0; i < rois.length; i++) {
+          add(OWNER_ROI2, -1, i, getter(rois[i].det));
+        }
+        return { vectors, ownerTypes, ownerFrames, ownerIdxs, dim };
+      };
+      const idEmb = collectEmbeddings((d) => d.identityEmbedding, "identity");
+      const catEmb = collectEmbeddings((d) => d.categoryEmbedding, "category");
+      const writeEmbSet = (prefix, data) => {
+        const m = data.vectors.length;
+        if (m === 0) return;
+        ensureGroup2(f, "embeddings");
+        const flat = new Float64Array(m * data.dim);
+        for (let i = 0; i < m; i++) {
+          const row = data.vectors[i];
+          const base = i * data.dim;
+          for (let j = 0; j < data.dim; j++) flat[base + j] = row[j];
+        }
+        writeTypedDataset(
+          f,
+          `embeddings/${prefix}_vectors`,
+          flat,
+          [m, data.dim],
+          "<d"
+        );
+        writeTypedDataset(
+          f,
+          `embeddings/${prefix}_owner_type`,
+          Uint8Array.from(data.ownerTypes),
+          [m],
+          "<B",
+          { compress: false }
+        );
+        writeTypedDataset(
+          f,
+          `embeddings/${prefix}_owner_frame`,
+          Int32Array.from(data.ownerFrames),
+          [m],
+          "<i",
+          { compress: false }
+        );
+        writeTypedDataset(
+          f,
+          `embeddings/${prefix}_owner_idx`,
+          Int32Array.from(data.ownerIdxs),
+          [m],
+          "<i",
+          { compress: false }
+        );
+      };
+      writeEmbSet("identity", idEmb);
+      writeEmbSet("category", catEmb);
     }
     f.create_dataset({
-      name: "edge_names",
-      data: edgeFlat,
-      shape: [edgeNames.length, 2]
-    });
-    f.create_dataset({
-      name: "edge_inds",
-      data: Int32Array.from(edgeInds.flat()),
-      shape: [edgeInds.length, 2],
-      dtype: "<i4"
-    });
-    f.create_dataset({
       name: "labels_path",
-      data: options?.labelsPath ? String(options.labelsPath) : ""
+      data: options?.labelsPath ? maskCredentialsDeep(String(options.labelsPath)) : ""
     });
     f.create_dataset({
       name: "video_path",
-      data: videoFilenameString(video) || ""
+      data: maskCredentialsDeep(videoFilenameString(video))
     });
     f.create_dataset({
       name: "video_ind",
-      data: Int32Array.from([labels.videos.indexOf(video)]),
+      data: Int32Array.from([video ? labels.videos.indexOf(video) : -1]),
       shape: [],
-      dtype: "<i4"
+      dtype: "<i"
     });
     f.create_dataset({
       name: "provenance",
-      data: JSON.stringify(labels.provenance ?? {})
+      data: JSON.stringify(maskCredentialsDeep(labels.provenance ?? {}))
+    });
+    f.create_dataset({
+      name: "first_frame",
+      data: Int32Array.from([firstFrame]),
+      shape: [],
+      dtype: "<i"
     });
     setRootAttr(f, "preset", presetName);
     setRootAttr(f, "format", "analysis");
     setRootAttr(f, "sleap_io_version", version);
     if (saveMetadata) {
-      const symmetries = skeleton.symmetryNames;
-      setRootAttr(f, "skeleton_name", skeleton.name ?? "");
-      setRootAttr(f, "skeleton_symmetries", JSON.stringify(symmetries));
+      if (skeleton) {
+        const symmetries = skeleton.symmetryNames;
+        setRootAttr(f, "skeleton_name", skeleton.name ?? "");
+        setRootAttr(f, "skeleton_symmetries", JSON.stringify(symmetries));
+      }
       setRootAttr(
         f,
         "video_backend_metadata",
-        JSON.stringify(video.backendMetadata ?? {})
+        JSON.stringify(maskCredentialsDeep(video?.backendMetadata ?? {}))
       );
     }
   } finally {
@@ -21522,7 +30583,7 @@ function neurodataType(entity) {
   const attrs = entity?.attrs;
   return readStringAttr(attrs, "neurodata_type");
 }
-function toNumberArray2(value) {
+function toNumberArray3(value) {
   if (value == null) return [];
   if (typeof value === "number") return [value];
   if (typeof value === "bigint") return [Number(value)];
@@ -21541,7 +30602,7 @@ function readScalarNumber(entity) {
   const v = entity.value;
   if (typeof v === "number") return v;
   if (typeof v === "bigint") return Number(v);
-  const arr = toNumberArray2(v);
+  const arr = toNumberArray3(v);
   return arr.length ? arr[0] : void 0;
 }
 function parseTrackName(containerName) {
@@ -21573,7 +30634,7 @@ function readSkeletonAt(root, basePath, name) {
   if (isDataset(edgesEntity) && edgesEntity.value != null) {
     const shape = shapeToNumbers(edgesEntity.shape);
     const nEdges = shape.length ? shape[0] : 0;
-    const flat = toNumberArray2(edgesEntity.value);
+    const flat = toNumberArray3(edgesEntity.value);
     for (let i = 0; i < nEdges; i++) {
       const s = flat[i * 2];
       const d = flat[i * 2 + 1];
@@ -21683,7 +30744,7 @@ async function readNwbPredictions(file, options) {
         const T = dataShape.length ? dataShape[0] : 0;
         if (T === 0) continue;
         const tsEntity = root.get(`${seriesPath}/timestamps`);
-        const timestamps = isDataset(tsEntity) ? toNumberArray2(tsEntity.value) : null;
+        const timestamps = isDataset(tsEntity) ? toNumberArray3(tsEntity.value) : null;
         const startingTime = readScalarNumber(
           root.get(`${seriesPath}/starting_time`)
         );
@@ -21691,8 +30752,8 @@ async function readNwbPredictions(file, options) {
         seriesList.push({
           ni,
           times: seriesSampleTimes(timestamps, startingTime, T),
-          data: toNumberArray2(dataEntity.value),
-          conf: isDataset(confEntity) ? toNumberArray2(confEntity.value) : null
+          data: toNumberArray3(dataEntity.value),
+          conf: isDataset(confEntity) ? toNumberArray3(confEntity.value) : null
         });
       }
       const uniqueTimes = Array.from(
@@ -21774,7 +30835,7 @@ function neurodataType2(entity) {
   const attrs = entity?.attrs;
   return readStringAttr(attrs, "neurodata_type");
 }
-function toNumberArray3(value) {
+function toNumberArray4(value) {
   if (value == null) return [];
   if (typeof value === "number") return [value];
   if (typeof value === "bigint") return [Number(value)];
@@ -21794,7 +30855,7 @@ function readScalarNumber2(entity) {
   const v = entity.value;
   if (typeof v === "number") return v;
   if (typeof v === "bigint") return Number(v);
-  const arr = toNumberArray3(v);
+  const arr = toNumberArray4(v);
   return arr.length ? arr[0] : void 0;
 }
 function trackNameForId(id) {
@@ -21820,7 +30881,7 @@ function readSkeletonFromGroup(root, basePath, name) {
   if (isDataset2(edgesEntity) && edgesEntity.value != null) {
     const shape = shapeToNumbers2(edgesEntity.shape);
     const nEdges = shape.length ? shape[0] : 0;
-    const flat = toNumberArray3(edgesEntity.value);
+    const flat = toNumberArray4(edgesEntity.value);
     for (let i = 0; i < nEdges; i++) {
       const sn = nodeNames[flat[i * 2]];
       const dn = nodeNames[flat[i * 2 + 1]];
@@ -21855,7 +30916,7 @@ function readImageSeriesVideo(root, svPath) {
   const video = new Video({ filename: externalFilePath(root, svPath) });
   const nSamples = readScalarNumber2(root.get(`${svPath}/num_samples`));
   const dimEntity = root.get(`${svPath}/dimension`);
-  const dim = isDataset2(dimEntity) ? toNumberArray3(dimEntity.value) : [];
+  const dim = isDataset2(dimEntity) ? toNumberArray4(dimEntity.value) : [];
   const h = dim[0] ?? 0;
   const w = dim[1] ?? 0;
   if (nSamples != null && nSamples > 0 && h > 0 && w > 0) {
@@ -21968,9 +31029,9 @@ async function readNwbAnnotations(file, options) {
         const track = id != null ? trackForId(id) : null;
         const locEntity = root.get(`${instPath}/node_locations`);
         if (!isDataset2(locEntity)) continue;
-        const locations = toNumberArray3(locEntity.value);
+        const locations = toNumberArray4(locEntity.value);
         const visEntity = root.get(`${instPath}/node_visibility`);
-        const visibility = isDataset2(visEntity) ? toNumberArray3(visEntity.value) : null;
+        const visibility = isDataset2(visEntity) ? toNumberArray4(visEntity.value) : null;
         const inst = Instance.fromNumpy({
           pointsData: annotationPointRows(locations, visibility, nNodes),
           skeleton,
@@ -22011,8 +31072,8 @@ function neurodataType3(entity) {
 async function isNwbFile(source) {
   try {
     if (typeof source === "string") {
-      const exists = await nodeFileExists(source);
-      if (exists === false) return false;
+      const exists2 = await nodeFileExists(source);
+      if (exists2 === false) return false;
     }
     const { file, close } = await openH5File(source);
     try {
@@ -22332,7 +31393,7 @@ async function frameSource(backend, firstFrame) {
 function isPng(bytes) {
   return bytes[0] === 137 && bytes[1] === 80 && bytes[2] === 78 && bytes[3] === 71;
 }
-async function toEncodeFramePayload(frame, rawShape) {
+async function toEncodeFramePayload(frame, rawShape, channelOrder, encoding) {
   if (isImageBitmapLike(frame)) {
     return {
       kind: "bitmap",
@@ -22351,9 +31412,23 @@ async function toEncodeFramePayload(frame, rawShape) {
     };
   }
   const bytes = frame instanceof ArrayBuffer ? new Uint8Array(frame) : frame;
+  if (isEncodedBytes(bytes) && encoding) {
+    const verbatim = verbatimEncodedBytes(bytes, channelOrder, encoding);
+    if (verbatim) return { kind: encoding.format, bytes: verbatim.slice() };
+    const px = framePixels(await decodeEncoded(bytes, channelOrder));
+    return {
+      kind: "pixels",
+      data: px.data,
+      width: px.width,
+      height: px.height,
+      channels: px.channels,
+      rgba: false
+    };
+  }
   if (isEncodedBytes(bytes)) {
-    if (isPng(bytes)) return { kind: "png", bytes: bytes.slice() };
-    const img = await decodeEncoded(bytes);
+    const swap = needsRedBlueSwap(bytes, channelOrder);
+    if (isPng(bytes) && !swap) return { kind: "png", bytes: bytes.slice() };
+    const img = await decodeEncoded(bytes, channelOrder);
     return {
       kind: "pixels",
       data: new Uint8Array(img.data),
@@ -22377,6 +31452,18 @@ async function toEncodeFramePayload(frame, rawShape) {
     channels,
     rgba: false
   };
+}
+function isStoredEmbedded(video) {
+  return !!(video?.hasEmbeddedImages && video.backend?.getFrameBuffer);
+}
+async function storedImage(video, frameIdx) {
+  const bytes = await video.getFrameBuffer(frameIdx);
+  if (!bytes || bytes.length === 0) {
+    throw new Error(
+      `Couldn't read the stored image of frame ${frameIdx} of "${videoName(video)}" to convert it. The package was not written.`
+    );
+  }
+  return bytes;
 }
 async function readFrame(video, source, frameIdx) {
   let frame = null;
@@ -22417,6 +31504,12 @@ async function appendEncodedVideos(sink, labels, entries, options = {}) {
         entry.frameNumbers[0]
       ));
     }
+    const encoding = entry.formatChosen ? {
+      format: entry.format,
+      quality: entry.quality ?? null,
+      gray: collapseToGray || entry.videoAttrs?.channels === 1
+    } : null;
+    if (encoding) collapseToGray = encoding.gray;
     await sink.beginEncodedVideo(entry, collapseToGray);
     const inFlight = [];
     const settleOne = async () => {
@@ -22426,8 +31519,10 @@ async function appendEncodedVideos(sink, labels, entries, options = {}) {
         throw new ExportCancelled();
       }
     };
+    const stored = !!encoding && !external && isStoredEmbedded(video);
     for (const frameIdx of entry.frameNumbers) {
-      const frame = external ? await external.read(frameIdx) : await readFrame(video, source, frameIdx);
+      const fileBytes = !encoding || external ? null : stored ? await storedImage(video, frameIdx) : await imageFileBytes(video.backend, frameIdx, encoding);
+      const frame = fileBytes ?? (external ? await external.read(frameIdx) : await readFrame(video, source, frameIdx));
       if (!frame) {
         throw new Error(
           `Couldn't read frame ${frameIdx} from "${video ? videoName(video) : `video ${entry.videoIndex}`}" to embed. The package was not written.`
@@ -22435,7 +31530,12 @@ async function appendEncodedVideos(sink, labels, entries, options = {}) {
       }
       const pending = sink.appendEncodedFrame(
         frameIdx,
-        await toEncodeFramePayload(frame, source?.shape)
+        await toEncodeFramePayload(
+          frame,
+          source?.shape,
+          source?.embeddedChannelOrder,
+          encoding ?? void 0
+        )
       );
       pending.catch(() => {
       });
@@ -22682,6 +31782,8 @@ var EAGER_STAGES = [
   "Reading annotations"
 ];
 async function readSlp(source, options) {
+  checkFormat3Option(options?.format3);
+  const legacy = checkLegacyPointsOptions(options);
   const total = EAGER_STAGES.length;
   const onProgress = options?.onProgress;
   const report = (i) => onProgress?.(i, total, EAGER_STAGES[i]);
@@ -22725,16 +31827,29 @@ async function readSlp(source, options) {
     const suggestions = readSuggestions(file.get("suggestions_json"), videos);
     report(4);
     const emscripten = await getH5EmscriptenModule();
-    const framesData = normalizeStructDataset(file.get("frames"), emscripten);
-    const instancesData = normalizeStructDataset(
-      file.get("instances"),
-      emscripten
+    const framesData = readPoseTable(file, "frames", emscripten, labelsPath);
+    const instancesData = readPoseTable(
+      file,
+      "instances",
+      emscripten,
+      labelsPath
     );
-    const pointsData = normalizeStructDataset(file.get("points"), emscripten);
-    const predPointsData = normalizeStructDataset(
-      file.get("pred_points"),
-      emscripten
+    const pointsData = cleanLegacyPointTable(
+      readPoseTable(file, "points", emscripten, labelsPath),
+      legacy
     );
+    const predPointsData = cleanLegacyPointTable(
+      readPoseTable(file, "pred_points", emscripten, labelsPath),
+      legacy
+    );
+    const format3 = readFormat3(file, labelsPath, formatId, videos.length, {
+      framesData,
+      instancesData,
+      pointsData,
+      predPointsData,
+      choice: options?.format3,
+      provenanceInMetadata: !!metadataJson && "provenance" in metadataJson
+    });
     checkPointSpans({
       framesData,
       instancesData,
@@ -22745,6 +31860,7 @@ async function readSlp(source, options) {
       repair: options?.repairPointSpans ?? false,
       labelsPath
     });
+    const instanceRows = /* @__PURE__ */ new Map();
     const labeledFrames = buildLabeledFrames2({
       framesData,
       instancesData,
@@ -22753,10 +31869,25 @@ async function readSlp(source, options) {
       skeletons,
       tracks,
       videos,
-      formatId
+      formatId,
+      instanceMetadata: format3?.instanceMetadata,
+      frameMetadata: format3?.frameMetadata,
+      instanceRows
     });
+    const poseFrames = labeledFrames.slice();
+    const instancesByRow = () => hasSkippedInstanceRows(instancesData) ? Array.from(
+      { length: (instancesData.instance_type ?? []).length },
+      (_, row) => instanceRows.get(row)
+    ) : labeledFrames.flatMap((f) => f.instances);
     const negativeFramesDs = file.get("negative_frames");
-    if (negativeFramesDs) {
+    if (framesData.is_negative) {
+      markNegativeFrames(
+        labeledFrames,
+        negativeFrameKeysFromFrames(framesData),
+        framesData,
+        videos
+      );
+    } else if (negativeFramesDs) {
       markNegativeFrames(
         labeledFrames,
         negativeFrameKeys(normalizeStructDataset(negativeFramesDs)),
@@ -22767,31 +31898,38 @@ async function readSlp(source, options) {
     report(5);
     const identities = readIdentityCatalog(file);
     report(6);
+    const tables = tableContext(file, labelsPath, videos, tracks, {
+      framesData,
+      instancesData
+    });
     const sessions = readSessions(
       file.get("sessions_json"),
       videos,
       skeletons,
       identities,
       options?.rawSessions ?? false,
-      readSessionDataEager(file, emscripten)
+      readSessionDataEager(file, labelsPath, tables.nFrames, emscripten)
     );
     report(7);
-    const allInstances = labeledFrames.flatMap((f) => f.instances);
+    const allInstances = instancesByRow();
     const { rois: roiTuples, bboxes: bboxTuples } = readRoisAndBboxes(
       file,
       videos,
       tracks,
-      allInstances
+      tables,
+      allInstances,
+      format3?.bboxMetadata
     );
-    const maskTuples = readMasks(file, videos, tracks);
+    const maskTuples = readMasks(file, videos, tracks, tables);
     const centroidTuples = readCentroids(file, videos, tracks);
     const labelImageTuples = readLabelImages(
       file,
       videos,
       tracks,
+      tables,
       allInstances
     );
-    const pdMaps = readPerDetectionMaps(file, emscripten);
+    const pdMaps = readPerDetectionMaps(file, labelsPath, emscripten);
     attachOwnerType(pdMaps, 0, allInstances, identities);
     attachOwnerType(
       pdMaps,
@@ -22851,9 +31989,9 @@ async function readSlp(source, options) {
     distributeTuples(maskTuples, (lf, m) => lf.masks.push(m));
     distributeTuples(centroidTuples, (lf, c) => lf.centroids.push(c));
     distributeTuples(labelImageTuples, (lf, li) => lf.labelImages.push(li));
-    const allInstancesFlat = labeledFrames.flatMap((lf) => lf.instances);
+    const allInstancesFlat = instancesByRow();
     const resolveInstanceRef = (ann) => {
-      if (ann._instanceIdx !== null && ann._instanceIdx >= 0 && ann._instanceIdx < allInstancesFlat.length) {
+      if (ann._instanceIdx !== null && ann._instanceIdx >= 0 && ann._instanceIdx < allInstancesFlat.length && allInstancesFlat[ann._instanceIdx]) {
         ann.instance = allInstancesFlat[ann._instanceIdx];
         ann._instanceIdx = null;
       }
@@ -22867,7 +32005,7 @@ async function readSlp(source, options) {
         if (li._objectInstanceIdxs) {
           for (const [labelId, instIdx] of li._objectInstanceIdxs) {
             const obj = li.objects.get(labelId);
-            if (obj && instIdx >= 0 && instIdx < allInstancesFlat.length) {
+            if (obj && instIdx >= 0 && instIdx < allInstancesFlat.length && allInstancesFlat[instIdx]) {
               obj.instance = allInstancesFlat[instIdx];
             }
           }
@@ -22875,6 +32013,7 @@ async function readSlp(source, options) {
         }
       }
     }
+    const previewFrames = readPreviewH5(file, videos);
     onProgress?.(total, total, "Finalizing");
     const labels = new Labels({
       labeledFrames,
@@ -22884,9 +32023,58 @@ async function readSlp(source, options) {
       suggestions,
       sessions,
       identities,
+      categories: pdMaps.categories,
       provenance: metadataJson?.provenance ?? {},
-      rois: staticRois
+      rois: staticRois,
+      previewFrames
     });
+    labels._loadedCategories = categoryCatalogSignature(labels.categories);
+    labels._linkedRows = linkedRowsOf(
+      labels.labeledFrames.flatMap((f) => f.instances)
+    );
+    labels.sourceFormat = format3?.sourceFormat ?? null;
+    labels._rawLegacyPoints = loadedRawLegacyPoints(formatId, legacy);
+    labels._sourceFormatId = formatId;
+    if (format3) {
+      const nFrameRows = (framesData.frame_idx ?? []).length;
+      const nInstanceRows = (instancesData.instance_type ?? []).length;
+      const labelImages = labelImageTuples.map((t) => t[0]);
+      labels._carriedColumns = buildColumnCarry(readUnknownColumnsH5(file), {
+        frames: poseFrames.length === nFrameRows ? poseFrames : void 0,
+        instances: Array.from(
+          { length: nInstanceRows },
+          (_, row) => instanceRows.get(row)
+        ),
+        instanceRows: {
+          type: instancesData.instance_type ?? [],
+          start: instancesData.point_id_start ?? [],
+          end: instancesData.point_id_end ?? []
+        },
+        nPoints: columnLength(pointsData),
+        nPredPoints: columnLength(predPointsData),
+        pointsOf: (inst) => inst._xy,
+        rois: roiTuples.map((t) => t[0]),
+        bboxes: bboxTuples.map((t) => t[0]),
+        masks: maskTuples.map((t) => t[0]),
+        maskScoreMapOwners: columnH5(file, "masks/score_maps/mask_idx"),
+        labelImages,
+        labelImageObjects: labelImages.flatMap((li) => [
+          ...li.objects.values()
+        ]),
+        labelImageScoreMapOwners: columnH5(
+          file,
+          "label_images/score_maps/li_idx"
+        ),
+        identityLinks: linkKeysH5(file, "identity/links"),
+        categoryLinks: linkKeysH5(file, "categories/links"),
+        sessions: sessionOwnersH5(file, sessions)
+      });
+    }
+    for (const frame of labels.labeledFrames) {
+      markFrameSource(frame, format3?.sourceFormat);
+    }
+    for (const roi of staticRois) markSource(roi, format3?.sourceFormat);
+    markSessionSource(sessions, format3?.sourceFormat);
     injectSessionFrameResolver(labels);
     return labels;
   } finally {
@@ -22904,6 +32092,8 @@ var LAZY_STAGES = [
   "Reading annotations"
 ];
 async function readSlpLazy(source, options) {
+  checkFormat3Option(options?.format3);
+  const legacy = checkLegacyPointsOptions(options);
   const total = LAZY_STAGES.length;
   const onProgress = options?.onProgress;
   const report = (i) => onProgress?.(i, total, LAZY_STAGES[i]);
@@ -22947,16 +32137,29 @@ async function readSlpLazy(source, options) {
     const suggestions = readSuggestions(file.get("suggestions_json"), videos);
     report(4);
     const emscripten = await getH5EmscriptenModule();
-    const framesData = normalizeStructDataset(file.get("frames"), emscripten);
-    const instancesData = normalizeStructDataset(
-      file.get("instances"),
-      emscripten
+    const framesData = readPoseTable(file, "frames", emscripten, labelsPath);
+    const instancesData = readPoseTable(
+      file,
+      "instances",
+      emscripten,
+      labelsPath
     );
-    const pointsData = normalizeStructDataset(file.get("points"), emscripten);
-    const predPointsData = normalizeStructDataset(
-      file.get("pred_points"),
-      emscripten
+    const pointsData = cleanLegacyPointTable(
+      readPoseTable(file, "points", emscripten, labelsPath),
+      legacy
     );
+    const predPointsData = cleanLegacyPointTable(
+      readPoseTable(file, "pred_points", emscripten, labelsPath),
+      legacy
+    );
+    const format3 = readFormat3(file, labelsPath, formatId, videos.length, {
+      framesData,
+      instancesData,
+      pointsData,
+      predPointsData,
+      choice: options?.format3,
+      provenanceInMetadata: !!metadataJson && "provenance" in metadataJson
+    });
     checkPointSpans({
       framesData,
       instancesData,
@@ -22968,7 +32171,7 @@ async function readSlpLazy(source, options) {
       labelsPath
     });
     const negativeFramesDs = file.get("negative_frames");
-    const negativeFrames = negativeFramesDs ? negativeFrameKeys(normalizeStructDataset(negativeFramesDs)) : /* @__PURE__ */ new Set();
+    const negativeFrames = framesData.is_negative ? negativeFrameKeysFromFrames(framesData) : negativeFramesDs ? negativeFrameKeys(normalizeStructDataset(negativeFramesDs)) : /* @__PURE__ */ new Set();
     const store = new LazyDataStore({
       framesData,
       instancesData,
@@ -22978,30 +32181,40 @@ async function readSlpLazy(source, options) {
       tracks,
       videos,
       formatId,
-      negativeFrames
+      negativeFrames,
+      instanceMetadata: format3?.instanceMetadata,
+      frameMetadata: format3?.frameMetadata,
+      sourceFormat: format3?.sourceFormat
     });
     const lazyFrames = new LazyFrameList(store);
     report(5);
     const identities = readIdentityCatalog(file);
     report(6);
+    const tables = tableContext(file, labelsPath, videos, tracks, {
+      framesData,
+      instancesData
+    });
     const sessions = readSessions(
       file.get("sessions_json"),
       videos,
       skeletons,
       identities,
       options?.rawSessions ?? false,
-      readSessionDataEager(file, emscripten)
+      readSessionDataEager(file, labelsPath, tables.nFrames, emscripten)
     );
     report(7);
     const { rois: roiTuples, bboxes: bboxTuples } = readRoisAndBboxes(
       file,
       videos,
-      tracks
+      tracks,
+      tables,
+      void 0,
+      format3?.bboxMetadata
     );
-    const maskTuples = readMasks(file, videos, tracks);
+    const maskTuples = readMasks(file, videos, tracks, tables);
     const centroidTuples = readCentroids(file, videos, tracks);
-    const labelImageTuples = readLabelImages(file, videos, tracks);
-    const pdMaps = readPerDetectionMaps(file, emscripten);
+    const labelImageTuples = readLabelImages(file, videos, tracks, tables);
+    const pdMaps = readPerDetectionMaps(file, labelsPath, emscripten);
     store.identities = identities;
     store._instanceIdentityLinks = pdMaps.idLinks.get(0);
     store._instanceEmbeddings = pdMaps.idEmbs.get(0);
@@ -23047,6 +32260,15 @@ async function readSlpLazy(source, options) {
       }
       return { byFrame, undistributed };
     };
+    for (const tuples of [
+      centroidTuples,
+      bboxTuples,
+      maskTuples,
+      roiTuples,
+      labelImageTuples
+    ]) {
+      for (const [ann] of tuples) markSource(ann, format3?.sourceFormat);
+    }
     const cResult = buildAnnByFrame(centroidTuples);
     const bResult = buildAnnByFrame(bboxTuples);
     const mResult = buildAnnByFrame(maskTuples);
@@ -23062,6 +32284,36 @@ async function readSlpLazy(source, options) {
     store._undistributedMasks = mResult.undistributed;
     store._undistributedRois = rResult.undistributed;
     store._undistributedLabelImages = liResult.undistributed;
+    if (format3) {
+      const unknown = readUnknownColumnsH5(file);
+      const pose = {};
+      for (const table of POSE_TABLES) {
+        if (unknown[table]) pose[table] = unknown[table];
+      }
+      store.unknownColumns = Object.keys(pose).length > 0 ? pose : null;
+      const labelImages = labelImageTuples.map((t) => t[0]);
+      store.annotationCarry = buildColumnCarry(
+        unknown,
+        {
+          rois: roiTuples.map((t) => t[0]),
+          bboxes: bboxTuples.map((t) => t[0]),
+          masks: maskTuples.map((t) => t[0]),
+          maskScoreMapOwners: columnH5(file, "masks/score_maps/mask_idx"),
+          labelImages,
+          labelImageObjects: labelImages.flatMap((li) => [
+            ...li.objects.values()
+          ]),
+          labelImageScoreMapOwners: columnH5(
+            file,
+            "label_images/score_maps/li_idx"
+          ),
+          identityLinks: linkKeysH5(file, "identity/links"),
+          categoryLinks: linkKeysH5(file, "categories/links"),
+          sessions: sessionOwnersH5(file, sessions)
+        },
+        ["bboxes", ...FORMAT3_TABLES]
+      );
+    }
     const frameKeys = /* @__PURE__ */ new Set();
     const frameVideoIds = framesData.video ?? [];
     const frameFrameIdxs = framesData.frame_idx ?? [];
@@ -23084,19 +32336,20 @@ async function readSlpLazy(source, options) {
       const vidIdx = Number(vidIdxStr);
       const fidx = Number(fidxStr);
       if (vidIdx >= 0 && vidIdx < videos.length) {
-        lazyFrames._supplementary.push(
-          new LabeledFrame({
-            video: videos[vidIdx],
-            frameIdx: fidx,
-            centroids: store._centroidByFrame.get(key) ?? [],
-            bboxes: store._bboxByFrame.get(key) ?? [],
-            masks: store._maskByFrame.get(key) ?? [],
-            labelImages: store._labelImageByFrame.get(key) ?? [],
-            rois: store._roiByFrame.get(key) ?? []
-          })
-        );
+        const frame = new LabeledFrame({
+          video: videos[vidIdx],
+          frameIdx: fidx,
+          centroids: store._centroidByFrame.get(key) ?? [],
+          bboxes: store._bboxByFrame.get(key) ?? [],
+          masks: store._maskByFrame.get(key) ?? [],
+          labelImages: store._labelImageByFrame.get(key) ?? [],
+          rois: store._roiByFrame.get(key) ?? []
+        });
+        markFrameSource(frame, format3?.sourceFormat);
+        lazyFrames._supplementary.push(frame);
       }
     }
+    const previewFrames = readPreviewH5(file, videos);
     const labels = new Labels({
       videos,
       skeletons,
@@ -23104,10 +32357,22 @@ async function readSlpLazy(source, options) {
       suggestions,
       sessions,
       identities,
-      provenance: metadataJson?.provenance ?? {}
+      categories: pdMaps.categories,
+      provenance: metadataJson?.provenance ?? {},
+      previewFrames
     });
+    markSessionSource(sessions, format3?.sourceFormat);
+    store.sourceSessionCount = sessions.length;
+    store.rawLegacyPoints = loadedRawLegacyPoints(formatId, legacy);
     labels._lazyFrameList = lazyFrames;
     labels._lazyDataStore = store;
+    labels._loadedCategories = categoryCatalogSignature(labels.categories);
+    labels._linkedRows = linkedRowsOf(
+      labels.labeledFrames.flatMap((f) => f.instances)
+    );
+    labels.sourceFormat = format3?.sourceFormat ?? null;
+    labels._rawLegacyPoints = loadedRawLegacyPoints(formatId, legacy);
+    labels._sourceFormatId = formatId;
     injectSessionFrameResolver(labels);
     onProgress?.(total, total, "Finalizing");
     return labels;
@@ -23216,7 +32481,9 @@ async function readVideos(dataset, labelsPath, openVideos, file, formatId, video
     if (embedded && !datasetPath) {
       datasetPath = findVideoDataset(file, videoIndex);
     }
-    let format = backendMeta.format;
+    const isTiffEntry = backendMeta.type === "TiffVideo" || !embedded && typeof filename === "string" && /\.tiff?$/i.test(filename.split(/[?#]/)[0] ?? "");
+    const tiffFormat = isTiffEntry && isTiffLayout(backendMeta.format) ? backendMeta.format : void 0;
+    let format = isTiffEntry ? void 0 : backendMeta.format;
     let channelOrderFromAttrs;
     let frameCountFromAttrs;
     let heightFromAttrs;
@@ -23286,6 +32553,7 @@ async function readVideos(dataset, labelsPath, openVideos, file, formatId, video
             frameNumbers,
             frameSizes: readFrameSizes(file, datasetPath),
             format,
+            tiffFormat,
             channelOrder,
             shape,
             fps: backendMeta.fps,
@@ -23463,11 +32731,22 @@ function readIdentityCatalog(file) {
   if (json) return readIdentities(json);
   return readIdentityGroup(file);
 }
-function readLinksTable(file, path, idxField, scoreField, emscripten) {
+function readLinksTable(file, path, idxField, scoreField, labelsPath, emscripten) {
   const result = /* @__PURE__ */ new Map();
-  const ds = file.get(path);
-  if (!ds) return result;
-  const cols = normalizeStructDataset(ds, emscripten);
+  let cols = readColumnTable(
+    file,
+    path,
+    labelsPath
+  );
+  if (cols) {
+    const catalog = path.split("/")[0];
+    const names = h5Members(file, catalog, "Dataset").includes("name") ? file.get(`${catalog}/name`).shape?.[0] ?? 0 : null;
+    reportTableProblems(labelsPath, linkProblems(path, cols, names));
+  } else {
+    const ds = file.get(path);
+    if (!ds) return result;
+    cols = normalizeStructDataset(ds, emscripten);
+  }
   const ot = cols.owner_type ?? [];
   const oid = cols.owner_id ?? [];
   const idx = cols[idxField] ?? [];
@@ -23485,24 +32764,36 @@ function readLinksTable(file, path, idxField, scoreField, emscripten) {
   }
   return result;
 }
-var readIdentityLinks = (file, emscripten) => readLinksTable(
+var readIdentityLinks = (file, labelsPath, emscripten) => readLinksTable(
   file,
   "identity/links",
   "identity_idx",
   "identity_score",
+  labelsPath,
   emscripten
 );
-var readCategoryLinks = (file, emscripten) => readLinksTable(
+var readCategoryLinks = (file, labelsPath, emscripten) => readLinksTable(
   file,
   "categories/links",
   "category_idx",
   "category_score",
+  labelsPath,
   emscripten
 );
 function readCategoryCatalog(file) {
   const ds = file.get("categories/name");
   if (!ds) return [];
-  return (ds.value ?? []).map(decodeStr);
+  return Array.from(ds.value ?? [], decodeStr);
+}
+function readCategoryGroup(file) {
+  const names = readCategoryCatalog(file);
+  const owners = file.get("categories/meta_owner");
+  if (!owners) return categoriesFromCatalog(names);
+  return categoriesFromCatalog(names, {
+    owners: Array.from(owners.value ?? [], Number),
+    keys: Array.from(file.get("categories/meta_key")?.value ?? [], decodeStr),
+    values: Array.from(file.get("categories/meta_val")?.value ?? [], decodeStr)
+  });
 }
 function readEmbeddingTriple(file, vecName, otName, oidName) {
   const result = /* @__PURE__ */ new Map();
@@ -23570,13 +32861,14 @@ function attachCategoryToOwners(owners, catalog, links, embs) {
     }
   }
 }
-function readPerDetectionMaps(file, emscripten) {
+function readPerDetectionMaps(file, labelsPath, emscripten) {
   return {
-    idLinks: readIdentityLinks(file, emscripten),
+    idLinks: readIdentityLinks(file, labelsPath, emscripten),
     idEmbs: readEmbeddings(file),
-    catLinks: readCategoryLinks(file, emscripten),
+    catLinks: readCategoryLinks(file, labelsPath, emscripten),
     catEmbs: readCategoryEmbeddings(file),
-    categoryCatalog: readCategoryCatalog(file)
+    categoryCatalog: readCategoryCatalog(file),
+    categories: readCategoryGroup(file)
   };
 }
 function attachOwnerType(maps, ownerType, owners, identities) {
@@ -23592,11 +32884,31 @@ function attachOwnerType(maps, ownerType, owners, identities) {
     maps.catLinks.get(ownerType),
     maps.catEmbs.get(ownerType)
   );
+  if (ownerType === 0) {
+    for (const links of [maps.idLinks.get(0), maps.catLinks.get(0)]) {
+      for (const ownerId of links?.keys() ?? []) {
+        const owner = owners[ownerId];
+        if (owner) recordLinks(owner, ownerId);
+      }
+    }
+  }
 }
-function readSessionDataEager(file, emscripten) {
+function readSessionDataEager(file, labelsPath, nFrames, emscripten) {
   if (!file.get("session_data")) return null;
+  const names = [
+    "frame_groups",
+    "instance_groups",
+    "instance_group_members"
+  ];
+  const columnar = names.some(
+    (name) => isH5Group(file, `session_data/${name}`)
+  );
   const struct = (name) => {
-    const ds = file.get(`session_data/${name}`);
+    const table = `session_data/${name}`;
+    if (columnar) {
+      return readColumnTable(file, table, labelsPath) ?? emptyColumnTable2(table);
+    }
+    const ds = file.get(table);
     return ds ? normalizeStructDataset(ds, emscripten) : null;
   };
   const frameGroups = struct("frame_groups");
@@ -23619,15 +32931,45 @@ function readSessionDataEager(file, emscripten) {
     if (Array.isArray(v)) return v;
     return v != null ? Array.from(v) : null;
   };
+  const points3d = matrix("points_3d", 3);
+  const predPoints3d = matrix("pred_points_3d", 4);
+  if (columnar) {
+    const identityNames = h5Members(file, "identity", "Dataset").includes(
+      "name"
+    ) ? file.get("identity/name").shape?.[0] ?? 0 : 0;
+    reportTableProblems(
+      labelsPath,
+      sessionProblems({
+        frameGroups,
+        instanceGroups,
+        members,
+        nPoints3d: matrixRows(points3d),
+        nPredPoints3d: matrixRows(predPoints3d),
+        nIdentities: identityNames,
+        nFrames
+      })
+    );
+  }
   return {
     frameGroups,
     instanceGroups,
     members,
-    points3d: matrix("points_3d", 3),
-    predPoints3d: matrix("pred_points_3d", 4),
+    points3d,
+    predPoints3d,
     frameGroupMeta: meta("frame_group_meta"),
     instanceGroupMeta: meta("instance_group_meta")
   };
+}
+function matrixRows(matrix) {
+  if (!matrix || matrix.ncols <= 0) return 0;
+  return Math.floor(matrix.flat.length / matrix.ncols);
+}
+function emptyColumnTable2(table) {
+  return tableFromColumns(
+    table,
+    Object.fromEntries(TABLE_SPECS[table].numbers.map((c) => [c, []])),
+    ""
+  );
 }
 function readSessions(dataset, videos, skeletons, identities, captureRaw = false, sessionData) {
   if (!dataset) return [];
@@ -23664,7 +33006,7 @@ function readSessions(dataset, videos, skeletons, identities, captureRaw = false
     cameraGroup.metadata = calibration.metadata ?? {};
     const session = new RecordingSession({
       cameraGroup,
-      metadata: parsed.metadata ?? {}
+      metadata: sessionMetadataFromJson(parsed)
     });
     if (captureRaw) session.rawJson = structuredClone(parsed);
     const map = asRecord(parsed.camcorder_to_video_idx_map);
@@ -23837,36 +33179,57 @@ function readAttrString(dataset, name) {
   if (Array.isArray(value)) return value.map(String);
   return [];
 }
-function readRoisAndBboxes(file, videos, tracks, instances) {
+function readRoisAndBboxes(file, videos, tracks, ctx, instances, bboxMetadata) {
   const { rois, migratedBboxes } = readRoisWithMigration(
     file,
     videos,
     tracks,
+    ctx,
     instances
   );
-  let bboxes = readBboxes(file, videos, tracks);
+  let bboxes = readBboxes(file, videos, tracks, bboxMetadata);
   if (bboxes.length === 0 && migratedBboxes.length > 0) {
     bboxes = migratedBboxes;
   }
   return { rois, bboxes };
 }
-function readRoisWithMigration(file, videos, tracks, instances) {
-  const roisDs = file.get("rois");
-  if (!roisDs) return { rois: [], migratedBboxes: [] };
-  const roisData = normalizeStructDataset(roisDs);
+function readRoisWithMigration(file, videos, tracks, ctx, instances) {
+  const none = { rois: [], migratedBboxes: [] };
+  let roisData;
+  let wkbFlat;
+  let categories;
+  let names;
+  let sources;
+  const columnar = readColumnTable(file, "rois", ctx.labelsPath);
+  if (columnar) {
+    if (tableRows(columnar) === 0) return none;
+    roisData = columnar;
+    wkbFlat = bufferBytes(tableBuffer(file, "rois"));
+    reportTableProblems(
+      ctx.labelsPath,
+      roiProblems(columnar, wkbFlat.length, ctx.counts)
+    );
+    categories = columnar.category;
+    names = columnar.name;
+    sources = columnar.source;
+  } else {
+    const roisDs = file.get("rois");
+    if (!roisDs) return none;
+    roisData = normalizeStructDataset(roisDs);
+    if (!(roisData.annotation_type ?? []).length) return none;
+    const wkbDs = file.get("roi_wkb");
+    if (!wkbDs) return none;
+    wkbFlat = bufferBytes(wkbDs);
+    categories = readStringMetadata(
+      file,
+      "roi_categories",
+      roisDs,
+      "categories"
+    );
+    names = readStringMetadata(file, "roi_names", roisDs, "names");
+    sources = readStringMetadata(file, "roi_sources", roisDs, "sources");
+  }
   const annotationTypes = roisData.annotation_type ?? [];
-  if (!annotationTypes.length) return { rois: [], migratedBboxes: [] };
-  const wkbDs = file.get("roi_wkb");
-  if (!wkbDs) return { rois: [], migratedBboxes: [] };
-  const wkbFlat = wkbDs.value instanceof Uint8Array ? wkbDs.value : new Uint8Array(wkbDs.value ?? []);
-  const categories = readStringMetadata(
-    file,
-    "roi_categories",
-    roisDs,
-    "categories"
-  );
-  const names = readStringMetadata(file, "roi_names", roisDs, "names");
-  const sources = readStringMetadata(file, "roi_sources", roisDs, "sources");
   const videoIndices = roisData.video ?? [];
   const frameIndices = roisData.frame_idx ?? [];
   const trackIndices = roisData.track ?? [];
@@ -23889,7 +33252,7 @@ function readRoisWithMigration(file, videos, tracks, instances) {
     const trackIdx = Number(trackIndices[i]);
     const track = trackIdx >= 0 && trackIdx < tracks.length ? tracks[trackIdx] : null;
     const annotType = Number(annotationTypes[i]);
-    const isPred = isPredictedCol.length > i ? Number(isPredictedCol[i]) === 1 : false;
+    const isPred = isPredictedCol.length > i ? Number(isPredictedCol[i]) !== 0 : false;
     const roiTsVal = trackingScoresCol.length > i ? Number(trackingScoresCol[i]) : Number.NaN;
     const roiTrackingScore = Number.isNaN(roiTsVal) ? null : roiTsVal;
     if (annotType === 1 /* BOUNDING_BOX */ && !isPred) {
@@ -23963,7 +33326,7 @@ function readRoisWithMigration(file, videos, tracks, instances) {
   }
   return { rois, migratedBboxes };
 }
-function readBboxes(file, _videos, tracks) {
+function readBboxes(file, _videos, tracks, metadata) {
   let data;
   let categories;
   let names;
@@ -23999,7 +33362,13 @@ function readBboxes(file, _videos, tracks) {
     names = readStringMetadata(file, "bbox_names", bboxesDs, "names");
     sources = readStringMetadata(file, "bbox_sources", bboxesDs, "sources");
   }
-  return buildBboxTuples(data, categories, names, sources, tracks);
+  const tuples = buildBboxTuples(data, categories, names, sources, tracks);
+  if (metadata) {
+    tuples.forEach(([bbox], row) => {
+      bbox.metadata = metadataRecord(metadata, row);
+    });
+  }
+  return tuples;
 }
 function readStringMetadata(file, datasetPath, dataset, attrName) {
   const ds = file.get(datasetPath);
@@ -24013,18 +33382,35 @@ function readStringMetadata(file, datasetPath, dataset, attrName) {
   }
   return readAttrString(dataset, attrName);
 }
-function readScoreMaps(file, indexPath, dataPath) {
+function readScoreMaps(file, table, nOwners, labelsPath) {
   const result = /* @__PURE__ */ new Map();
-  const indexDs = file.get(indexPath);
-  const dataDs = file.get(dataPath);
-  if (!indexDs || !dataDs) return result;
-  const indexData = normalizeStructDataset(indexDs);
+  let indexData;
+  let dataFlat;
+  const columnar = readColumnTable(file, table, labelsPath);
+  if (columnar) {
+    indexData = columnar;
+    dataFlat = bufferBytes(tableBuffer(file, table));
+    reportTableProblems(
+      labelsPath,
+      scoreMapProblems(table, columnar, nOwners, dataFlat.length)
+    );
+  } else {
+    const [indexPath, dataPath] = table === "masks/score_maps" ? ["mask_score_map_index", "mask_score_maps"] : ["label_image_score_map_index", "label_image_score_maps"];
+    const indexDs = file.get(indexPath);
+    const dataDs = file.get(dataPath);
+    if (!indexDs || !dataDs) return result;
+    indexData = normalizeStructDataset(indexDs);
+    dataFlat = bufferBytes(dataDs);
+  }
   const idxCol = indexData.mask_idx ?? indexData.li_idx ?? [];
   const starts = indexData.data_start ?? [];
   const ends = indexData.data_end ?? [];
   const smHeights = indexData.height ?? [];
   const smWidths = indexData.width ?? [];
-  const dataFlat = dataDs.value instanceof Uint8Array ? dataDs.value : new Uint8Array(dataDs.value ?? []);
+  const spatial = (name, i, fallback) => {
+    const column = indexData[name];
+    return column && column.length > i ? Number(column[i]) : fallback;
+  };
   for (let i = 0; i < idxCol.length; i++) {
     const annotIdx = Number(idxCol[i]);
     const start = Number(starts[i]);
@@ -24045,27 +33431,52 @@ function readScoreMaps(file, indexPath, dataPath) {
         decompressed.byteOffset + decompressed.byteLength
       )
     );
-    result.set(annotIdx, { scoreMap, height: h, width: w });
+    result.set(annotIdx, {
+      scoreMap,
+      height: h,
+      width: w,
+      scale: [spatial("scale_x", i, 1), spatial("scale_y", i, 1)],
+      offset: [spatial("offset_x", i, 0), spatial("offset_y", i, 0)]
+    });
   }
   return result;
 }
-function readMasks(file, _videos, tracks) {
-  const masksDs = file.get("masks");
-  if (!masksDs) return [];
-  const masksData = normalizeStructDataset(masksDs);
+function readMasks(file, _videos, tracks, ctx) {
+  let masksData;
+  let rleFlat;
+  let categories;
+  let names;
+  let sources;
+  const columnar = readColumnTable(file, "masks", ctx.labelsPath);
+  if (columnar) {
+    if (tableRows(columnar) === 0) return [];
+    masksData = columnar;
+    rleFlat = bufferBytes(tableBuffer(file, "masks"));
+    reportTableProblems(
+      ctx.labelsPath,
+      maskProblems(columnar, rleFlat.length, ctx.counts)
+    );
+    categories = columnar.category;
+    names = columnar.name;
+    sources = columnar.source;
+  } else {
+    const masksDs = file.get("masks");
+    if (!masksDs) return [];
+    masksData = normalizeStructDataset(masksDs);
+    if (!(masksData.height ?? []).length) return [];
+    const rleDs = file.get("mask_rle");
+    if (!rleDs) return [];
+    rleFlat = bufferBytes(rleDs);
+    categories = readStringMetadata(
+      file,
+      "mask_categories",
+      masksDs,
+      "categories"
+    );
+    names = readStringMetadata(file, "mask_names", masksDs, "names");
+    sources = readStringMetadata(file, "mask_sources", masksDs, "sources");
+  }
   const heights = masksData.height ?? [];
-  if (!heights.length) return [];
-  const rleDs = file.get("mask_rle");
-  if (!rleDs) return [];
-  const rleFlat = rleDs.value instanceof Uint8Array ? rleDs.value : new Uint8Array(rleDs.value ?? []);
-  const categories = readStringMetadata(
-    file,
-    "mask_categories",
-    masksDs,
-    "categories"
-  );
-  const names = readStringMetadata(file, "mask_names", masksDs, "names");
-  const sources = readStringMetadata(file, "mask_sources", masksDs, "sources");
   const widths = masksData.width ?? [];
   const videoIndices = masksData.video ?? [];
   const frameIndices = masksData.frame_idx ?? [];
@@ -24083,8 +33494,9 @@ function readMasks(file, _videos, tracks) {
   const offsetYCol = masksData.offset_y ?? [];
   const scoreMaps = readScoreMaps(
     file,
-    "mask_score_map_index",
-    "mask_score_maps"
+    "masks/score_maps",
+    heights.length,
+    ctx.labelsPath
   );
   const masks = [];
   const fromPredictedPairs = [];
@@ -24124,15 +33536,18 @@ function readMasks(file, _videos, tracks) {
       scale: [scaleX, scaleY],
       offset: [offsetX, offsetY]
     };
-    const isPred = isPredictedCol.length > i ? Number(isPredictedCol[i]) === 1 : false;
+    const isPred = isPredictedCol.length > i ? Number(isPredictedCol[i]) !== 0 : false;
     let mask;
     if (isPred) {
-      const scoreVal = scoreCol.length > i ? Number(scoreCol[i]) : 0;
+      const rawScore = scoreCol.length > i ? Number(scoreCol[i]) : 0;
+      const scoreVal = Number.isNaN(rawScore) ? 0 : rawScore;
       const sm = scoreMaps.get(i);
       mask = new PredictedSegmentationMask({
         ...baseOptions,
         score: scoreVal,
-        scoreMap: sm?.scoreMap ?? null
+        scoreMap: sm?.scoreMap ?? null,
+        scoreMapScale: sm?.scale,
+        scoreMapOffset: sm?.offset
       });
     } else {
       mask = new UserSegmentationMask(baseOptions);
@@ -24152,12 +33567,58 @@ function readMasks(file, _videos, tracks) {
   }
   return masks;
 }
-function readLabelImages(file, _videos, tracks, instances) {
-  const liDs = file.get("label_images");
-  if (!liDs) return [];
-  const liData = normalizeStructDataset(liDs);
+function readLabelImages(file, _videos, tracks, ctx, instances) {
+  let liData;
+  let sources;
+  let dataDs;
+  let objData = null;
+  let objCategories = [];
+  let objNames = [];
+  const columnar = readColumnTable(file, "label_images", ctx.labelsPath);
+  if (columnar) {
+    if (tableRows(columnar) === 0) return [];
+    liData = columnar;
+    sources = columnar.source;
+    dataDs = tableBuffer(file, "label_images");
+    const objects = readColumnTable(file, "label_images/objects", ctx.labelsPath) ?? emptyColumnTable2("label_images/objects");
+    reportTableProblems(
+      ctx.labelsPath,
+      labelImageProblems(
+        columnar,
+        objects,
+        dataDs ? dataDs.shape ?? [] : null,
+        ctx.counts
+      )
+    );
+    objData = objects;
+    objCategories = objects.category;
+    objNames = objects.name;
+  } else {
+    const liDs = file.get("label_images");
+    if (!liDs) return [];
+    liData = normalizeStructDataset(liDs);
+    if (!(liData.video ?? []).length) return [];
+    sources = readStringMetadata(file, "label_image_sources", liDs, "sources");
+    dataDs = file.get("label_image_data");
+    if (!dataDs) return [];
+    const objDs = file.get("label_image_objects");
+    if (objDs) {
+      objData = normalizeStructDataset(objDs);
+      objCategories = readStringMetadata(
+        file,
+        "label_image_obj_categories",
+        objDs,
+        "categories"
+      );
+      objNames = readStringMetadata(
+        file,
+        "label_image_obj_names",
+        objDs,
+        "names"
+      );
+    }
+  }
   const videoIndices = liData.video ?? [];
-  if (!videoIndices.length) return [];
   const frameIndices = liData.frame_idx ?? [];
   const heights = liData.height ?? [];
   const widths = liData.width ?? [];
@@ -24165,20 +33626,12 @@ function readLabelImages(file, _videos, tracks, instances) {
   const objectsStarts = liData.objects_start ?? [];
   const dataStarts = liData.data_start ?? [];
   const dataEnds = liData.data_end ?? [];
-  const sources = readStringMetadata(
-    file,
-    "label_image_sources",
-    liDs,
-    "sources"
-  );
   const isPredictedCol = liData.is_predicted ?? [];
   const liScoreCol = liData.score ?? [];
   const liScaleXCol = liData.scale_x ?? [];
   const liScaleYCol = liData.scale_y ?? [];
   const liOffsetXCol = liData.offset_x ?? [];
   const liOffsetYCol = liData.offset_y ?? [];
-  const dataDs = file.get("label_image_data");
-  if (!dataDs) return [];
   const dataShape = dataDs.shape ?? [];
   const isChunked = dataShape.length === 3;
   let dataFlat = new Uint8Array(0);
@@ -24186,40 +33639,18 @@ function readLabelImages(file, _videos, tracks, instances) {
   if (isChunked) {
     dataChunked = dataDs.value;
   } else {
-    dataFlat = dataDs.value instanceof Uint8Array ? dataDs.value : new Uint8Array(dataDs.value ?? []);
+    dataFlat = bufferBytes(dataDs);
   }
-  let objLabelIds = [];
-  let objTrackIndices = [];
-  let objInstanceIndices = [];
-  let objCategories = [];
-  let objNames = [];
-  let objScoreCol = [];
-  let objTrackingScoreCol = [];
-  const objDs = file.get("label_image_objects");
-  if (objDs) {
-    const objData = normalizeStructDataset(objDs);
-    objLabelIds = objData.label_id ?? [];
-    objTrackIndices = objData.track ?? [];
-    objInstanceIndices = objData.instance ?? [];
-    objCategories = readStringMetadata(
-      file,
-      "label_image_obj_categories",
-      objDs,
-      "categories"
-    );
-    objNames = readStringMetadata(
-      file,
-      "label_image_obj_names",
-      objDs,
-      "names"
-    );
-    objScoreCol = objData.score ?? [];
-    objTrackingScoreCol = objData.tracking_score ?? [];
-  }
+  const objLabelIds = objData?.label_id ?? [];
+  const objTrackIndices = objData?.track ?? [];
+  const objInstanceIndices = objData?.instance ?? [];
+  const objScoreCol = objData?.score ?? [];
+  const objTrackingScoreCol = objData?.tracking_score ?? [];
   const liScoreMaps = readScoreMaps(
     file,
-    "label_image_score_map_index",
-    "label_image_score_maps"
+    "label_images/score_maps",
+    videoIndices.length,
+    ctx.labelsPath
   );
   const labelImages = [];
   for (let i = 0; i < videoIndices.length; i++) {
@@ -24284,7 +33715,7 @@ function readLabelImages(file, _videos, tracks, instances) {
         _instanceIdx: instIdx >= 0 ? instIdx : -1
       });
     }
-    const isPred = isPredictedCol.length > i ? Number(isPredictedCol[i]) === 1 : false;
+    const isPred = isPredictedCol.length > i ? Number(isPredictedCol[i]) !== 0 : false;
     const liScaleX = liScaleXCol.length > i ? Number(liScaleXCol[i]) : 1;
     const liScaleY = liScaleYCol.length > i ? Number(liScaleYCol[i]) : 1;
     const liOffsetX = liOffsetXCol.length > i ? Number(liOffsetXCol[i]) : 0;
@@ -24293,7 +33724,8 @@ function readLabelImages(file, _videos, tracks, instances) {
     const liOffset = [liOffsetX, liOffsetY];
     let li;
     if (isPred) {
-      const liScore = liScoreCol.length > i ? Number(liScoreCol[i]) : 0;
+      const rawLiScore = liScoreCol.length > i ? Number(liScoreCol[i]) : 0;
+      const liScore = Number.isNaN(rawLiScore) ? 0 : rawLiScore;
       const sm = liScoreMaps.get(i);
       li = new PredictedLabelImage({
         data: pixelData,
@@ -24303,6 +33735,8 @@ function readLabelImages(file, _videos, tracks, instances) {
         source: sources[i] ?? "",
         score: liScore,
         scoreMap: sm?.scoreMap ?? null,
+        scoreMapScale: sm?.scale,
+        scoreMapOffset: sm?.offset,
         scale: liScale,
         offset: liOffset
       });
@@ -24323,6 +33757,258 @@ function readLabelImages(file, _videos, tracks, instances) {
     labelImages.push([li, videoIdx, frameIdxVal]);
   }
   return labelImages;
+}
+function isH5Group(file, path) {
+  let prefix = "";
+  for (const part of path.split("/")) {
+    prefix = prefix ? `${prefix}/${part}` : part;
+    try {
+      if (file.get(prefix)?.type !== "Group") return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+function readUnknownColumnsH5(file) {
+  const out = {};
+  for (const table of CARRIED_TABLES) {
+    if (!isH5Group(file, table)) continue;
+    for (const name of h5Members(file, table, "Dataset")) {
+      if (!isUnknownColumn(table, name)) continue;
+      const ds = file.get(`${table}/${name}`);
+      const md = ds?.metadata;
+      const column = carriedColumn(
+        md ? { ...md, shape: ds.shape } : null,
+        md && isCarriable({ ...md, shape: ds.shape }) ? ds.value : null
+      );
+      if (column) {
+        out[table] ??= {};
+        out[table][name] = column;
+      }
+    }
+  }
+  return out;
+}
+function uncarriedMembersH5(file, metadata) {
+  const out = [];
+  for (const table of CARRIED_TABLES) {
+    if (!isH5Group(file, table)) continue;
+    const members = h5Members(file, table).map((name) => {
+      const node = file.get(`${table}/${name}`);
+      return node?.type === "Group" ? { name, group: true } : {
+        name,
+        group: false,
+        info: node ? { ...node.metadata, shape: node.shape } : null
+      };
+    });
+    out.push(...unreadTableMembers(table, members));
+  }
+  for (const table of METADATA_TABLES) {
+    const base = `${table}/${METADATA_SUBGROUP}`;
+    if (!isH5Group(file, base)) continue;
+    out.push(
+      ...unreadMetadataMembers(
+        table,
+        h5Members(file, base),
+        metadataKeys(metadata[table])
+      )
+    );
+  }
+  return out;
+}
+function linkKeysH5(file, table) {
+  if (!isH5Group(file, table)) return void 0;
+  const index = table === "identity/links" ? "identity_idx" : "category_idx";
+  const read = (name) => file.get(`${table}/${name}`)?.value ?? [];
+  const type = read("owner_type");
+  const owner = read("owner_id");
+  const idx = read(index);
+  return Array.from({ length: type.length }, (_, i) => [
+    Number(type[i]),
+    Number(owner[i]),
+    Number(idx[i])
+  ]);
+}
+function sessionOwnersH5(file, sessions) {
+  if (!isH5Group(file, "session_data/frame_groups")) return void 0;
+  return sessionCarryOwners(sessions, {
+    nFrameGroups: columnH5(file, "session_data/frame_groups/frame_idx")?.length ?? 0,
+    memberStart: columnH5(file, "session_data/instance_groups/member_start") ?? [],
+    memberEnd: columnH5(file, "session_data/instance_groups/member_end") ?? [],
+    camera: columnH5(file, "session_data/instance_group_members/camera") ?? []
+  });
+}
+function columnH5(file, path) {
+  try {
+    const ds = file.get(path);
+    if (!ds || ds.type === "Group") return void 0;
+    return Array.from(ds.value, Number);
+  } catch {
+    return void 0;
+  }
+}
+function readColumnTable(file, table, labelsPath) {
+  if (!isH5Group(file, table)) return null;
+  const columns = {};
+  const unknownLengths = {};
+  for (const name of h5Members(file, table, "Dataset")) {
+    const dataset = file.get(`${table}/${name}`);
+    if (isKnownTableColumn(table, name)) {
+      columns[name] = dataset.value;
+    } else if (name !== TABLE_SPECS[table].buffer && dataset.shape?.length) {
+      unknownLengths[name] = dataset.shape[0];
+    }
+  }
+  return tableFromColumns(table, columns, labelsPath, unknownLengths);
+}
+function bufferBytes(dataset) {
+  if (!dataset) return new Uint8Array(0);
+  const value = dataset.value;
+  return value instanceof Uint8Array ? value : new Uint8Array(value ?? []);
+}
+function tableBuffer(file, table) {
+  const name = TABLE_SPECS[table].buffer;
+  if (!name || !h5Members(file, table, "Dataset").includes(name)) return null;
+  return file.get(`${table}/${name}`);
+}
+function tableContext(file, labelsPath, videos, tracks, pose) {
+  return {
+    labelsPath,
+    counts: {
+      nVideos: videos.length,
+      nTracks: tracks.length,
+      nInstances: columnLength(pose.instancesData)
+    },
+    nFrames: file.get("frames") ? columnLength(pose.framesData) : null
+  };
+}
+function readPoseTable(file, table, module, labelsPath) {
+  const node = file.get(table);
+  if (node && node.type === "Group") {
+    const columns = {};
+    for (const name of node.keys()) {
+      if (!isKnownPoseColumn(table, name)) continue;
+      const child = file.get(`${table}/${name}`);
+      if (!child || child.type === "Group") continue;
+      columns[name] = child.value;
+    }
+    return poseTableFromColumns(table, columns, labelsPath);
+  }
+  return normalizeStructDataset(node, module);
+}
+function h5Members(file, path, type) {
+  try {
+    const node = file.get(path);
+    if (!node || node.type !== "Group") return [];
+    const names = node.keys();
+    if (!type) return names;
+    return names.filter((name) => file.get(`${path}/${name}`)?.type === type);
+  } catch {
+    return [];
+  }
+}
+function readMetadataColumns(file, table, rows, labelsPath) {
+  const base = `${table}/${METADATA_SUBGROUP}`;
+  const columns = {};
+  for (const key of h5Members(file, base, "Group")) {
+    const datasets = h5Members(file, `${base}/${key}`, "Dataset");
+    if (!datasets.includes("values")) continue;
+    const values = file.get(`${base}/${key}/values`);
+    let kindAttr;
+    try {
+      kindAttr = values.attrs?.kind?.value;
+    } catch {
+      kindAttr = void 0;
+    }
+    const column = metadataColumn(
+      metadataKindFromH5(values.metadata, kindAttr),
+      values.value,
+      datasets.includes("present") ? file.get(`${base}/${key}/present`).value : null
+    );
+    if (column) columns[key] = column;
+  }
+  checkMetadataColumns(table, columns, rows, labelsPath);
+  return Object.keys(columns).length > 0 ? columns : null;
+}
+function readFormat3(file, labelsPath, formatId, nVideos, tables) {
+  if (!isFormat3(formatId)) return null;
+  const { framesData, instancesData, pointsData, predPointsData } = tables;
+  if (isColumnarTable(framesData) && isColumnarTable(instancesData)) {
+    checkPoseTables({
+      frames: framesData,
+      instances: instancesData,
+      nPoints: columnLength(pointsData),
+      nPredPoints: columnLength(predPointsData),
+      nVideos,
+      labelsPath
+    });
+  }
+  const instanceMetadata = readMetadataColumns(
+    file,
+    "instances",
+    (instancesData.instance_type ?? []).length,
+    labelsPath
+  );
+  const frameMetadata = readMetadataColumns(
+    file,
+    "frames",
+    (framesData.frame_idx ?? []).length,
+    labelsPath
+  );
+  const bboxColumns = h5Members(file, "bboxes", "Dataset");
+  const bboxMetadata = bboxColumns.includes("x1") ? readMetadataColumns(
+    file,
+    "bboxes",
+    file.get("bboxes/x1")?.shape?.[0] ?? 0,
+    labelsPath
+  ) : null;
+  const summary = buildFormat3Summary({
+    formatId,
+    unreadTables: [
+      ...unreadMembers({
+        root: file.keys(),
+        groups: Object.fromEntries(
+          PARTLY_READ_GROUPS.map((g) => [g, h5Members(file, g)])
+        ),
+        provenanceInMetadata: tables.provenanceInMetadata ?? false
+      }),
+      ...FORMAT3_TABLES.flatMap(
+        (table) => isH5Group(file, table) ? unknownTableGroups(table, h5Members(file, table, "Group")) : []
+      ),
+      ...uncarriedMembersH5(file, {
+        instances: instanceMetadata,
+        frames: frameMetadata,
+        bboxes: bboxMetadata
+      })
+    ],
+    unlabeledUserPoints: countUnlabeledPoints(pointsData),
+    unlabeledPredictedPoints: countUnlabeledPoints(predPointsData),
+    metadataKeys: {
+      instances: metadataKeys(instanceMetadata),
+      frames: metadataKeys(frameMetadata),
+      bboxes: metadataKeys(bboxMetadata)
+    },
+    unknownColumns: [
+      ...["frames", "instances", "points", "pred_points"].flatMap(
+        (table) => unknownColumns(table, h5Members(file, table, "Dataset"))
+      ),
+      ...unknownColumns("bboxes", bboxColumns),
+      ...FORMAT3_TABLES.flatMap(
+        (table) => isH5Group(file, table) ? unknownTableColumns(table, h5Members(file, table, "Dataset")) : []
+      )
+    ]
+  });
+  return {
+    sourceFormat: chooseFormat3Access(labelsPath, summary, tables.choice, {
+      instances: metadataKindsOf(instanceMetadata),
+      frames: metadataKindsOf(frameMetadata),
+      bboxes: metadataKindsOf(bboxMetadata)
+    }),
+    instanceMetadata,
+    frameMetadata,
+    bboxMetadata
+  };
 }
 function normalizeStructDataset(dataset, module) {
   if (!dataset) return {};
@@ -24419,11 +34105,13 @@ function buildLabeledFrames2(options) {
     skeletons,
     tracks,
     videos,
-    formatId
+    formatId,
+    instanceMetadata,
+    frameMetadata
   } = options;
   const frameIds = framesData.frame_id ?? [];
   const videoIdToIndex = buildVideoIdMap(framesData, videos);
-  const instanceById = /* @__PURE__ */ new Map();
+  const instanceById = options.instanceRows ?? /* @__PURE__ */ new Map();
   const fromPredictedPairs = [];
   for (let frameIdx = 0; frameIdx < frameIds.length; frameIdx += 1) {
     const rawVideoId = Number(framesData.video?.[frameIdx] ?? 0);
@@ -24435,6 +34123,7 @@ function buildLabeledFrames2(options) {
     if (!video) continue;
     const instances = [];
     for (let instIdx = instStart; instIdx < instEnd; instIdx += 1) {
+      if (skipsInstanceRow(instancesData, instIdx)) continue;
       const instanceType = Number(instancesData.instance_type?.[instIdx] ?? 0);
       const skeletonId = Number(instancesData.skeleton?.[instIdx] ?? 0);
       const trackId = Number(instancesData.track?.[instIdx] ?? -1);
@@ -24442,12 +34131,13 @@ function buildLabeledFrames2(options) {
       const pointEnd = Number(instancesData.point_id_end?.[instIdx] ?? 0);
       const score = Number(instancesData.score?.[instIdx] ?? 0);
       const rawTrackingScore = formatId < 1.2 ? 0 : Number(instancesData.tracking_score?.[instIdx] ?? 0);
-      const trackingScore = Number.isNaN(rawTrackingScore) ? 0 : rawTrackingScore;
+      const trackingScore = Number.isNaN(rawTrackingScore) && formatId < 3 ? 0 : rawTrackingScore;
       const fromPredicted = Number(
         instancesData.from_predicted?.[instIdx] ?? -1
       );
       const skeleton = skeletons[skeletonId] ?? skeletons[0];
       const track = trackId >= 0 ? tracks[trackId] : null;
+      const metadata = metadataRecord(instanceMetadata, instIdx);
       let instance;
       if (instanceType === 0) {
         instance = Instance._fromColumns({
@@ -24456,7 +34146,8 @@ function buildLabeledFrames2(options) {
           end: pointEnd,
           skeleton,
           track,
-          trackingScore
+          trackingScore,
+          metadata
         });
         if (formatId < 1.1) {
           instance.points.forEach((point) => {
@@ -24474,7 +34165,8 @@ function buildLabeledFrames2(options) {
           skeleton,
           track,
           score,
-          trackingScore
+          trackingScore,
+          metadata
         });
         if (formatId < 1.1) {
           instance.points.forEach((point) => {
@@ -24483,9 +34175,19 @@ function buildLabeledFrames2(options) {
         }
       }
       instanceById.set(instIdx, instance);
+      if (Number.isNaN(rawTrackingScore) && formatId < 3) {
+        markNanTrackingScore(instance);
+      }
       instances.push(instance);
     }
-    frames.push(new LabeledFrame({ video, frameIdx: frameIndex, instances }));
+    frames.push(
+      new LabeledFrame({
+        video,
+        frameIdx: frameIndex,
+        instances,
+        metadata: metadataRecord(frameMetadata, frameIdx)
+      })
+    );
   }
   for (const [instanceId, fromPredictedId] of fromPredictedPairs) {
     const instance = instanceById.get(instanceId);
@@ -24548,6 +34250,23 @@ function readCentroids(file, _videos, tracks) {
   return buildCentroidTuples(data, categories, names, sources, tracks);
 }
 
+// src/io/load-route.ts
+async function readStreamingOrNull(source, options, streamMode, read) {
+  const auto = streamMode === "auto";
+  try {
+    return await read(source, { ...options, failIfIncomplete: auto });
+  } catch (e) {
+    if (e instanceof StreamingIncompleteError) return null;
+    if (e instanceof SlpPointSpanError || e instanceof SlpFormatError) throw e;
+    if (!auto) throw e;
+    console.warn(
+      "[sleap-io] Worker-based loading failed, falling back to main thread:",
+      redactedCauseSummary(e)
+    );
+    return null;
+  }
+}
+
 // src/io/main.ts
 function isNode() {
   return typeof process !== "undefined" && !!process.versions?.node;
@@ -24556,6 +34275,12 @@ function isBrowserWithWorkerSupport() {
   return typeof window !== "undefined" && isStreamingSupported();
 }
 async function loadSlp(source, options) {
+  checkFormat3Option(options?.format3);
+  checkLegacyPointsOptions(options);
+  const legacyPoints = {
+    cleanLegacyPoints: options?.cleanLegacyPoints,
+    legacyHidden: options?.legacyHidden
+  };
   const streamMode = options?.h5?.stream ?? "auto";
   const openVideos = options?.openVideos ?? true;
   const lazy = options?.lazy ?? false;
@@ -24573,28 +34298,23 @@ async function loadSlp(source, options) {
       streamingSource = null;
     }
     if (streamingSource !== null) {
-      try {
-        return await readSlpStreaming(streamingSource, {
+      const labels = await readStreamingOrNull(
+        streamingSource,
+        {
           filenameHint: options?.h5?.filenameHint,
           headers: options?.h5?.headers,
           h5wasmUrl: options?.h5?.h5wasmUrl,
           openVideos,
           onProgress: options?.onProgress,
           lazy,
-          repairPointSpans: options?.repairPointSpans
-        });
-      } catch (e) {
-        if (e instanceof SlpPointSpanError || e instanceof SlpFormatError)
-          throw e;
-        if (streamMode === "auto") {
-          console.warn(
-            "[sleap-io] Worker-based loading failed, falling back to main thread:",
-            redactedCauseSummary(e)
-          );
-        } else {
-          throw e;
-        }
-      }
+          repairPointSpans: options?.repairPointSpans,
+          format3: options?.format3,
+          ...legacyPoints
+        },
+        streamMode,
+        readSlpStreaming
+      );
+      if (labels) return labels;
     }
   }
   if (lazy) {
@@ -24602,57 +34322,49 @@ async function loadSlp(source, options) {
       openVideos,
       h5: options?.h5,
       onProgress: options?.onProgress,
-      repairPointSpans: options?.repairPointSpans
+      repairPointSpans: options?.repairPointSpans,
+      format3: options?.format3,
+      ...legacyPoints
     });
   }
   return readSlp(source, {
     openVideos,
     h5: options?.h5,
     onProgress: options?.onProgress,
-    repairPointSpans: options?.repairPointSpans
+    repairPointSpans: options?.repairPointSpans,
+    format3: options?.format3,
+    ...legacyPoints
   });
 }
 async function saveSlp(labels, filename, options) {
   await writeSlp(filename, labels, {
+    savedToSource: options?.savedToSource,
     embed: options?.embed ?? false,
-    restoreOriginalVideos: options?.restoreOriginalVideos ?? true
+    restoreOriginalVideos: options?.restoreOriginalVideos ?? true,
+    embedAllVideos: options?.embedAllVideos,
+    onProgress: options?.onProgress,
+    imageFormat: options?.imageFormat,
+    imageQuality: options?.imageQuality,
+    unlabeledAs: options?.unlabeledAs,
+    slpVersion: options?.slpVersion,
+    preview: options?.preview
   });
 }
 async function loadAnalysisH5(filename, options) {
   return readLabels(filename, { video: options?.video });
 }
 async function saveAnalysisH5(labels, filename, options) {
-  await writeLabels(labels, filename, {
-    video: options?.video,
-    labelsPath: options?.labelsPath,
-    allFrames: options?.allFrames,
-    minOccupancy: options?.minOccupancy,
-    preset: options?.preset,
-    frameDim: options?.frameDim,
-    trackDim: options?.trackDim,
-    nodeDim: options?.nodeDim,
-    xyDim: options?.xyDim,
-    saveMetadata: options?.saveMetadata
-  });
+  await writeLabels(labels, filename, options);
 }
 async function saveAnalysisH5ToBytes(labels, options) {
-  return writeLabelsToBytes(labels, {
-    video: options?.video,
-    labelsPath: options?.labelsPath,
-    allFrames: options?.allFrames,
-    minOccupancy: options?.minOccupancy,
-    preset: options?.preset,
-    frameDim: options?.frameDim,
-    trackDim: options?.trackDim,
-    nodeDim: options?.nodeDim,
-    xyDim: options?.xyDim,
-    saveMetadata: options?.saveMetadata
-  });
+  return writeLabelsToBytes(labels, options);
 }
 async function loadNwb(filename) {
   return readNwb(filename);
 }
 async function loadSlpSet(sources, options) {
+  checkFormat3Option(options?.format3);
+  checkLegacyPointsOptions(options);
   const set = new LabelsSet();
   if (Array.isArray(sources)) {
     const results = await Promise.all(
@@ -24673,18 +34385,46 @@ async function loadSlpSet(sources, options) {
   return set;
 }
 async function saveSlpSet(labelsSet, options) {
+  checkEmbedImageFormat(options?.imageFormat, options?.imageQuality);
+  const version = checkSlpVersion(options?.slpVersion);
+  const all = [...labelsSet].map(([, labels]) => labels);
+  for (const labels of all) refuseViewOnlyLabels(labels);
+  const layout = resolveSlpVersion(all, version);
+  for (const labels of all) {
+    checkSlpSavable(labels, {
+      unlabeledAs: options?.unlabeledAs,
+      slpVersion: layout
+    });
+  }
   const promises = [];
   for (const [filename, labels] of labelsSet) {
-    promises.push(saveSlp(labels, filename, options));
+    promises.push(
+      saveSlp(labels, filename, { ...options, slpVersion: layout })
+    );
   }
   await Promise.all(promises);
 }
 async function loadVideo(source, options) {
-  const filename = typeof source === "string" ? source : source.name;
+  let filename;
+  if (typeof source === "string") filename = source;
+  else if (Array.isArray(source)) filename = source;
+  else if (isRangeSource(source)) filename = options?.filename ?? "";
+  else filename = options?.filename ?? source.name ?? "";
   const backend = await createVideoBackend(source, {
     dataset: options?.dataset,
-    backend: options?.backend
+    backend: options?.backend,
+    filename: options?.filename,
+    tiffFormat: options?.tiffFormat,
+    shape: options?.shape,
+    fps: options?.fps,
+    displayRange: options?.displayRange,
+    fileOrder: options?.fileOrder,
+    grayscale: options?.grayscale,
+    headers: options?.headers
   });
+  if (Array.isArray(source) && source.some((s) => typeof s !== "string")) {
+    filename = backend.filename;
+  }
   return new Video({
     filename,
     backend,
@@ -26891,12 +36631,14 @@ export {
   grayscaleFrame,
   cropPoints,
   uncropPoints,
-  encodePngPixels,
   CropVideoBackend,
   GrayscaleVideoBackend,
   EXISTS_TTL_MS,
   resolveCropRect,
   Video,
+  Identity,
+  Embedding,
+  LEGACY_HIDDEN_MODES,
   editListStartTime,
   countHiddenLeadingSamples,
   configureLibavDecoder,
@@ -26916,8 +36658,7 @@ export {
   LazyFrameList,
   LabelsSet,
   Labels,
-  Identity,
-  Embedding,
+  Category,
   findKeyframeBefore,
   planDecodeRange,
   CACHE_WINDOW_BEHIND,
@@ -26942,6 +36683,8 @@ export {
   setImageBytesReader,
   setDefaultImageBytesReader,
   getImageBytesReader,
+  IMAGE_EXTENSIONS,
+  selectImageFiles,
   computePrefetchWindow,
   ImageVideoBackend,
   parsePath,
@@ -26955,11 +36698,14 @@ export {
   applyPrefixSwap,
   resolveFirstExisting,
   resolveVideoSource,
-  BlobByteSource,
-  setSeqFileByteSourceFactory,
   SeqHeader,
   SeqIndex,
   SeqVideoBackend,
+  TIFF_LAYOUTS,
+  isTiffLayout,
+  detectRank3Format,
+  detectRank4Format,
+  TiffVideoBackend,
   isRangeSource2 as isRangeSource,
   serviceRangeBridge,
   serviceWriteBridge,
@@ -26974,12 +36720,20 @@ export {
   nodeFileExists,
   openH5File,
   fetchRemoteSlpBytes,
-  UnsupportedVideoFormatError,
+  TIFF_EXTENSIONS,
   createVideoBackend,
   SlpPointSpanError,
+  StreamingIncompleteError,
   readSlpStreaming,
+  V3_DEFAULTS_ENV,
+  setV3Defaults,
+  getV3Defaults,
+  EMBED_IMAGE_FORMATS,
+  checkEmbedImageFormat,
   _registerFileWriter,
   ExportCancelled,
+  resolveSlpVersion,
+  markSavedToSource,
   SlpStreamWriter,
   openSlpWriter,
   saveSlpMergedFromStores,
@@ -26993,6 +36747,8 @@ export {
   buildLabelTableRows,
   buildLabelTableUpdate,
   onDiskTableFromMeta,
+  onDiskColumnTableFromMeta,
+  onDiskTablesFromFile,
   buildExpectedSidecars,
   checkInPlaceWritable,
   writeLabelTablesInPlace,

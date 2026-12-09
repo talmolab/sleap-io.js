@@ -170,6 +170,39 @@ interface GetFrameOptions {
     pinned?: boolean;
 }
 /**
+ * Native sample type of a backend's pixels (see {@link VideoBackend.dtype}).
+ * Backends that only produce 8-bit frames (every codec-based backend) report
+ * `"uint8"` or leave `dtype` unset.
+ */
+type PixelDtype = "uint8" | "uint16" | "int16" | "uint32" | "int32" | "int8" | "float32" | "float64";
+/** Typed array matching a {@link PixelDtype}. */
+type PixelTypedArray = Uint8Array | Uint16Array | Int16Array | Uint32Array | Int32Array | Int8Array | Float32Array | Float64Array;
+/**
+ * One frame's pixels in their native units, as returned by
+ * {@link VideoBackend.getRawFrame}: channel-interleaved (row-major HWC, i.e.
+ * `data[(y * width + x) * channels + c]`), never rescaled.
+ */
+interface RawPixelFrame {
+    /** Pixel values; a typed array matching `dtype`. */
+    data: PixelTypedArray;
+    width: number;
+    height: number;
+    /** Values per pixel (1 = grayscale, 3 = RGB, 4 = RGBA, ...). */
+    channels: number;
+    dtype: PixelDtype;
+    /** Smallest finite value in `data` (NaN for an all-NaN float frame). */
+    min: number;
+    /** Largest finite value in `data` (NaN for an all-NaN float frame). */
+    max: number;
+}
+/** Per-call options for {@link VideoBackend.getRawFrame}. */
+interface GetRawFrameOptions {
+    /** Cancellation signal; an aborted read resolves to `null`. */
+    signal?: AbortSignal;
+    /** When `false`, skip the backend's read-ahead for this call. */
+    prefetch?: boolean;
+}
+/**
  * A lazy, seekable byte source for a video file — the video counterpart of the
  * HDF5 streaming reader's range source. Lets a backend read only the byte ranges
  * it needs (the container index + the samples for the frames being viewed)
@@ -209,6 +242,19 @@ interface VideoBackend {
      */
     hiddenLeadingFrames?: number;
     getFrame(frameIndex: number, opts?: GetFrameOptions): Promise<VideoFrame | null>;
+    /**
+     * Optional: native sample type of {@link getRawFrame}'s pixels (e.g.
+     * `"uint16"` for a 16-bit TIFF stack). {@link getFrame} always returns 8-bit
+     * frames; backends with deeper data map them to 8 bits for display.
+     */
+    readonly dtype?: PixelDtype;
+    /**
+     * Optional: one frame's pixels in native units (not rescaled to 8 bits),
+     * channel-interleaved, with their min/max. `null` past the last frame or
+     * when aborted. Implemented by backends whose source can hold more than 8
+     * bits per sample (TIFF); wrappers forward it when they can do so correctly.
+     */
+    getRawFrame?(frameIndex: number, opts?: GetRawFrameOptions): Promise<RawPixelFrame | null>;
     getFrameTimes?(): Promise<number[] | null>;
     /**
      * Optional cheap liveness probe: resolve to `true` if the backend can read its
@@ -249,7 +295,12 @@ interface VideoBackend {
     getFrameBuffer?(frameNumber: number): Promise<Uint8Array | null>;
     /** Encoded format of stored blobs ("png"|"jpg"|"jpeg"|raw). Embedded only. */
     readonly embeddedFormat?: string;
-    /** Channel order of stored blobs ("RGB"|"BGR"). Embedded only. */
+    /**
+     * Channel order of stored blobs ("RGB"|"BGR"). Embedded only. A frame that
+     * {@link getFrame} returns undecoded (encoded or raw pixel bytes, as outside
+     * a browser) is in this order; decode it with this order to get RGB. A
+     * decoded frame (`ImageBitmap` / `ImageData`) is always RGB already.
+     */
     readonly embeddedChannelOrder?: string;
     /**
      * Deferred (lazyVideoMetadata) backends: fetch per-video metadata skipped at
@@ -384,6 +435,24 @@ declare class Video {
     get fps(): number | null;
     set fps(value: number | null);
     getFrame(frameIndex: number, opts?: GetFrameOptions): Promise<VideoFrame | null>;
+    /**
+     * Native sample type of this video's pixels: the backend's `dtype` (e.g.
+     * `"uint16"` for a 16-bit TIFF stack), `"uint8"` for backends that only
+     * produce 8-bit frames, or `null` without an open backend — or while it is
+     * not known yet (an image sequence opened with a stored `shape` learns its
+     * type from the first frame it reads).
+     */
+    get dtype(): PixelDtype | null;
+    /**
+     * One frame's pixels in native units (not rescaled to 8 bits),
+     * channel-interleaved, with min/max — for contrast adjustment or analysis.
+     * Uses the backend's `getRawFrame` when it has one (TIFF stacks, image
+     * sequences, and crop/grayscale wrappers of them); for any other backend
+     * the 8-bit frame from {@link getFrame} is returned as `uint8` with
+     * `shape[3]` channels (1 or 3). `null` without a backend, past the last
+     * frame, or when aborted.
+     */
+    getRawFrame(frameIndex: number, opts?: GetRawFrameOptions): Promise<RawPixelFrame | null>;
     /**
      * Raw stored encoded blob for `frameNumber` on an embedded video, WITHOUT
      * decoding — mirrors Python `HDF5Video.get_frame_raw_bytes`. Returns null for
@@ -711,6 +780,7 @@ declare class ROI {
     /** Whether this is a predicted ROI (has a score). */
     get isPredicted(): boolean;
     explode(): ROI[];
+    private _explodeUnmarked;
     toGeoJSON(): {
         type: "Feature";
         geometry: Geometry;
@@ -732,6 +802,7 @@ declare class ROI {
         y: number;
     };
     toMask(height: number, width: number): SegmentationMask;
+    private _toMaskUnmarked;
     private _allPoints;
 }
 declare function rasterizeGeometry(geometry: Geometry, height: number, width: number): Uint8Array;
@@ -846,6 +917,7 @@ declare class SegmentationMask {
      * The returned mask has scale=[1,1] and offset=[0,0].
      */
     resampled(targetHeight: number, targetWidth: number): SegmentationMask;
+    private _resampledUnmarked;
     get bbox(): {
         x: number;
         y: number;
@@ -885,6 +957,7 @@ declare class SegmentationMask {
      * Use {@link toBbox} or the `bbox` getter for the axis-aligned bounding box.
      */
     toPolygon(): ROI;
+    private _toPolygonUnmarked;
 }
 interface UserSegmentationMaskOptions extends SegmentationMaskOptions {
     /**
@@ -946,7 +1019,35 @@ declare class PredictedSegmentationMask extends SegmentationMask {
      *   `fromPredicted` to this predicted mask. When `false`, leave it `null`.
      */
     toUser(link?: boolean): UserSegmentationMask;
+    private _toUserUnmarked;
 }
+
+/**
+ * Per-record metadata: a dictionary of scalar values on an instance, a labeled
+ * frame or a bounding box.
+ *
+ * SLP format 3.0 (Python sleap-io 0.10) stores each key as a column of its
+ * table (`/instances/metadata/<key>`, `/frames/metadata/<key>`,
+ * `/bboxes/metadata/<key>`). The 2.x layout has no place for it, so a save
+ * with `slpVersion: "auto"` writes format 3.0 when there is any.
+ */
+/** A metadata value: one of the kinds format 3.0 can store. */
+type RecordMetadataValue = boolean | number | string;
+/** The metadata of one record. */
+type RecordMetadata = Record<string, RecordMetadataValue>;
+/** The kind of a metadata column on disk. */
+type MetadataKind = "bool" | "int" | "float" | "str";
+/**
+ * One metadata key of a table, as read: one value per record, and which
+ * records hold the key (`null` when every record does).
+ */
+interface MetadataColumn {
+    kind: MetadataKind;
+    values: ArrayLike<unknown>;
+    present: ArrayLike<unknown> | null;
+}
+/** The metadata keys of one table, by key. */
+type MetadataColumns = Record<string, MetadataColumn>;
 
 declare class Node {
     name: string;
@@ -1190,6 +1291,8 @@ interface BoundingBoxOptions {
     category?: string;
     name?: string;
     source?: string;
+    /** Per-box values (see {@link BoundingBox.metadata}). */
+    metadata?: RecordMetadata;
 }
 /** Base bounding box class for detection/tracking workflows. */
 declare class BoundingBox {
@@ -1211,6 +1314,12 @@ declare class BoundingBox {
     category: string;
     name: string;
     source: string;
+    /**
+     * Per-box values (bool, number or string), stored by SLP format 3.0 in
+     * `/bboxes/metadata`. The 2.x layout cannot store them, so a save writes
+     * format 3.0 for them (see `slpVersion` on `saveSlpToBytes`).
+     */
+    metadata: RecordMetadata;
     /** @internal Deferred instance index for lazy resolution. */
     _instanceIdx: number | null;
     constructor(options: BoundingBoxOptions);
@@ -1259,6 +1368,7 @@ declare class BoundingBox {
     get isRotated(): boolean;
     /** Convert to a Polygon ROI. */
     toRoi(): ROI;
+    private _toRoiUnmarked;
     /** Convert to a SegmentationMask by rasterizing the bbox polygon. */
     toMask(height: number, width: number): SegmentationMask;
     /** Whether this box is degenerate (any corner coordinate is NaN). */
@@ -1326,6 +1436,13 @@ type Point = {
     xy: [number, number];
     visible: boolean;
     complete: boolean;
+    /**
+     * Whether the source annotated this node (SLP format 3.0). Absent means
+     * `true`. A point with `labeled` and `visible` both false is unlabelled: the
+     * annotator said nothing about it, as opposed to a hidden point, which was
+     * marked as not visible. A visible point always counts as labelled.
+     */
+    labeled?: boolean;
     score?: number;
     name?: string;
 };
@@ -1335,15 +1452,18 @@ type PredictedPoint = Point & {
 type PointsArray = Point[];
 type PredictedPointsArray = PredictedPoint[];
 /**
- * The SLP readers' parsed point columns (`x`/`y`/`visible`/`complete`[/`score`]),
- * as plain `number[]` (eager reader) or `Float64Array` (streaming worker). Fed to
- * {@link Instance._fromColumns} to build an instance without a `Point[]`.
+ * The SLP readers' parsed point columns (`x`/`y`/`visible`/`complete`
+ * [/`labeled`][/`score`]), as plain `number[]` (eager reader) or
+ * `Float64Array` (streaming worker). Fed to {@link Instance._fromColumns} to
+ * build an instance without a `Point[]`. `labeled` is present only for format
+ * 3.0 tables; without it every point is labelled.
  */
 interface PointColumns {
     x?: ArrayLike<number>;
     y?: ArrayLike<number>;
     visible?: ArrayLike<number>;
     complete?: ArrayLike<number>;
+    labeled?: ArrayLike<number>;
     score?: ArrayLike<number>;
 }
 declare function pointsEmpty(length: number, names?: string[]): PointsArray;
@@ -1379,6 +1499,9 @@ declare class PointView {
     set visible(v: boolean);
     get complete(): boolean;
     set complete(v: boolean);
+    /** Whether the point is labelled; a visible point always is. */
+    get labeled(): boolean;
+    set labeled(v: boolean);
     get score(): number | undefined;
     set score(v: number | undefined);
     get name(): string | undefined;
@@ -1405,9 +1528,17 @@ declare class Instance {
     categoryScore?: number | null;
     /** Per-detection category appearance embedding (SLP 2.7+); persisted in `/embeddings`. */
     categoryEmbedding?: Embedding | null;
+    /**
+     * Per-instance values (bool, number or string), stored by SLP format 3.0 in
+     * `/instances/metadata`. The 2.x layout cannot store them, so a save
+     * writes format 3.0 for them (see `slpVersion` on `saveSlpToBytes`).
+     */
+    metadata: RecordMetadata;
     _xy: Float64Array;
     _visible: Uint8Array;
     _complete: Uint8Array;
+    /** n, or null when every point is labelled (always so for 1.x/2.x files). */
+    _labeled: Uint8Array | null;
     _score: Float64Array | null;
     _names: (string | undefined)[] | null;
     _n: number;
@@ -1417,6 +1548,7 @@ declare class Instance {
         track?: Track | null;
         fromPredicted?: PredictedInstance | null;
         trackingScore?: number;
+        metadata?: RecordMetadata;
     });
     /** Pack a transient `Point[]` into the columnar typed-array storage. */
     _ingest(pts: PointsArray): void;
@@ -1442,9 +1574,17 @@ declare class Instance {
         track?: Track | null;
         fromPredicted?: PredictedInstance | null;
         trackingScore?: number;
+        metadata?: RecordMetadata;
     }): Instance;
     /** Lazily allocate the score column (for a user instance gaining scores). */
     _scoreColumn(): Float64Array;
+    /** Lazily allocate the `labeled` column (all labelled) on the first `false`. */
+    _labeledColumn(): Uint8Array;
+    /**
+     * Number of unlabelled points: neither labelled nor visible. These are what
+     * the 2.x layout cannot store (see `unlabeledAs` on the writers).
+     */
+    get nUnlabeled(): number;
     /** Node name for point `i` — derived from the skeleton unless overridden. */
     _pointName(i: number): string | undefined;
     _setPointName(i: number, v: string | undefined): void;
@@ -1551,6 +1691,7 @@ declare class PredictedInstance extends Instance {
         score?: number;
         trackingScore?: number;
         fromPredicted?: PredictedInstance | null;
+        metadata?: RecordMetadata;
     });
     static fromArray(points: number[][], skeleton: Skeleton, score?: number): PredictedInstance;
     static fromNumpy(options: {
@@ -1578,6 +1719,7 @@ declare class PredictedInstance extends Instance {
         score?: number;
         trackingScore?: number;
         fromPredicted?: PredictedInstance | null;
+        metadata?: RecordMetadata;
     }): PredictedInstance;
     numpy(options?: {
         scores?: boolean;
@@ -1654,6 +1796,7 @@ declare class LabelImage {
      * The returned label image has scale=[1,1] and offset=[0,0].
      */
     resampled(targetHeight: number, targetWidth: number): LabelImage;
+    private _resampledUnmarked;
     /** Get a binary mask (Uint8Array) for a specific label ID. */
     getObjectMask(labelId: number): Uint8Array;
     /** Get a binary mask for all objects associated with a given track. */
@@ -1679,7 +1822,10 @@ declare class LabelImage {
         createTracks?: boolean;
         source?: string;
     }): UserLabelImage;
-    /** Create a LabelImage by compositing an array of SegmentationMasks. */
+    /**
+     * Create a LabelImage by compositing an array of SegmentationMasks. The
+     * result takes the strictest format 3.0 source mark of its masks.
+     */
     static fromMasks(masks: SegmentationMask[], options?: {
         source?: string;
     }): UserLabelImage;
@@ -1739,6 +1885,7 @@ declare class LabelImage {
     }): UserLabelImage;
     /** Decompose this LabelImage into individual SegmentationMask objects. */
     toMasks(): SegmentationMask[];
+    private _toMasksUnmarked;
     /** Extract tight bounding boxes for each object in the label image.
      *
      * Returns `UserBoundingBox` or `PredictedBoundingBox` objects depending on
@@ -1749,6 +1896,7 @@ declare class LabelImage {
      * Label IDs present in `objects` but with no pixels in the data are skipped.
      */
     toBboxes(): BoundingBox[];
+    private _toBboxesUnmarked;
 }
 /** User-annotated label image (no prediction score). */
 declare class UserLabelImage extends LabelImage {
@@ -2294,6 +2442,12 @@ declare class LabeledFrame {
     masks: SegmentationMask[];
     labelImages: LabelImage[];
     rois: ROI[];
+    /**
+     * Per-frame values (bool, number or string), stored by SLP format 3.0 in
+     * `/frames/metadata`. The 2.x layout cannot store them, so a save writes
+     * format 3.0 for them (see `slpVersion` on `saveSlpToBytes`).
+     */
+    metadata: RecordMetadata;
     constructor(options: {
         video: Video;
         frameIdx: number;
@@ -2304,6 +2458,7 @@ declare class LabeledFrame {
         masks?: SegmentationMask[];
         labelImages?: LabelImage[];
         rois?: ROI[];
+        metadata?: RecordMetadata;
     });
     get length(): number;
     [Symbol.iterator](): Iterator<Instance | PredictedInstance>;
@@ -2390,6 +2545,8 @@ declare class LabeledFrame {
         Array<Instance | PredictedInstance>,
         Array<[Instance, Instance, string]>
     ];
+    /** The strategy part of {@link merge}. */
+    private _mergeInstances;
     /**
      * Append an annotation to this frame, routing to the correct list by type.
      *
@@ -2413,6 +2570,78 @@ declare class SuggestionFrame {
         metadata?: Record<string, unknown>;
     });
 }
+
+/** Schema version stored in `/preview` group's `format_version` attribute. */
+declare const PREVIEW_FORMAT_VERSION = 1;
+/** Default maximum long-edge dimension in pixels for preview thumbnails. */
+declare const DEFAULT_PREVIEW_MAX_SIZE = 768;
+/** Default baseline JPEG quality (1-100) for preview thumbnails. */
+declare const DEFAULT_PREVIEW_QUALITY = 80;
+interface PreviewFrameOptions {
+    video: Video;
+    frameIdx: number;
+    origWidth: number;
+    origHeight: number;
+    width: number;
+    height: number;
+    data: Uint8Array;
+}
+/**
+ * Lightweight preview frame metadata returned by the zero-WASM lite reader
+ * (`loadSlpPreview`), using a 0-based `videoIdx` into `videos_json`.
+ */
+interface PreviewMetadata {
+    videoIdx: number;
+    frameIdx: number;
+    origWidth: number;
+    origHeight: number;
+    width: number;
+    height: number;
+    data: Uint8Array;
+}
+/**
+ * A downscaled baseline JPEG preview frame stored in an SLP file's optional
+ * `/preview` HDF5 group so external viewers (e.g. macOS Finder Quick Look) can
+ * render video frames under vector pose overlays even when videos are linked
+ * externally.
+ */
+declare class PreviewFrame {
+    video: Video;
+    frameIdx: number;
+    origWidth: number;
+    origHeight: number;
+    width: number;
+    height: number;
+    data: Uint8Array;
+    constructor(options: PreviewFrameOptions);
+}
+interface EncodePreviewOptions {
+    /** Maximum long-edge dimension in pixels (default 768). Never upscales. */
+    maxSize?: number;
+    /** Baseline JPEG quality 1-100 (default 80). */
+    quality?: number;
+}
+/**
+ * Downscale (aspect-preserving, never upscaling) and baseline-JPEG-encode raw
+ * interleaved 8-bit pixels into a preview image.
+ */
+declare function encodePreviewJpeg(pixels: Uint8Array | Uint8ClampedArray, origWidth: number, origHeight: number, channels: number, options?: EncodePreviewOptions): {
+    width: number;
+    height: number;
+    data: Uint8Array;
+};
+/**
+ * Create a {@link PreviewFrame} from raw interleaved 8-bit pixels.
+ */
+declare function createPreviewFrameFromPixels(video: Video, frameIdx: number, pixels: Uint8Array | Uint8ClampedArray, origWidth: number, origHeight: number, channels: number, options?: EncodePreviewOptions): PreviewFrame;
+/**
+ * Create a {@link PreviewFrame} from any decoded or encoded {@link VideoFrame}
+ * (`ImageData`, `ImageBitmap`, encoded PNG/JPEG bytes, or raw pixel bytes).
+ */
+declare function createPreviewFrameFromVideoFrame(video: Video, frameIdx: number, frame: VideoFrame, options?: EncodePreviewOptions & {
+    channelOrder?: string;
+    rawShape?: [number, number, number, number];
+}): Promise<PreviewFrame>;
 
 declare class Instance3D {
     points: number[][] | null;
@@ -2654,6 +2883,308 @@ declare function cloneRecordingSession(session: RecordingSession, opts?: {
 declare function makeCameraFromDict(data: Record<string, unknown>): Camera;
 
 /**
+ * The category catalog of a set of labels, as Python sleap-io's
+ * `Labels.categories` holds it.
+ *
+ * Detections in this library name their category with a plain string
+ * (`instance.category`, `bbox.category`, ...). `Labels.categories` lists the
+ * categories in catalog order with their metadata, which the strings cannot
+ * carry: Python's `Category.metadata` (for example a color or a
+ * supercategory), and categories no detection uses. The readers fill it from
+ * the file; the writers write it first, then any other category a detection
+ * names. A detection's string matches the first entry of that name, so a
+ * detection linked to a later entry of the same name is written linked to
+ * the first one.
+ */
+/** A category (class) of detections, with string metadata. */
+declare class Category {
+    /** The name detections use for it (`instance.category`). */
+    name: string;
+    /** String-keyed, string-valued metadata, as in Python sleap-io. */
+    metadata: Record<string, string>;
+    constructor(options?: {
+        name?: string;
+        metadata?: Record<string, string>;
+    });
+    /** A copy, with its own metadata object. */
+    copy(): Category;
+}
+
+/**
+ * Refuse SLP files this version of sleap-io.js cannot read.
+ *
+ * Every reader (in memory, lazy, streaming, lite) calls {@link checkSlpFormat}
+ * right after it has the `/metadata` attributes and before it reads anything
+ * else. Without the check, a file in a newer layout loads with no error and no
+ * poses (issue #278), because the readers get nothing back when they ask a
+ * group of column datasets for a compound table.
+ *
+ * Mirrors `_check_format_id` in Python sleap-io (`sleap_io/io/slp.py`). This
+ * module has no HDF5 dependency, so the lite (jsfive) reader shares it.
+ */
+/**
+ * The first `format_id` this version of sleap-io.js cannot read. Formats 1.x
+ * and 2.x store the pose tables as compound datasets. Format 3.0 (Python
+ * sleap-io 0.10) stores them as groups with one dataset per column, which the
+ * readers handle through `columnar.ts`.
+ */
+declare const SLP_FORMAT_ID_LIMIT = 4;
+/**
+ * Features that a file may list in the `required_features` attribute of
+ * `/metadata` and that this version of sleap-io.js understands. A file that
+ * requires anything else is refused, because reading it without understanding
+ * the feature could misread it without any sign.
+ */
+declare const SLP_SUPPORTED_FEATURES: ReadonlySet<string>;
+/**
+ * Thrown when an SLP file is in a format this version of sleap-io.js cannot
+ * read: its `format_id` is at or above {@link SLP_FORMAT_ID_LIMIT}, or its
+ * `required_features` attribute lists a feature that is not in
+ * {@link SLP_SUPPORTED_FEATURES}.
+ *
+ * The message names the file and its format and says which tool can read it.
+ * `labelsPath` is the file's path or name, with URL credentials masked.
+ * `formatId` is the file's `format_id` (`null` when the file has none);
+ * `unsupportedFeatures` lists the required features this version doesn't know
+ * (empty when the format number alone caused the refusal).
+ */
+declare class SlpFormatError extends Error {
+    readonly labelsPath: string;
+    readonly formatId: number | null;
+    readonly unsupportedFeatures: string[];
+    constructor(options: {
+        message: string;
+        labelsPath: string;
+        formatId: number | null;
+        unsupportedFeatures?: string[];
+    });
+}
+/**
+ * Thrown when a file's tables are inconsistent: a format 3.0 table without a
+ * required column, columns of different lengths, ranges that do not fit, or
+ * metadata without one row per record. A subclass of {@link SlpFormatError}, so
+ * callers that already handle unreadable files handle these too (and `loadSlp`
+ * does not retry such a file on the main thread).
+ */
+declare class SlpTableError extends SlpFormatError {
+    constructor(labelsPath: string, detail: string, formatId: number | null);
+}
+
+/**
+ * Opening SLP format 3.0 files: what the caller wants a save to do with them.
+ *
+ * Format 3.0 (Python sleap-io 0.10) can store what the 2.x layout cannot:
+ * points marked as not labelled, metadata on instances, frames and bounding
+ * boxes, and columns added by newer writers. sleap-io.js reads and writes both
+ * layouts, and a save writes the 2.x layout unless the labels need format 3.0
+ * (see `slpVersion` on the writers). Every reader takes a `format3` option
+ * that says what a later save may do with a 3.0 file:
+ *
+ * - `format3: "keep"`, or no option: load it editable; a save keeps format
+ *   3.0 (the labels and their records are marked `access: "keep"`). Without
+ *   the option, a file holding what this version does not read (its
+ *   summary's `unreadTables`) throws as `"ask"` does, since any save would
+ *   drop that.
+ * - `format3: "view"` loads everything and marks the labels view-only; every
+ *   writer refuses them with {@link SlpViewOnlyError}.
+ * - `format3: "edit"` loads the same and lets writers save the 2.x layout,
+ *   dropping what it cannot store: unlabelled points become hidden points with
+ *   no location, and metadata and unknown columns are not written.
+ * - `format3: "ask"` throws {@link SlpFormat3ChoiceError}, whose `summary` says
+ *   what an edit would drop, for applications that ask the user first. The
+ *   lite reader's `loadSlpMetadata` returns the same summary without throwing.
+ *
+ * This module has no HDF5 dependency.
+ */
+
+/**
+ * What a caller chose to do with a format 3.0 file (see the module docs), as
+ * the labels and their records carry it: `"keep"` (saves keep format 3.0),
+ * `"view"` (never saved) or `"edit"` (saved in the 2.x layout).
+ */
+type Format3Access = "view" | "edit" | "keep";
+/**
+ * The `format3` option of every reader: a {@link Format3Access}, or `"ask"` to
+ * throw {@link SlpFormat3ChoiceError} for a 3.0 file. Unset means `"keep"`,
+ * or `"ask"` for a file holding what the reader does not read.
+ */
+type Format3Option = Format3Access | "ask";
+/**
+ * Whether a 3.0 file that holds nothing the 2.x layout cannot store still asks
+ * for the choice when opened with `format3: "ask"`. `true`: it does, since an
+ * application asking wants to know about every 3.0 file. When `false`, such
+ * files load as `"keep"` without asking.
+ */
+declare const LOSSLESS_FORMAT3_ASKS = true;
+/** What a format 3.0 file holds that the 2.x layout cannot store. */
+interface Format3Summary {
+    /** The file's `format_id`. */
+    formatId: number;
+    /** Points with `labeled` and `visible` both false, user and predicted. */
+    unlabeledPoints: number;
+    /** Of {@link unlabeledPoints}, those of user instances. */
+    unlabeledUserPoints: number;
+    /** Of {@link unlabeledPoints}, those of predicted instances. */
+    unlabeledPredictedPoints: number;
+    /** Metadata keys stored per table. */
+    metadataKeys: {
+        instances: string[];
+        frames: string[];
+        bboxes: string[];
+    };
+    /** Columns this version does not know, as paths like `points/foo`. */
+    unknownColumns: string[];
+    /**
+     * Members of the file this version does not read at all, as paths: other
+     * tables (for example `events` and `event_types`), and members of groups it
+     * reads in part (for example `session_data/future_member`). See
+     * {@link unreadMembers}.
+     */
+    unreadTables: string[];
+    /** True when an edit would drop nothing (all of the above are empty). */
+    lossless: boolean;
+}
+/** Where a set of labels came from, for files in format 3.0. */
+interface SlpSourceFormat {
+    /** The file's `format_id`. */
+    formatId: number;
+    /** The caller's choice at open time. */
+    access: Format3Access;
+    /** What the file holds that the 2.x layout cannot store. */
+    summary: Format3Summary;
+    /** Path or name of the file, with URL credentials masked. */
+    labelsPath: string;
+    /**
+     * The kind of each metadata key read, per table, so a save writes it back
+     * as the kind it was read (a float key whose values are whole numbers stays
+     * float). Absent for files without metadata.
+     */
+    metadataKinds?: MetadataKindsByTable;
+}
+/** The kind of each metadata key, per table. */
+interface MetadataKindsByTable {
+    instances: Record<string, MetadataKind>;
+    frames: Record<string, MetadataKind>;
+    bboxes: Record<string, MetadataKind>;
+}
+/**
+ * Thrown by every reader for a file in SLP format 3.0 opened with
+ * `format3: "ask"`. `summary` says what the file holds that the 2.x layout
+ * cannot store, so what a save with `format3: "edit"` would drop.
+ */
+declare class SlpFormat3ChoiceError extends SlpFormatError {
+    readonly summary: Format3Summary;
+    constructor(labelsPath: string, summary: Format3Summary);
+}
+/**
+ * Thrown by every SLP writer, before it touches its target, for labels loaded from
+ * a format 3.0 file with `format3: "view"`.
+ */
+declare class SlpViewOnlyError extends Error {
+    readonly sourceFormat: SlpSourceFormat;
+    constructor(sourceFormat: SlpSourceFormat);
+}
+
+/**
+ * Unknown table columns kept from a format 3.0 file, to write them back.
+ *
+ * A newer writer may add columns to a table (for example `/points`, `/frames`
+ * or `/masks`) that this version does not know. As Python sleap-io does, the
+ * readers keep them beside the labels, and a format 3.0 save writes them back
+ * when the table's rows still line up with the records that own them: the
+ * same records, in the same order. Editing values in place is fine; adding,
+ * removing, replacing or reordering records is not, and then the columns are
+ * dropped with a warning. The 2.x layout cannot store them: a 2.x save drops
+ * them (with a warning, unless the file was opened with `format3: "edit"`).
+ *
+ * Lazy labels keep the unknown columns of their pose tables in the store and
+ * always write them back, since the lazy save writes those tables from the
+ * raw rows, in order.
+ *
+ * This module has no HDF5 dependency.
+ */
+/** One unknown column: its values, one per row, and how to write it. */
+interface CarriedColumn {
+    /** Numbers (or 64-bit integers), or strings for a string column. */
+    values: ArrayLike<number> | ArrayLike<bigint> | string[];
+    /**
+     * The h5wasm dtype to write it with: `"S"` for a variable-length string
+     * column, else a numeric dtype such as `"<d"`, `"<q"` or `"<B"`.
+     */
+    dtype: string;
+    /**
+     * The dataset's shape, for a column of rank 2 or more (its values are then
+     * flat, row-major); absent for a 1-D column.
+     */
+    shape?: number[];
+}
+/** The unknown columns of one table, and the records owning its rows. */
+interface CarriedTable {
+    /**
+     * One key per record owning rows, in row order (each key a list of objects
+     * or numbers, compared by identity; for the point tables, an instance and
+     * its point array, which owns one row per node), or `null` when the rows
+     * could not be attributed to records.
+     */
+    owners: unknown[][] | null;
+    /** The columns, by name. */
+    columns: Record<string, CarriedColumn>;
+}
+/** Unknown columns kept from a file, by table (`points`, `rois`, ...). */
+declare class ColumnCarry {
+    tables: Map<string, CarriedTable>;
+    constructor(tables?: Iterable<[string, CarriedTable]>);
+    /** Whether any table has columns to carry. */
+    get size(): number;
+    /** The table names, as paths like `/points`. */
+    tablePaths(): string[];
+}
+
+/**
+ * How the SLP readers clean up the points of files older than format 3.0, as
+ * Python sleap-io does (`clean_legacy_points` and `legacy_hidden` of
+ * `load_slp`).
+ *
+ * SLEAP hides a node by clearing its `visible` flag and keeping its last
+ * position, so in a file older than 3.0 a hidden point's coordinates are
+ * stale, not an estimate. By default (`cleanLegacyPoints: true`) a point table
+ * in the 2.x layout is read with:
+ *
+ * - visible points without coordinates made hidden;
+ * - hidden points given NaN coordinates, and kept labelled (Python's
+ *   `PointState.ABSENT`), or, with `legacyHidden: "unlabeled"`, marked as not
+ *   labelled (`PointState.UNLABELED`).
+ *
+ * `cleanLegacyPoints: false` keeps the stored points as they are.
+ * Point tables in the format 3.0 layout are never changed.
+ *
+ * This module has no HDF5 dependency.
+ */
+
+/** How hidden points in SLP files older than 3.0 are read. */
+type LegacyHidden = "absent" | "unlabeled";
+/** The values of {@link LegacyHidden}. */
+declare const LEGACY_HIDDEN_MODES: readonly LegacyHidden[];
+/** The legacy point options of every SLP reader. */
+interface LegacyPointsOptions {
+    /**
+     * Whether to clean up the points of a file older than format 3.0 (default
+     * `true`): hidden points lose their stale coordinates and stay labelled
+     * (absent), and visible points without coordinates become hidden. `false`
+     * keeps the stored points as they are. Files in format 3.0 are never
+     * changed.
+     */
+    cleanLegacyPoints?: boolean;
+    /**
+     * How hidden points in a file older than 3.0 are read: `"absent"` (the
+     * default: labelled, not visible, NaN coordinates) or `"unlabeled"` (not
+     * labelled, not visible, NaN coordinates). `"unlabeled"` can't be combined
+     * with `cleanLegacyPoints: false`.
+     */
+    legacyHidden?: LegacyHidden;
+}
+
+/**
  * Raw data store holding HDF5 dataset arrays for lazy materialization.
  * Keeps the parsed column data from frames/instances/points datasets
  * so individual frames can be materialized on demand.
@@ -2668,6 +3199,38 @@ declare class LazyDataStore {
     videos: Video[];
     formatId: number;
     negativeFrames: Set<string>;
+    /**
+     * Per-instance and per-frame metadata columns of a format 3.0 file, by
+     * `/instances` and `/frames` row. Attached to each record as it
+     * materializes. `null` for 1.x/2.x files.
+     */
+    instanceMetadata: MetadataColumns | null;
+    frameMetadata: MetadataColumns | null;
+    /**
+     * The source format of the labels this store was loaded with (see
+     * `Labels.sourceFormat`), so writers given the store alone can refuse a
+     * view-only file.
+     */
+    sourceFormat: SlpSourceFormat | null;
+    /**
+     * Unknown columns of the format 3.0 pose tables, by table and column, one
+     * value per raw row. A lazy format 3.0 save writes them back with the raw
+     * rows (see `codecs/slp/column-carry.ts`). Read-only after loading.
+     */
+    unknownColumns: Partial<Record<"frames" | "instances" | "points" | "pred_points", Record<string, CarriedColumn>>> | null;
+    /**
+     * Unknown columns of the other format 3.0 tables (ROIs, masks, label
+     * images, links, session tables), written back while the store's
+     * annotations are the ones loaded. Read-only after loading.
+     */
+    annotationCarry: ColumnCarry | null;
+    /**
+     * The `/instances` row of each instance this store has materialized, so
+     * links to instances by row resolve when some rows are skipped (see
+     * `Labels.materialize`).
+     * @internal
+     */
+    _instanceRow: WeakMap<Instance, number>;
     /**
      * Memoized raw-`frames.video`-id -> `videos` index map (see
      * {@link buildVideoIdMap}). Lazily built on first frame access; rebuilt from
@@ -2694,6 +3257,9 @@ declare class LazyDataStore {
         videos: Video[];
         formatId: number;
         negativeFrames?: Set<string>;
+        instanceMetadata?: MetadataColumns | null;
+        frameMetadata?: MetadataColumns | null;
+        sourceFormat?: SlpSourceFormat | null;
         identities?: Identity[];
         instanceIdentityLinks?: Map<number, [number, number | null]>;
         instanceEmbeddings?: Map<number, Embedding>;
@@ -2701,6 +3267,23 @@ declare class LazyDataStore {
         instanceCategoryLinks?: Map<number, [number, number | null]>;
         instanceCategoryEmbeddings?: Map<number, Embedding>;
     });
+    /**
+     * Recording sessions of the file the store was read from (they are kept on
+     * the labels, not in the store), so writers of stores alone can tell they
+     * would drop them. @internal
+     */
+    sourceSessionCount: number;
+    /**
+     * The store was read from an SLP file older than format 3.0 with
+     * `cleanLegacyPoints: false`, so its hidden coordinates are the file's
+     * stale positions (see `Labels._rawLegacyPoints`). @internal
+     */
+    rawLegacyPoints: boolean;
+    /**
+     * The linked instances materialized so far, by `/instances` row (see
+     * `Labels._linkedRows`). @internal
+     */
+    _linkedRows: Map<number, object>;
     /** Identity catalog for resolving per-instance identity links (SLP 2.5). @internal */
     identities?: Identity[];
     /** owner_id (global instance_id) → [identity_idx, score|null], OWNER_INSTANCE. @internal */
@@ -2753,7 +3336,6 @@ declare class LazyDataStore {
     }): number[][][][];
     /** Materialize all frames at once. */
     materializeAll(): LabeledFrame[];
-    private slicePoints;
 }
 /**
  * A lazy array-like container for LabeledFrames.
@@ -2780,6 +3362,8 @@ declare class LazyFrameList {
     release(index: number): void;
     /** Drop cached frames in the half-open range `[start, end)`. */
     releaseWindow(start: number, end: number): void;
+    /** @internal The frames materialized so far. */
+    _cachedFrames(): IterableIterator<LabeledFrame>;
     /** Drop all cached frames (keeps the underlying store). */
     clearCache(): void;
     /** Materialize all frames and return as a regular array. */
@@ -2815,11 +3399,136 @@ declare class Labels {
     sessions: RecordingSession[];
     provenance: Record<string, unknown>;
     identities: Identity[];
+    /**
+     * The category catalog, in order, with each category's metadata (Python
+     * sleap-io's `Labels.categories`). Detections name their category with a
+     * string (`instance.category`); a string matches the first entry of that
+     * name. The SLP and analysis HDF5 readers fill it from the file, and the
+     * writers write it first, then any other category a detection names, so
+     * metadata and categories no detection uses survive a round trip.
+     */
+    categories: Category[];
+    previewFrames: PreviewFrame[];
+    /**
+     * The signature of `categories` as read from a file (or as a full save
+     * marked as written to that file recorded it, see `markSavedToSource`),
+     * for the in-place save's check that the catalog did not change (see
+     * `buildExpectedSidecars`); `undefined` for labels not read from a file.
+     * Carried by {@link copy} and {@link extract}.
+     * @internal
+     */
+    _loadedCategories: string | null | undefined;
+    /**
+     * The linked instances of the labels' source file by `/instances` row, as
+     * read (or as a marked eager save to the source wrote them): the in-place
+     * check refuses when one of them is no longer at its row (moved, replaced
+     * or removed). @internal
+     */
+    _linkedRows: Map<number, object> | undefined;
+    /**
+     * Set when a save of lazy labels with links was marked as written to the
+     * source: the lazy writer copies the store's links, not edits of frames
+     * already read, so what the file's links hold is unknown and the in-place
+     * check refuses until an eager save to the source is marked or the labels
+     * are read again. @internal
+     */
+    _sourceLinksUnknown: boolean;
     _staticRois: ROI[];
     /** @internal Lazy frame list for on-demand materialization. */
     _lazyFrameList: LazyFrameList | null;
     /** @internal Lazy data store holding raw HDF5 data. */
     _lazyDataStore: LazyDataStore | null;
+    /**
+     * Set when the labels were loaded from a file in SLP format 3.0: its format,
+     * what it holds that the 2.x layout cannot store, and the caller's
+     * `format3` choice. With `access: "keep"` (the default) a save keeps format
+     * 3.0; with `"view"` every SLP writer refuses the labels; with `"edit"`
+     * writers save the 2.x layout and drop those fields. `null` for labels from
+     * 1.x/2.x files or built in memory. Carried by {@link copy} and
+     * {@link extract}. The choice also travels with each frame, instance and
+     * annotation read from the file (see `model/source-mark.ts`); writers decide
+     * record by record.
+     *
+     * After saving edit-loaded labels over their source file, set this to
+     * `null`: the file is now in the 2.x layout, and the in-place save functions
+     * then patch it as a 2.x file.
+     */
+    sourceFormat: SlpSourceFormat | null;
+    /**
+     * The SLP layout these labels were last saved to their source file in
+     * (`"v2"` or `"v3"`), or `null` (updated only by a save marked with
+     * `savedToSource: true` or via `markSavedToSource`). A later save with
+     * `slpVersion: "auto"` keeps that layout: labels saved to their source in
+     * format 3.0 stay in format 3.0, and labels saved to their source in the 2.x
+     * layout go back to the content rule. Carried by {@link copy} and
+     * {@link extract}.
+     * @internal
+     */
+    _slpLayout: "v2" | "v3" | null;
+    /**
+     * Set when the labels were loaded from an SLP file older than format 3.0
+     * with `cleanLegacyPoints: false`: their hidden points with coordinates are
+     * the file's stale positions, not occluded estimates, so a save with
+     * `slpVersion: "auto"` keeps the 2.x layout for them (as Python sleap-io's
+     * `Labels._raw_legacy_points`). Carried by {@link copy}, {@link extract} and
+     * {@link materialize}; cleared by {@link cleanLegacyPoints} or a format 3.0
+     * save to the source (`savedToSource: true` / `markSavedToSource`).
+     * @internal
+     */
+    _rawLegacyPoints: boolean;
+    /** @internal See {@link sourceFormatId}. */
+    _sourceFormatId: number | null;
+    /**
+     * The SLP `format_id` of the file the labels were loaded from or last saved
+     * to as their source (`savedToSource: true` / `markSavedToSource`), as
+     * Python sleap-io's `Labels.source_format_id`. `null` for labels built in
+     * memory or loaded from another format. Below 3.0, the labels came from a
+     * file older than format 3.0 (a file without a `format_id` counts as 1.0),
+     * whose hidden coordinates the readers clear by default (see
+     * {@link cleanLegacyPoints}); the value stays below 3.0 after a clean-up.
+     *
+     * It follows the labels through {@link copy}, {@link extract} and
+     * {@link materialize}; {@link merge} keeps the value of the labels merged
+     * into. New `Labels` built from the frames of loaded labels start with
+     * `null`. A save to the source in format 3.0 sets it to 3.0; a save to the
+     * source in the 2.x layout keeps a value below 3.0 and otherwise leaves
+     * `null`, so labels built in memory are never taken for an old file. Copies
+     * saved without `savedToSource: true` leave it unchanged.
+     */
+    get sourceFormatId(): number | null;
+    /**
+     * Clean up, in memory, the points of labels loaded from an SLP file older
+     * than format 3.0, as the readers do on load by default and as Python
+     * sleap-io's `Labels.clean_legacy_points`: hidden points lose their stale
+     * coordinates (SLEAP keeps the last position of a node it hides) and visible
+     * points without coordinates become hidden. With `legacyHidden: "absent"`
+     * (the default) hidden points stay labelled (`PointState.ABSENT`); with
+     * `"unlabeled"` they become not labelled (`PointState.UNLABELED`).
+     *
+     * Labels read with the default cleanup have nothing left to clean (with
+     * `"absent"`, this returns 0); labels read with `cleanLegacyPoints: false`
+     * are cleaned now, and a later `slpVersion: "auto"` save no longer treats
+     * their hidden coordinates as an old file's stale positions.
+     *
+     * Does nothing, and returns 0, unless {@link sourceFormatId} is below 3.0:
+     * labels loaded from (or last saved to their source in) format 3.0, and
+     * labels built in memory, are left as they are, since their hidden points
+     * with coordinates are occluded estimates.
+     *
+     * @param legacyHidden `"absent"` (default) or `"unlabeled"`.
+     * @returns The number of points changed. For lazy labels the store's point
+     *   tables are cleaned, and so are the frames already read from them.
+     * @throws {TypeError} If `legacyHidden` is not `"absent"` or `"unlabeled"`.
+     */
+    cleanLegacyPoints(legacyHidden?: LegacyHidden): number;
+    /**
+     * Unknown table columns kept from a format 3.0 file, which a format 3.0
+     * save writes back while their rows line up with the records (see
+     * `codecs/slp/column-carry.ts`). Carried by {@link copy} and
+     * {@link extract}, where a save then drops them with a warning.
+     * @internal
+     */
+    _carriedColumns: ColumnCarry | null;
     private _frameIndex;
     private _frameIndexLen;
     private _trackIndex;
@@ -2834,6 +3543,8 @@ declare class Labels {
         provenance?: Record<string, unknown>;
         rois?: ROI[];
         identities?: Identity[];
+        categories?: Category[];
+        previewFrames?: PreviewFrame[];
     });
     /**
      * @deprecated Transitional. Only populated when a read entrypoint is called
@@ -3503,53 +4214,4 @@ declare function toDict(labels: Labels, options?: {
 }): LabelsDict;
 declare function fromDict(data: LabelsDict): Labels;
 
-/**
- * Refuse SLP files this version of sleap-io.js cannot read.
- *
- * Every reader (in memory, lazy, streaming, lite) calls {@link checkSlpFormat}
- * right after it has the `/metadata` attributes and before it reads anything
- * else. Without the check, a file in a newer layout loads with no error and no
- * poses (issue #278), because the readers get nothing back when they ask a
- * group of column datasets for a compound table.
- *
- * Mirrors `_check_format_id` in Python sleap-io (`sleap_io/io/slp.py`). This
- * module has no HDF5 dependency, so the lite (jsfive) reader shares it.
- */
-/**
- * The first `format_id` this version of sleap-io.js cannot read. Formats 1.x
- * and 2.x store the pose tables as compound datasets. Format 3.0 (Python
- * sleap-io 0.10) stores them as groups with one dataset per column.
- */
-declare const SLP_FORMAT_ID_LIMIT = 3;
-/**
- * Features that a file may list in the `required_features` attribute of
- * `/metadata` and that this version of sleap-io.js understands. A file that
- * requires anything else is refused, because reading it without understanding
- * the feature could misread it without any sign.
- */
-declare const SLP_SUPPORTED_FEATURES: ReadonlySet<string>;
-/**
- * Thrown when an SLP file is in a format this version of sleap-io.js cannot
- * read: its `format_id` is at or above {@link SLP_FORMAT_ID_LIMIT}, or its
- * `required_features` attribute lists a feature that is not in
- * {@link SLP_SUPPORTED_FEATURES}.
- *
- * The message names the file and its format and says which tool can read it.
- * `labelsPath` is the file's path or name, with URL credentials masked.
- * `formatId` is the file's `format_id` (`null` when the file has none);
- * `unsupportedFeatures` lists the required features this version doesn't know
- * (empty when the format number alone caused the refusal).
- */
-declare class SlpFormatError extends Error {
-    readonly labelsPath: string;
-    readonly formatId: number | null;
-    readonly unsupportedFeatures: string[];
-    constructor(options: {
-        message: string;
-        labelsPath: string;
-        formatId: number | null;
-        unsupportedFeatures?: string[];
-    });
-}
-
-export { _relinkFromPredicted as $, IDENTITY_INSTANCE_MATCHER as A, BoundingBox as B, Centroid as C, DUPLICATE_MATCHER as D, Edge as E, FrameGroup as F, NAME_TRACK_MATCHER as G, IDENTITY_TRACK_MATCHER as H, Instance as I, AUTO_VIDEO_MATCHER as J, PATH_VIDEO_MATCHER as K, Labels as L, MergeError as M, Node as N, OVERLAP_SKELETON_MATCHER as O, PredictedInstance as P, BASENAME_VIDEO_MATCHER as Q, ROI as R, Skeleton as S, Track as T, UserROI as U, Video as V, IMAGE_DEDUP_VIDEO_MATCHER as W, SHAPE_VIDEO_MATCHER as X, setFsResolver as Y, type FsResolver as Z, type MergeStrategy as _, Symmetry as a, getCentroidSkeleton as a$, _annotationCentroidXy as a0, _findAnnotationMatches as a1, _findAnnotationLinkMatches as a2, _resolveMergedIsNegative as a3, _registerCentroidFactory as a4, _registerBboxFactory as a5, type Point as a6, type PredictedPoint as a7, type PointsArray as a8, type PredictedPointsArray as a9, Instance3D as aA, PredictedInstance3D as aB, LazyDataStore as aC, LazyFrameList as aD, _registerMaskFactory as aE, AnnotationType as aF, type Geometry as aG, type ROIOptions as aH, rasterizeGeometry as aI, encodeWkb as aJ, decodeWkb as aK, PredictedROI as aL, encodeRle as aM, decodeRle as aN, resizeNearest as aO, traceMaskContours as aP, groupRingsIntoPolygons as aQ, type SegmentationMaskOptions as aR, type UserSegmentationMaskOptions as aS, UserSegmentationMask as aT, PredictedSegmentationMask as aU, type BboxPadding as aV, type BboxFromInstanceOptions as aW, type BoundingBoxOptions as aX, UserBoundingBox as aY, PredictedBoundingBox as aZ, normalizeCentroidSource as a_, type PointColumns as aa, pointsEmpty as ab, predictedPointsEmpty as ac, clonePoint as ad, pointsFromArray as ae, predictedPointsFromArray as af, PointView as ag, pointsFromDict as ah, predictedPointsFromDict as ai, type NodeOrIndex as aj, EXISTS_TTL_MS as ak, type CropOptions as al, resolveCropRect as am, type VideoBackendErrorKind as an, type VideoBackendError as ao, SuggestionFrame as ap, rodriguesTransformation as aq, Camera as ar, CameraGroup as as, InstanceGroup as at, RecordingSession as au, injectSessionFrameResolver as av, cloneRecordingSession as aw, makeCameraFromDict as ax, Identity as ay, Embedding as az, SlpFormatError as b, CENTROID_SKELETON as b0, type CentroidOptions as b1, UserCentroid as b2, PredictedCentroid as b3, type LabelImageObjectInfo as b4, type LabelImageOptions as b5, UserLabelImage as b6, PredictedLabelImage as b7, normalizeLabelIds as b8, type VideoFrame as b9, type GetFrameOptions as ba, type VideoBackend as bb, type LabelsDict as bc, toDict as bd, fromDict as be, cropPoints as bf, uncropPoints as bg, type CropRect as bh, type FlatPoints as bi, type PointPairs as bj, cropFrame as bk, detectGrayscale as bl, grayscaleFrame as bm, type FrameLike as bn, type RawFrame as bo, type Fill as bp, type RangeSource as bq, SLP_FORMAT_ID_LIMIT as c, SLP_SUPPORTED_FEATURES as d, LabeledFrame as e, LabelsSet as f, LabelImage as g, SegmentationMask as h, SkeletonMatchMethod as i, InstanceMatchMethod as j, TrackMatchMethod as k, VideoMatchMethod as l, FrameStrategy as m, ErrorMode as n, SkeletonMatcher as o, InstanceMatcher as p, TrackMatcher as q, VideoMatcher as r, ConflictResolution as s, SkeletonMismatchError as t, MergeResult as u, MatchResult as v, MergeProgressBar as w, STRUCTURE_SKELETON_MATCHER as x, SUBSET_SKELETON_MATCHER as y, IOU_MATCHER as z };
+export { SUBSET_SKELETON_MATCHER as $, FrameStrategy as A, BoundingBox as B, Centroid as C, ErrorMode as D, Edge as E, FrameGroup as F, SkeletonMatcher as G, InstanceMatcher as H, Instance as I, TrackMatcher as J, VideoMatcher as K, LOSSLESS_FORMAT3_ASKS as L, type MetadataKindsByTable as M, Node as N, ConflictResolution as O, type PreviewMetadata as P, MergeError as Q, ROI as R, Skeleton as S, Track as T, UserROI as U, Video as V, SkeletonMismatchError as W, MergeResult as X, MatchResult as Y, MergeProgressBar as Z, STRUCTURE_SKELETON_MATCHER as _, type Format3Summary as a, LazyDataStore as a$, OVERLAP_SKELETON_MATCHER as a0, DUPLICATE_MATCHER as a1, IOU_MATCHER as a2, IDENTITY_INSTANCE_MATCHER as a3, NAME_TRACK_MATCHER as a4, IDENTITY_TRACK_MATCHER as a5, AUTO_VIDEO_MATCHER as a6, PATH_VIDEO_MATCHER as a7, BASENAME_VIDEO_MATCHER as a8, IMAGE_DEDUP_VIDEO_MATCHER as a9, type CropOptions as aA, resolveCropRect as aB, type VideoBackendErrorKind as aC, type VideoBackendError as aD, SuggestionFrame as aE, PREVIEW_FORMAT_VERSION as aF, DEFAULT_PREVIEW_MAX_SIZE as aG, DEFAULT_PREVIEW_QUALITY as aH, type PreviewFrameOptions as aI, PreviewFrame as aJ, type EncodePreviewOptions as aK, encodePreviewJpeg as aL, createPreviewFrameFromPixels as aM, createPreviewFrameFromVideoFrame as aN, rodriguesTransformation as aO, Camera as aP, CameraGroup as aQ, InstanceGroup as aR, RecordingSession as aS, injectSessionFrameResolver as aT, cloneRecordingSession as aU, makeCameraFromDict as aV, Identity as aW, Category as aX, Embedding as aY, Instance3D as aZ, PredictedInstance3D as a_, SHAPE_VIDEO_MATCHER as aa, setFsResolver as ab, type FsResolver as ac, type MergeStrategy as ad, _relinkFromPredicted as ae, _annotationCentroidXy as af, _findAnnotationMatches as ag, _findAnnotationLinkMatches as ah, _resolveMergedIsNegative as ai, _registerCentroidFactory as aj, _registerBboxFactory as ak, type Point as al, type PredictedPoint as am, type PointsArray as an, type PredictedPointsArray as ao, type PointColumns as ap, pointsEmpty as aq, predictedPointsEmpty as ar, clonePoint as as, pointsFromArray as at, predictedPointsFromArray as au, PointView as av, pointsFromDict as aw, predictedPointsFromDict as ax, type NodeOrIndex as ay, EXISTS_TTL_MS as az, Symmetry as b, LazyFrameList as b0, _registerMaskFactory as b1, AnnotationType as b2, type Geometry as b3, type ROIOptions as b4, rasterizeGeometry as b5, encodeWkb as b6, decodeWkb as b7, PredictedROI as b8, encodeRle as b9, type PixelDtype as bA, type PixelTypedArray as bB, type RawPixelFrame as bC, type GetRawFrameOptions as bD, type VideoBackend as bE, type LabelsDict as bF, toDict as bG, fromDict as bH, cropPoints as bI, uncropPoints as bJ, type CropRect as bK, type FlatPoints as bL, type PointPairs as bM, cropFrame as bN, detectGrayscale as bO, grayscaleFrame as bP, type FrameLike as bQ, type RawFrame as bR, type Fill as bS, type RangeSource as bT, type MetadataColumn as bU, type MetadataKind as bV, decodeRle as ba, resizeNearest as bb, traceMaskContours as bc, groupRingsIntoPolygons as bd, type SegmentationMaskOptions as be, type UserSegmentationMaskOptions as bf, UserSegmentationMask as bg, PredictedSegmentationMask as bh, type BboxPadding as bi, type BboxFromInstanceOptions as bj, type BoundingBoxOptions as bk, UserBoundingBox as bl, PredictedBoundingBox as bm, normalizeCentroidSource as bn, getCentroidSkeleton as bo, CENTROID_SKELETON as bp, type CentroidOptions as bq, UserCentroid as br, PredictedCentroid as bs, type LabelImageObjectInfo as bt, type LabelImageOptions as bu, UserLabelImage as bv, PredictedLabelImage as bw, normalizeLabelIds as bx, type VideoFrame as by, type GetFrameOptions as bz, SlpFormatError as c, SLP_FORMAT_ID_LIMIT as d, SLP_SUPPORTED_FEATURES as e, SlpFormat3ChoiceError as f, SlpViewOnlyError as g, SlpTableError as h, type Format3Access as i, type Format3Option as j, type SlpSourceFormat as k, Labels as l, LabeledFrame as m, LabelsSet as n, PredictedInstance as o, LabelImage as p, SegmentationMask as q, LEGACY_HIDDEN_MODES as r, type LegacyHidden as s, type LegacyPointsOptions as t, type RecordMetadata as u, type RecordMetadataValue as v, SkeletonMatchMethod as w, InstanceMatchMethod as x, TrackMatchMethod as y, VideoMatchMethod as z };

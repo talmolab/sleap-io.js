@@ -3,14 +3,15 @@ import {
   AnnotationType,
   AviVideoBackend,
   BASENAME_VIDEO_MATCHER,
-  BlobByteSource,
   BoundingBox,
   CACHE_WINDOW_BEHIND,
   CENTROID_SKELETON,
+  Category,
   Centroid,
   ConflictResolution,
   CropVideoBackend,
   DUPLICATE_MATCHER,
+  EMBED_IMAGE_FORMATS,
   EXISTS_TTL_MS,
   Embedding,
   ErrorMode,
@@ -20,12 +21,14 @@ import {
   IDENTITY_INSTANCE_MATCHER,
   IDENTITY_TRACK_MATCHER,
   IMAGE_DEDUP_VIDEO_MATCHER,
+  IMAGE_EXTENSIONS,
   IOU_MATCHER,
   Identity,
   ImageVideoBackend,
   InstanceContext,
   InstanceMatchMethod,
   InstanceMatcher,
+  LEGACY_HIDDEN_MODES,
   LabelImage,
   LabeledFrame,
   Labels,
@@ -68,15 +71,19 @@ import {
   StreamingH5File,
   StreamingH5Writer,
   StreamingHdf5VideoBackend,
+  StreamingIncompleteError,
   SuggestionFrame,
+  TIFF_EXTENSIONS,
+  TIFF_LAYOUTS,
+  TiffVideoBackend,
   TrackMatchMethod,
   TrackMatcher,
-  UnsupportedVideoFormatError,
   UserBoundingBox,
   UserCentroid,
   UserLabelImage,
   UserROI,
   UserSegmentationMask,
+  V3_DEFAULTS_ENV,
   Video,
   VideoMatchMethod,
   VideoMatcher,
@@ -102,6 +109,7 @@ import {
   buildSuggestionsJson,
   buildTracksJson,
   buildVideoSignatures,
+  checkEmbedImageFormat,
   checkInPlaceWritable,
   clampAlpha,
   collectTracks,
@@ -125,6 +133,8 @@ import {
   decodeYamlSkeleton,
   derivePrefixSwap,
   detectGrayscale,
+  detectRank3Format,
+  detectRank4Format,
   determineColorScheme,
   discoverConfig,
   drawCircle,
@@ -136,7 +146,6 @@ import {
   drawTrails,
   drawTriangle,
   editListStartTime,
-  encodePngPixels,
   encodeRle,
   encodeWkb,
   encodeYamlSkeleton,
@@ -152,6 +161,7 @@ import {
   getImageBytesReader,
   getMarkerFunction,
   getPalette,
+  getV3Defaults,
   grayscaleFrame,
   groupRingsIntoPolygons,
   isAnalysisH5File,
@@ -162,6 +172,7 @@ import {
   isNwbFile,
   isRangeSource,
   isStreamingSupported,
+  isTiffLayout,
   isTrainingConfig,
   isWebDemuxerConfigured,
   isWorkerDecodeAvailable,
@@ -174,6 +185,7 @@ import {
   loadSlpSet,
   loadVideo,
   looksLikeDlcConfig,
+  markSavedToSource,
   markViewed,
   nTrailPaletteColors,
   nativeH264DecodableSync,
@@ -181,7 +193,9 @@ import {
   nodeFileExists,
   normalizeCentroidSource,
   normalizeLabelIds,
+  onDiskColumnTableFromMeta,
   onDiskTableFromMeta,
+  onDiskTablesFromFile,
   openH5File,
   openH5Worker,
   openSlpWriter,
@@ -218,6 +232,7 @@ import {
   resolveCropRect,
   resolveFirstExisting,
   resolveProjectConfigPath,
+  resolveSlpVersion,
   resolveTrailNode,
   resolveVideoSource,
   rgbToCSS,
@@ -233,6 +248,7 @@ import {
   saveSlpStructureToBytes,
   saveSlpToBytes,
   selectFeedSamples,
+  selectImageFiles,
   serviceRangeBridge,
   serviceTruncateBridge,
   serviceWriteBridge,
@@ -241,8 +257,8 @@ import {
   setFsResolver,
   setImageBytesReader,
   setLabelImageFileReader,
-  setSeqFileByteSourceFactory,
   setSourceVideo,
+  setV3Defaults,
   shouldDecodeAhead,
   toDict,
   toNumpy,
@@ -255,40 +271,72 @@ import {
   writeGeoJSON,
   writeLabelTablesInPlace,
   writeSkeletonJson
-} from "./chunk-2ZNWLJT2.js";
+} from "./chunk-QVVBOX7G.js";
 import {
+  BlobByteSource,
   Camera,
   CameraGroup,
+  DEFAULT_PREVIEW_MAX_SIZE,
+  DEFAULT_PREVIEW_QUALITY,
   Edge,
   FrameGroup,
   Instance,
   Instance3D,
   InstanceGroup,
+  LOSSLESS_FORMAT3_ASKS,
+  MemoryByteSource,
   Node,
+  PREVIEW_FORMAT_VERSION,
   PointView,
   PredictedInstance,
   PredictedInstance3D,
+  PreviewFrame,
+  RangeByteSource,
   RecordingSession,
   SLP_FORMAT_ID_LIMIT,
   SLP_SUPPORTED_FEATURES,
   Skeleton,
+  SlpFormat3ChoiceError,
   SlpFormatError,
+  SlpTableError,
+  SlpViewOnlyError,
   Symmetry,
+  TiffFile,
+  TiffFormatError,
   Track,
+  UnsupportedTiffError,
+  UnsupportedVideoFormatError,
+  UrlByteSource,
   _registerBboxFactory,
   _registerCentroidFactory,
   clonePoint,
   cloneRecordingSession,
+  copySourceMark,
+  createFileByteSource,
+  createPreviewFrameFromPixels,
+  createPreviewFrameFromVideoFrame,
+  cropRawFrame,
+  encodePngPixels,
+  encodePreviewJpeg,
+  hasFileByteSourceFactory,
   injectSessionFrameResolver,
+  isTiffBytes,
   makeCameraFromDict,
+  openByteSource,
+  pixelMinMax,
   pointsEmpty,
   pointsFromArray,
   pointsFromDict,
   predictedPointsEmpty,
   predictedPointsFromArray,
   predictedPointsFromDict,
-  rodriguesTransformation
-} from "./chunk-Y4L5NRYY.js";
+  rawToRgba,
+  rodriguesTransformation,
+  selectRawChannel,
+  setFileByteSourceFactory,
+  setSourceAccess,
+  sourceMarkOf
+} from "./chunk-AI3CFAJN.js";
 import {
   DEFAULT_MAX_BYTES,
   checkDownloadHost,
@@ -431,16 +479,20 @@ var nodeFsResolver = {
 };
 setDefaultFsResolver(nodeFsResolver);
 
-// src/video/seq-node.ts
+// src/video/byte-source-node.ts
 import * as fs2 from "fs";
 var NodeFileByteSource = class {
   path;
   fd = null;
   fileSize = null;
+  closed = false;
   constructor(path5) {
     this.path = path5;
   }
   ensureOpen() {
+    if (this.closed) {
+      throw new Error(`Byte source for "${this.path}" is closed.`);
+    }
     if (this.fd === null) {
       this.fd = fs2.openSync(this.path, "r");
     }
@@ -453,20 +505,26 @@ var NodeFileByteSource = class {
     return this.fileSize;
   }
   async read(offset, length) {
-    if (length <= 0) return new Uint8Array(0);
+    if (this.closed) {
+      throw new Error(`Byte source for "${this.path}" is closed.`);
+    }
+    const end = Math.min(offset + length, await this.size());
+    if (end <= offset) return new Uint8Array(0);
+    const n = end - offset;
+    const buf = Buffer.alloc(n);
     const fd = this.ensureOpen();
-    const buf = Buffer.alloc(length);
-    const bytesRead = fs2.readSync(fd, buf, 0, length, offset);
+    const bytesRead = fs2.readSync(fd, buf, 0, n, offset);
     return new Uint8Array(buf.subarray(0, bytesRead));
   }
   close() {
+    this.closed = true;
     if (this.fd !== null) {
       fs2.closeSync(this.fd);
       this.fd = null;
     }
   }
 };
-setSeqFileByteSourceFactory((path5) => new NodeFileByteSource(path5));
+setFileByteSourceFactory((path5) => new NodeFileByteSource(path5));
 
 // src/io/label-images-node.ts
 import * as fs3 from "fs";
@@ -652,7 +710,7 @@ import * as fs6 from "fs";
 import * as path2 from "path";
 import YAML from "yaml";
 var READ_IMAGE_EXTENSIONS = [".jpg", ".jpeg", ".png", ".tiff", ".bmp"];
-var IMAGE_EXTENSIONS = [
+var IMAGE_EXTENSIONS2 = [
   ".jpg",
   ".jpeg",
   ".png",
@@ -1354,7 +1412,7 @@ function copyImageFileFrom(video, imagesDir, lfIdx) {
   const filename = Array.isArray(video.filename) ? video.filename[0] : video.filename;
   if (typeof filename !== "string" || filename.length === 0) return null;
   const ext = path2.extname(filename).toLowerCase();
-  if (!IMAGE_EXTENSIONS.includes(ext)) return null;
+  if (!IMAGE_EXTENSIONS2.includes(ext)) return null;
   if (!fs6.existsSync(filename)) return null;
   const shape = probeImageSize(filename);
   if (shape === null) return null;
@@ -3432,11 +3490,15 @@ export {
   CLOUD_SCHEMES,
   Camera,
   CameraGroup,
+  Category,
   Centroid,
   ConflictResolution,
   CropVideoBackend,
   DEFAULT_MAX_BYTES,
+  DEFAULT_PREVIEW_MAX_SIZE,
+  DEFAULT_PREVIEW_QUALITY,
   DUPLICATE_MATCHER,
+  EMBED_IMAGE_FORMATS,
   EXISTS_TTL_MS,
   Edge,
   Embedding,
@@ -3449,6 +3511,7 @@ export {
   IDENTITY_INSTANCE_MATCHER,
   IDENTITY_TRACK_MATCHER,
   IMAGE_DEDUP_VIDEO_MATCHER,
+  IMAGE_EXTENSIONS,
   IOU_MATCHER,
   Identity,
   ImageVideoBackend,
@@ -3462,6 +3525,8 @@ export {
   JABS_DEFAULT_KEYPOINT_NAMES,
   JABS_DEFAULT_SKELETON,
   JABS_DEFAULT_SYMMETRY_INDICES,
+  LEGACY_HIDDEN_MODES,
+  LOSSLESS_FORMAT3_ASKS,
   LabelImage,
   LabeledFrame,
   Labels,
@@ -3473,6 +3538,7 @@ export {
   MP4_DECODE_WORKER_CODE,
   MatchResult,
   MediaBunnyVideoBackend,
+  MemoryByteSource,
   MergeError,
   MergeProgressBar,
   MergeResult,
@@ -3483,6 +3549,7 @@ export {
   OVERLAP_SKELETON_MATCHER,
   PALETTES,
   PATH_VIDEO_MATCHER,
+  PREVIEW_FORMAT_VERSION,
   PointView,
   PredictedBoundingBox,
   PredictedCentroid,
@@ -3491,8 +3558,10 @@ export {
   PredictedLabelImage,
   PredictedROI,
   PredictedSegmentationMask,
+  PreviewFrame,
   RETRYABLE_STATUSES,
   ROI,
+  RangeByteSource,
   RecordingSession,
   RemoteIOError,
   RenderContext,
@@ -3511,24 +3580,36 @@ export {
   SkeletonMatchMethod,
   SkeletonMatcher,
   SkeletonMismatchError,
+  SlpFormat3ChoiceError,
   SlpFormatError,
   SlpPointSpanError,
   SlpStreamWriter,
+  SlpTableError,
+  SlpViewOnlyError,
   StreamingH5File,
   StreamingH5Writer,
   StreamingHdf5VideoBackend,
+  StreamingIncompleteError,
   SuggestionFrame,
   Symmetry,
+  TIFF_EXTENSIONS,
+  TIFF_LAYOUTS,
+  TiffFile,
+  TiffFormatError,
+  TiffVideoBackend,
   Track,
   TrackMatchMethod,
   TrackMatcher,
   URL_SCHEMES,
+  UnsupportedTiffError,
   UnsupportedVideoFormatError,
+  UrlByteSource,
   UserBoundingBox,
   UserCentroid,
   UserLabelImage,
   UserROI,
   UserSegmentationMask,
+  V3_DEFAULTS_ENV,
   Video,
   VideoMatchMethod,
   VideoMatcher,
@@ -3557,6 +3638,7 @@ export {
   buildTracksJson,
   buildVideoSignatures,
   checkDownloadHost,
+  checkEmbedImageFormat,
   checkFfmpeg,
   checkInPlaceWritable,
   classNamesFromConfig,
@@ -3568,15 +3650,20 @@ export {
   computeTrails,
   configureLibavDecoder,
   configureWebDemuxer,
+  copySourceMark,
   countHiddenLeadingSamples,
   createDataYaml,
   createDecodeWorker,
+  createFileByteSource,
+  createPreviewFrameFromPixels,
+  createPreviewFrameFromVideoFrame,
   createSkeletonFromCategory,
   createSkeletonFromConfig,
   createSplitsFromLabels,
   createVideoBackend,
   cropFrame,
   cropPoints,
+  cropRawFrame,
   decodeCocoRle,
   decodeCompressedRleCounts,
   decodeKeypoints,
@@ -3588,6 +3675,8 @@ export {
   derivePrefixSwap,
   detectGrayscale,
   detectLineFormat,
+  detectRank3Format,
+  detectRank4Format,
   determineColorScheme,
   discoverConfig2 as discoverConfig,
   dlcMergedOrder,
@@ -3604,6 +3693,7 @@ export {
   drawTriangle,
   editListStartTime,
   encodePng,
+  encodePreviewJpeg,
   encodeRle,
   encodeWkb,
   encodeYamlSkeleton,
@@ -3619,8 +3709,10 @@ export {
   getImageBytesReader,
   getMarkerFunction,
   getPalette,
+  getV3Defaults,
   grayscaleFrame,
   groupRingsIntoPolygons,
+  hasFileByteSourceFactory,
   headOrRangeProbe,
   identityHeaders,
   injectSessionFrameResolver,
@@ -3634,6 +3726,8 @@ export {
   isNwbFile,
   isRangeSource,
   isStreamingSupported,
+  isTiffBytes,
+  isTiffLayout,
   isTrackMateFile,
   isTrainingConfig,
   isUrl,
@@ -3659,6 +3753,7 @@ export {
   makeCameraFromDict,
   makeJabsDefaultSkeleton,
   makeSimpleSkeleton,
+  markSavedToSource,
   markViewed,
   nTrailPaletteColors,
   nativeH264DecodableSync,
@@ -3667,7 +3762,10 @@ export {
   normalizeCentroidSource,
   normalizeCoordinates,
   normalizeLabelIds,
+  onDiskColumnTableFromMeta,
   onDiskTableFromMeta,
+  onDiskTablesFromFile,
+  openByteSource,
   openGdrive,
   openH5Worker,
   openSlpWriter,
@@ -3681,6 +3779,7 @@ export {
   parsePath,
   parseRetryAfterMs,
   pickEvictionVictim,
+  pixelMinMax,
   planDecodeRange,
   planReadRegions,
   pointsEmpty,
@@ -3696,6 +3795,7 @@ export {
   probeImageSize,
   raiseRemote,
   rasterizeGeometry,
+  rawToRgba,
   readCoco,
   readCocoSet,
   readCsvScorer,
@@ -3726,6 +3826,7 @@ export {
   resolveCropRect,
   resolveFirstExisting,
   resolveProjectConfigPath,
+  resolveSlpVersion,
   resolveTrailNode,
   resolveUrl,
   resolveVideoSource,
@@ -3745,14 +3846,20 @@ export {
   saveSlpToBytes,
   saveUltralytics,
   selectFeedSamples,
+  selectImageFiles,
+  selectRawChannel,
   serviceRangeBridge,
   serviceTruncateBridge,
   serviceWriteBridge,
+  setFileByteSourceFactory,
   setFsResolver,
   setImageBytesReader,
   setLabelImageFileReader,
+  setSourceAccess,
   setSourceVideo,
+  setV3Defaults,
   shouldDecodeAhead,
+  sourceMarkOf,
   staticObjectToRoi,
   statusToMessage,
   stripCrossOriginHeaders,

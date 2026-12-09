@@ -1,5 +1,5 @@
-import { F as FrameGroup, S as Skeleton, T as Track } from './format-check-hF6EvQNJ.js';
-export { E as Edge, N as Node, c as SLP_FORMAT_ID_LIMIT, d as SLP_SUPPORTED_FEATURES, b as SlpFormatError, a as Symmetry } from './format-check-hF6EvQNJ.js';
+import { F as FrameGroup, S as Skeleton, T as Track, a as Format3Summary, P as PreviewMetadata } from './dictionary-WVWQb5HE.js';
+export { E as Edge, i as Format3Access, j as Format3Option, L as LOSSLESS_FORMAT3_ASKS, M as MetadataKindsByTable, N as Node, d as SLP_FORMAT_ID_LIMIT, e as SLP_SUPPORTED_FEATURES, f as SlpFormat3ChoiceError, c as SlpFormatError, k as SlpSourceFormat, h as SlpTableError, g as SlpViewOnlyError, b as Symmetry } from './dictionary-WVWQb5HE.js';
 
 /**
  * jsfive-based HDF5 file interface.
@@ -161,12 +161,45 @@ interface SlpMetadata {
     };
     /** Whether any video has embedded image data */
     hasEmbeddedImages: boolean;
+    /** Whether the file includes an optional `/preview` group */
+    hasPreview: boolean;
     /** Raw provenance data (SLEAP version, build info, etc.) */
     provenance?: Record<string, unknown>;
+    /**
+     * For a file in SLP format 3.0: what it holds that the 2.x layout cannot
+     * store. The full readers throw `SlpFormat3ChoiceError` with this same
+     * summary when given `format3: "ask"`, so an application can read it here
+     * first and ask the user.
+     * Absent for files before 3.0.
+     */
+    format3?: Format3Summary;
+    /**
+     * What the file holds that the streaming reader (`readSlpStreaming`) does
+     * not read, as paths: ROI, mask and label image tables (in any layout), and
+     * `identity/links`, `categories/links` or `embeddings` when they hold rows
+     * of detections other than instances. jsfive cannot read compound
+     * datasets, so the link tables of Python-written 2.x files are listed
+     * whenever present, even when they link instances only (which the streaming
+     * reader reads). Empty when that reader reads everything the others read.
+     *
+     * `format3` describes `readSlp`, `readSlpLazy` and `loadSlp`. A 3.0 file
+     * read with `readSlpStreaming` also drops these on an edit (its own summary
+     * lists them), and `loadSlp` reads such a 3.0 file with the in-memory
+     * reader in its default mode. A file before 3.0 is streamed by `loadSlp` in
+     * a browser, without these.
+     */
+    streamingUnreadTables: string[];
 }
 declare function loadSlpMetadata(source: JsfiveSource, options?: {
     filename?: string;
 }): Promise<SlpMetadata>;
+/**
+ * Extract embedded preview frames from an SLP file's optional `/preview` group
+ * using jsfive (pure JS, no WASM). Returns an empty array if absent.
+ */
+declare function loadSlpPreview(source: JsfiveSource, options?: {
+    filename?: string;
+}): Promise<PreviewMetadata[]>;
 /**
  * Validate that a buffer contains a valid SLP file.
  *
@@ -208,4 +241,4 @@ declare function validateSlpBuffer(source: JsfiveSource): boolean;
  */
 declare function isHdf5Buffer(source: JsfiveSource): boolean;
 
-export { type CameraMetadata, type JsfiveSource, type SessionMetadata, Skeleton, type SlpMetadata, type SuggestionMetadata, Track, type VideoMetadata, isHdf5Buffer, loadSlpMetadata, validateSlpBuffer };
+export { type CameraMetadata, Format3Summary, type JsfiveSource, PreviewMetadata, type SessionMetadata, Skeleton, type SlpMetadata, type SuggestionMetadata, Track, type VideoMetadata, isHdf5Buffer, loadSlpMetadata, loadSlpPreview, validateSlpBuffer };
