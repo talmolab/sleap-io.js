@@ -1444,10 +1444,9 @@ describe("analysis HDF5", () => {
 
 // Live cross-check: Python sleap-io reads the catalog this library writes. It
 // is skipped for a sleap-io without categories with metadata, and fails
-// instead when the requirement names the 0.10 line (the CI job "sleap-io 0.10
-// branch") but Python can't run or lacks them, so that job can't pass
-// silently.
-const LIVE_REQUIRED = /release\/0\.10|[=~<>]=?\s*0\.10/.test(
+// instead when the requirement names the 0.10 line (the CI job "sleap-io
+// main") but Python can't run or lacks them, so that job can't pass silently.
+const LIVE_REQUIRED = /@(?:main|release\/0\.10)\b|[=~<>]=?\s*0\.10/.test(
   SLEAP_IO_REQUIREMENT,
 );
 /**

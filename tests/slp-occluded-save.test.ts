@@ -682,7 +682,7 @@ describe("Labels.cleanLegacyPoints", () => {
 // Skipped while the sleap-io under test lacks the rule (the CI pins do until
 // sleap-io #628 is merged); in the 0.10 CI job a Python that can't run at all
 // fails the check instead of skipping it.
-const LIVE_REQUIRED = /release\/0\.10|[=~<>]=?\s*0\.10/.test(
+const LIVE_REQUIRED = /@(?:main|release\/0\.10)\b|[=~<>]=?\s*0\.10/.test(
   SLEAP_IO_REQUIREMENT,
 );
 /**

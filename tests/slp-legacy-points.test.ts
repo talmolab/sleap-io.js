@@ -610,9 +610,9 @@ describe("saving after a legacy load", () => {
 // Live cross-check with Python sleap-io, when the version under test has the
 // cleanup (`clean_legacy_points`, sleap-io 0.10). It is skipped for an older
 // sleap-io (the 0.9.5 CI job), and it fails rather than skips when the
-// requirement names the 0.10 line (the "sleap-io 0.10 branch" CI job) but
-// Python can't run or lacks the cleanup, so that job can't pass silently.
-const LIVE_REQUIRED = /release\/0\.10|[=~<>]=?\s*0\.10/.test(
+// requirement names the 0.10 line (the "sleap-io main" CI job) but Python
+// can't run or lacks the cleanup, so that job can't pass silently.
+const LIVE_REQUIRED = /@(?:main|release\/0\.10)\b|[=~<>]=?\s*0\.10/.test(
   SLEAP_IO_REQUIREMENT,
 );
 const PROBE = ((): { ran: boolean; has: boolean; error?: string } => {
