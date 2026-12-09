@@ -9,7 +9,12 @@
  * into presentation order.
  */
 
-import type { VideoBackend, VideoFrame, RangeSource } from "./backend.js";
+import type {
+  VideoBackend,
+  VideoCacheOptions,
+  VideoFrame,
+  RangeSource,
+} from "./backend.js";
 import {
   Input,
   UrlSource,
@@ -24,7 +29,12 @@ import {
   ensureNativeH264Probe,
   isLibavDecoderConfigured,
 } from "./libav-h264-decoder.js";
-import { closeBitmap, readAcrossClears } from "./frame-cache.js";
+import {
+  checkCacheOptions,
+  closeBitmap,
+  frameCount,
+  readAcrossClears,
+} from "./frame-cache.js";
 
 /** MIME types of MediaBunny's ISOBMFF formats (MP4, MOV), which have edit lists. */
 const ISOBMFF_MIME_TYPES = new Set(["video/mp4", "video/quicktime"]);
@@ -374,6 +384,22 @@ export class MediaBunnyVideoBackend implements VideoBackend {
     this.input = null;
     this._frameTimes = [];
     this.frameCount = 0;
+  }
+
+  /**
+   * Change `cacheSize` (see {@link VideoBackend.setCacheOptions}); other
+   * options are ignored. A smaller cache evicts its oldest frames at once.
+   */
+  setCacheOptions(options: VideoCacheOptions): void {
+    checkCacheOptions(options);
+    if (options.cacheSize === undefined) return;
+    this.cacheSize = frameCount(options.cacheSize);
+    if (this.cache.size > this.cacheSize) this.cacheEpoch += 1;
+    while (this.cache.size > this.cacheSize) {
+      const oldest = this.cache.keys().next().value as number;
+      closeBitmap(this.cache.get(oldest));
+      this.cache.delete(oldest);
+    }
   }
 
   private cacheFrame(frameIndex: number, bitmap: ImageBitmap): void {

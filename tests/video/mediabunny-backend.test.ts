@@ -176,4 +176,26 @@ describe("MediaBunnyVideoBackend", () => {
     expect(frame.closed).toBe(false);
     backend.close();
   });
+
+  it("setCacheOptions shrinks the cache at once (#311)", async () => {
+    const made: Array<{ closed: boolean; close(): void }> = [];
+    (globalThis as any).createImageBitmap = async () => {
+      const bitmap = {
+        closed: false,
+        close() {
+          this.closed = true;
+        },
+      };
+      made.push(bitmap);
+      return bitmap;
+    };
+    const { MediaBunnyVideoBackend } = await import(
+      "../../src/video/mediabunny-video.js"
+    );
+    const backend = await MediaBunnyVideoBackend.fromUrl("test.webm");
+    await backend.prefetch(0, 2);
+    backend.setCacheOptions({ cacheSize: 1 });
+    expect(made.map((b) => b.closed)).toEqual([true, true, false]);
+    backend.close();
+  });
 });

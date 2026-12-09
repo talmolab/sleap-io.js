@@ -35,6 +35,39 @@ export interface GetFrameOptions {
 }
 
 /**
+ * Cache and read-ahead sizes of the backends, under the names their
+ * constructors take. {@link VideoBackend.setCacheOptions} changes them on an
+ * open backend. Each backend uses the ones that apply to it and ignores the rest,
+ * so one object can carry an application's settings for every kind of video.
+ * Values must be finite and not negative; frame counts are rounded down.
+ */
+export interface VideoCacheOptions {
+  /**
+   * Decoded frames kept (`Mp4BoxVideoBackend`, `WorkerMp4BoxBackend`,
+   * `MediaBunnyVideoBackend`, `AviVideoBackend`; default 120).
+   */
+  cacheSize?: number;
+  /**
+   * Frames decoded past the requested one on a cache miss
+   * (`Mp4BoxVideoBackend`, `WorkerMp4BoxBackend`; default 60).
+   */
+  lookahead?: number;
+  /** Bytes of read (still encoded) images kept (`ImageVideoBackend`; 128 MB). */
+  bytesCacheBytes?: number;
+  /** Bytes of decoded frames kept (`ImageVideoBackend`; 64 MB). */
+  decodedCacheBytes?: number;
+  /**
+   * Frames read ahead in the direction of travel (`ImageVideoBackend`,
+   * default 8; `TiffVideoBackend`, default 1; 0 disables).
+   */
+  prefetchAhead?: number;
+  /** Frames read behind the direction of travel (`ImageVideoBackend`; 2). */
+  prefetchBehind?: number;
+  /** Bytes of decoded frames kept (`TiffVideoBackend`; 256 MB). */
+  cacheBytes?: number;
+}
+
+/**
  * Native sample type of a backend's pixels (see {@link VideoBackend.dtype}).
  * Backends that only produce 8-bit frames (every codec-based backend) report
  * `"uint8"` or leave `dtype` unset.
@@ -148,8 +181,8 @@ export interface VideoBackend {
    * return the cached object itself, so the caller must not close or modify
    * it. An `ImageBitmap` (the mp4, MediaBunny and AVI backends) stays open
    * until the caller's code next yields (an `await`, or returning to the event
-   * loop), unless the caller itself calls {@link clearCache} or {@link close}
-   * on this backend before then; after that, any call into the backend may
+   * loop), unless the caller itself calls {@link clearCache},
+   * {@link setCacheOptions} or {@link close} on this backend before then; after that, any call into the backend may
    * close it. Copy it (e.g. `drawImage` onto your own canvas) before your
    * next `await` if you need it longer. `ImageData` frames (image sequences,
    * TIFF) are never closed, only dropped from the cache.
@@ -260,5 +293,14 @@ export interface VideoBackend {
    * forward it to the backend they wrap.
    */
   clearCache?(): void;
+  /**
+   * Optional: change cache and read-ahead sizes of an open backend. The
+   * options that apply to this backend take effect at once (a smaller cache
+   * evicts down to its new size, least recently used first; frames returned
+   * earlier may be closed, see {@link getFrame}); the others, and options left
+   * out, are ignored. Throws a `RangeError` for a negative or non-finite size.
+   * Wrappers forward it to the backend they wrap.
+   */
+  setCacheOptions?(options: VideoCacheOptions): void;
   close(): void;
 }

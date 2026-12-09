@@ -253,4 +253,29 @@ describe("AviVideoBackend", () => {
       backend.close();
     });
   });
+
+  it("setCacheOptions shrinks the cache at once (#311)", async () => {
+    const made: Array<{ width: number; closed: boolean; close(): void }> = [];
+    (globalThis as any).createImageBitmap = async () => {
+      const bitmap = {
+        width: 384,
+        closed: false,
+        close() {
+          this.closed = true;
+        },
+      };
+      made.push(bitmap);
+      return bitmap;
+    };
+    const { AviVideoBackend } = await loadBackend();
+    const backend = await AviVideoBackend.fromBlob(new Blob(["x"]), "clip.avi");
+    await backend.getFrame(0); // caches 0..8
+    expect(made.length).toBe(9);
+    backend.setCacheOptions({ cacheSize: 2 });
+    expect(made.filter((b) => !b.closed)).toHaveLength(2);
+    expect(() => backend.setCacheOptions({ cacheSize: -2 })).toThrow(
+      RangeError,
+    );
+    backend.close();
+  });
 });

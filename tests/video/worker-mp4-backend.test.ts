@@ -516,3 +516,49 @@ describe("WorkerMp4BoxBackend clearCache (#311)", () => {
     expect(fake.lastOfType("abort")).toMatchObject({ reqId: aheadReq });
   });
 });
+
+describe("WorkerMp4BoxBackend setCacheOptions (#311)", () => {
+  it("shrinking evicts speculative frames before viewed ones, at once", async () => {
+    const { fake, backend } = await makeReadyBackend();
+    const gp = backend.getFrame(50);
+    await tick();
+    const reqId = fake.lastOfType("decode")?.reqId as number;
+    const bitmaps = new Map<number, ImageBitmap>();
+    for (let f = 40; f <= 60; f += 1) {
+      bitmaps.set(f, fakeBitmap(`f${f}`));
+      fake.emit({ type: "bitmap", reqId, frame: f, bitmap: bitmaps.get(f) });
+    }
+    fake.emit({ type: "decodeDone", reqId, aborted: false });
+    await gp; // frame 50 is now viewed
+    backend.setCacheOptions({ cacheSize: 4 });
+    const cache = (backend as unknown as { cache: Map<number, unknown> }).cache;
+    expect(cache.size).toBe(4);
+    expect(cache.has(50)).toBe(true);
+    const closed = [...bitmaps.values()].filter(
+      (b) => (b as unknown as FakeBitmap).closed,
+    );
+    expect(closed).toHaveLength(17);
+  });
+
+  it("new cacheSize and lookahead apply to the next decode", async () => {
+    const { fake, backend } = await makeReadyBackend();
+    backend.setCacheOptions({ cacheSize: 8, lookahead: 5 });
+    backend.getFrame(50);
+    await tick();
+    expect(fake.lastOfType("decode")).toMatchObject({
+      start: 30,
+      end: 55,
+      cacheEnd: 55,
+    });
+  });
+
+  it("rejects a negative or non-finite size", async () => {
+    const { backend } = await makeReadyBackend();
+    expect(() => backend.setCacheOptions({ cacheSize: -1 })).toThrow(
+      RangeError,
+    );
+    expect(() => backend.setCacheOptions({ lookahead: Number.NaN })).toThrow(
+      RangeError,
+    );
+  });
+});

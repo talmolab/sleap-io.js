@@ -3,6 +3,7 @@ import {
   type VideoFrame,
   type GetFrameOptions,
   type RangeSource,
+  type VideoCacheOptions,
   isRangeSource,
 } from "./backend.js";
 import {
@@ -17,9 +18,15 @@ import {
   computeCacheWindow,
   markViewed,
   pickEvictionVictim,
+  trimViewed,
   viewedFrameCapacity,
 } from "./mp4-decode-core.js";
-import { closeBitmap, readAcrossClears } from "./frame-cache.js";
+import {
+  checkCacheOptions,
+  closeBitmap,
+  frameCount,
+  readAcrossClears,
+} from "./frame-cache.js";
 
 // Environment/capability probes, evaluated at call time rather than captured in
 // module-level consts. A module-level capture is frozen at first import, which
@@ -390,6 +397,29 @@ export class Mp4BoxVideoBackend implements VideoBackend {
     });
     this.cache.clear();
     this.viewed.clear();
+  }
+
+  /**
+   * Change `cacheSize` and/or `lookahead` (see
+   * {@link VideoBackend.setCacheOptions}); other options are ignored. A
+   * smaller cache evicts at once, speculative frames before viewed ones, as
+   * a full cache does.
+   */
+  setCacheOptions(options: VideoCacheOptions): void {
+    checkCacheOptions(options);
+    if (options.lookahead !== undefined) {
+      this.lookahead = frameCount(options.lookahead);
+    }
+    if (options.cacheSize !== undefined) {
+      this.cacheSize = frameCount(options.cacheSize);
+      if (this.cache.size > this.cacheSize) this.cacheEpoch += 1;
+      while (this.cache.size > this.cacheSize) {
+        const victim = pickEvictionVictim(this.cache.keys(), this.viewed);
+        if (victim === undefined) break;
+        this.dropFrame(victim);
+      }
+      trimViewed(this.viewed, viewedFrameCapacity(this.cacheSize));
+    }
   }
 
   close(): void {
@@ -826,12 +856,15 @@ export class Mp4BoxVideoBackend implements VideoBackend {
       // Evict the oldest speculative frame first; frames a caller was shown
       // are evicted only when nothing else is left (issue #242).
       const victim = pickEvictionVictim(this.cache.keys(), this.viewed);
-      if (victim !== undefined) {
-        this.cache.get(victim)?.close();
-        this.cache.delete(victim);
-        this.viewed.delete(victim);
-      }
+      if (victim !== undefined) this.dropFrame(victim);
     }
     this.cache.set(frameIndex, bitmap);
+  }
+
+  /** Close and forget one cached frame. */
+  private dropFrame(frameIndex: number): void {
+    closeBitmap(this.cache.get(frameIndex));
+    this.cache.delete(frameIndex);
+    this.viewed.delete(frameIndex);
   }
 }

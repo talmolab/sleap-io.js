@@ -25,9 +25,11 @@ import type {
   RangeSource,
   RawPixelFrame,
   VideoBackend,
+  VideoCacheOptions,
   VideoFrame,
 } from "./backend.js";
 import { type ByteSource, openByteSource } from "./byte-source.js";
+import { checkCacheOptions, frameCount } from "./frame-cache.js";
 import { LruCache } from "./lru-cache.js";
 import {
   type DisplayRange,
@@ -92,6 +94,12 @@ export interface TiffVideoOptions {
 export type TiffSource = string | File | Blob | RangeSource | ByteSource;
 
 const DEFAULT_CACHE_BYTES = 256 * 1024 * 1024;
+/**
+ * A whole HWT/CHWT stack decoded at once is kept when it fits in the larger
+ * of the cache budget and 512 MB.
+ */
+const fullArrayBudget = (cacheBytes: number) =>
+  Math.max(cacheBytes, 512 * 1024 * 1024);
 const RGBA_CACHE_BYTES = 64 * 1024 * 1024;
 /** Leading frames searched for a readable one to base the display range on. */
 const AUTO_RANGE_FRAMES = 16;
@@ -146,6 +154,8 @@ export class TiffVideoBackend implements VideoBackend {
   private rgbaCache: LruCache<number, ImageData>;
   private inflight = new Map<number, Promise<RawPixelFrame | null>>();
   private fullArray: Promise<PixelTypedArray | null> | null = null;
+  /** Bytes of {@link fullArray} once it has been decoded and kept, else 0. */
+  private fullArrayBytes = 0;
   private fullArrayBudget: number;
   private explicitRange: DisplayRange | null;
   private autoRange: DisplayRange | null = null;
@@ -196,7 +206,7 @@ export class TiffVideoBackend implements VideoBackend {
       Math.min(RGBA_CACHE_BYTES, budget),
       (f) => f.data.byteLength,
     );
-    this.fullArrayBudget = Math.max(budget, 512 * 1024 * 1024);
+    this.fullArrayBudget = fullArrayBudget(budget);
     this.explicitRange = init.options.displayRange
       ? [...init.options.displayRange]
       : null;
@@ -602,7 +612,34 @@ export class TiffVideoBackend implements VideoBackend {
     this.prefetchGen++;
     this.rawCache.clear();
     this.rgbaCache.clear();
+    this.dropFullArray();
+  }
+
+  /**
+   * Change `cacheBytes` and/or `prefetchAhead` (see
+   * {@link VideoBackend.setCacheOptions}); other options are ignored. A
+   * smaller budget evicts the least recently used frames at once (and a kept
+   * whole-stack array that no longer fits); `prefetchAhead` applies from the
+   * next `getFrame`.
+   */
+  setCacheOptions(options: VideoCacheOptions): void {
+    checkCacheOptions(options);
+    if (options.prefetchAhead !== undefined) {
+      this.prefetchAhead = frameCount(options.prefetchAhead);
+    }
+    if (options.cacheBytes !== undefined) {
+      const budget = options.cacheBytes;
+      this.rawCache.setMaxBytes(budget);
+      this.rgbaCache.setMaxBytes(Math.min(RGBA_CACHE_BYTES, budget));
+      this.fullArrayBudget = fullArrayBudget(budget);
+      if (this.fullArrayBytes > this.fullArrayBudget) this.dropFullArray();
+    }
+  }
+
+  /** Forget the kept whole-stack array (a decode in flight keeps running). */
+  private dropFullArray(): void {
     this.fullArray = null;
+    this.fullArrayBytes = 0;
   }
 
   /**
@@ -800,14 +837,12 @@ export class TiffVideoBackend implements VideoBackend {
     // Only forget this decode: a clearCache() may have started another.
     p.then(
       (arr) => {
-        if (
-          this.fullArray === p &&
-          (!arr || arr.byteLength > this.fullArrayBudget)
-        )
-          this.fullArray = null;
+        if (this.fullArray !== p) return;
+        if (!arr || arr.byteLength > this.fullArrayBudget) this.dropFullArray();
+        else this.fullArrayBytes = arr.byteLength;
       },
       () => {
-        if (this.fullArray === p) this.fullArray = null;
+        if (this.fullArray === p) this.dropFullArray();
       },
     );
     return p;

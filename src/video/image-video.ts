@@ -23,8 +23,10 @@ import type {
   PixelDtype,
   RawPixelFrame,
   VideoBackend,
+  VideoCacheOptions,
   VideoFrame,
 } from "./backend.js";
+import { checkCacheOptions, frameCount } from "./frame-cache.js";
 import { decodeEncoded } from "./image-decode.js";
 import { getImageBytesReader, type ImageBytesReader } from "./image-source.js";
 import { LruCache } from "./lru-cache.js";
@@ -561,6 +563,28 @@ export class ImageVideoBackend implements VideoBackend {
     this.prefetchGen++;
     this.bytesCache.clear();
     this.decodedCache.clear();
+  }
+
+  /**
+   * Change `bytesCacheBytes`, `decodedCacheBytes`, `prefetchAhead` and/or
+   * `prefetchBehind` (see {@link VideoBackend.setCacheOptions}); other
+   * options are ignored. A smaller tier evicts its least recently used
+   * entries at once; read-ahead sizes apply from the next `getFrame`.
+   */
+  setCacheOptions(options: VideoCacheOptions): void {
+    checkCacheOptions(options);
+    if (options.bytesCacheBytes !== undefined) {
+      this.bytesCache.setMaxBytes(options.bytesCacheBytes);
+    }
+    if (options.decodedCacheBytes !== undefined) {
+      this.decodedCache.setMaxBytes(options.decodedCacheBytes);
+    }
+    if (options.prefetchAhead !== undefined) {
+      this.prefetchAhead = frameCount(options.prefetchAhead);
+    }
+    if (options.prefetchBehind !== undefined) {
+      this.prefetchBehind = frameCount(options.prefetchBehind);
+    }
   }
 
   close(): void {

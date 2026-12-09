@@ -30,8 +30,18 @@
  */
 
 import { WebDemuxer, AVSeekFlag } from "web-demuxer";
-import type { RangeSource, VideoBackend, VideoFrame } from "./backend.js";
-import { closeBitmap, readAcrossClears } from "./frame-cache.js";
+import type {
+  RangeSource,
+  VideoBackend,
+  VideoCacheOptions,
+  VideoFrame,
+} from "./backend.js";
+import {
+  checkCacheOptions,
+  closeBitmap,
+  frameCount,
+  readAcrossClears,
+} from "./frame-cache.js";
 
 // ── Configuration seam (set by the app) ──────────────────────────────────────
 
@@ -379,6 +389,22 @@ export class AviVideoBackend implements VideoBackend {
     this.demuxer = null;
     this.decoderConfig = null;
     this.frameCount = 0;
+  }
+
+  /**
+   * Change `cacheSize` (see {@link VideoBackend.setCacheOptions}); other
+   * options are ignored. A smaller cache evicts its oldest frames at once.
+   */
+  setCacheOptions(options: VideoCacheOptions): void {
+    checkCacheOptions(options);
+    if (options.cacheSize === undefined) return;
+    this.cacheSize = frameCount(options.cacheSize);
+    if (this.cache.size > this.cacheSize) this.cacheEpoch += 1;
+    while (this.cache.size > this.cacheSize) {
+      const oldest = this.cache.keys().next().value as number;
+      closeBitmap(this.cache.get(oldest));
+      this.cache.delete(oldest);
+    }
   }
 
   private cacheFrame(frameIndex: number, bitmap: ImageBitmap): void {

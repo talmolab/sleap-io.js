@@ -16,6 +16,7 @@
 
 import type {
   VideoBackend,
+  VideoCacheOptions,
   VideoFrame,
   GetFrameOptions,
   GetRawFrameOptions,
@@ -330,6 +331,14 @@ export class CropVideoBackend implements VideoBackend {
    */
   clearCache(): void {
     this.inner.clearCache?.();
+  }
+
+  /**
+   * Forward to the wrapped backend's `setCacheOptions` (a no-op when it has
+   * none).
+   */
+  setCacheOptions(options: VideoCacheOptions): void {
+    this.inner.setCacheOptions?.(options);
   }
 
   /**

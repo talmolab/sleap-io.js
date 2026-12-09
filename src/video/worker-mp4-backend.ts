@@ -14,7 +14,12 @@
  * @module
  */
 
-import type { VideoBackend, VideoFrame, GetFrameOptions } from "./backend.js";
+import type {
+  VideoBackend,
+  VideoCacheOptions,
+  VideoFrame,
+  GetFrameOptions,
+} from "./backend.js";
 import {
   type Mp4ParseResult,
   type Mp4Sample,
@@ -24,6 +29,7 @@ import {
   markViewed,
   nextUncached,
   pickEvictionVictim,
+  trimViewed,
   viewedFrameCapacity,
   shouldDecodeAhead,
 } from "./mp4-decode-core.js";
@@ -33,7 +39,12 @@ import {
   type WorkerOutMessage,
   createDecodeWorker,
 } from "./mp4box-decode-worker.js";
-import { closeBitmap, readAcrossClears } from "./frame-cache.js";
+import {
+  checkCacheOptions,
+  closeBitmap,
+  frameCount,
+  readAcrossClears,
+} from "./frame-cache.js";
 
 const DEFAULT_CACHE_SIZE = 120;
 const DEFAULT_LOOKAHEAD = 60;
@@ -463,20 +474,39 @@ export class WorkerMp4BoxBackend implements VideoBackend {
       // Evict the oldest speculative frame first; frames a caller was shown
       // are evicted only when nothing else is left (issue #242).
       const victim = pickEvictionVictim(this.cache.keys(), this.viewed);
-      if (victim !== undefined) {
-        const evicted = this.cache.get(victim);
-        if (evicted) {
-          try {
-            evicted.close();
-          } catch {
-            // ignore
-          }
-        }
-        this.cache.delete(victim);
-        this.viewed.delete(victim);
-      }
+      if (victim !== undefined) this.dropFrame(victim);
     }
     this.cache.set(frameIndex, bitmap);
+  }
+
+  /** Close and forget one cached frame. */
+  private dropFrame(frameIndex: number): void {
+    closeBitmap(this.cache.get(frameIndex));
+    this.cache.delete(frameIndex);
+    this.viewed.delete(frameIndex);
+  }
+
+  /**
+   * Change `cacheSize` and/or `lookahead` (see
+   * {@link VideoBackend.setCacheOptions}); other options are ignored. They
+   * apply to reads posted from now on; a smaller cache evicts at once,
+   * speculative frames before viewed ones, as a full cache does.
+   */
+  setCacheOptions(options: VideoCacheOptions): void {
+    checkCacheOptions(options);
+    if (options.lookahead !== undefined) {
+      this.lookahead = frameCount(options.lookahead);
+    }
+    if (options.cacheSize !== undefined) {
+      this.cacheSize = frameCount(options.cacheSize);
+      if (this.cache.size > this.cacheSize) this.cacheEpoch += 1;
+      while (this.cache.size > this.cacheSize) {
+        const victim = pickEvictionVictim(this.cache.keys(), this.viewed);
+        if (victim === undefined) break;
+        this.dropFrame(victim);
+      }
+      trimViewed(this.viewed, viewedFrameCapacity(this.cacheSize));
+    }
   }
 
   /**

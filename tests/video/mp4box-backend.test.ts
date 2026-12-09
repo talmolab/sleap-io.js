@@ -951,4 +951,57 @@ describe("Mp4BoxVideoBackend", () => {
       backend.close();
     });
   });
+
+  describe("setCacheOptions (#311)", () => {
+    it("shrinking the cache evicts at once and keeps viewed frames", async () => {
+      (globalThis as any).MP4Box = createMp4BoxMockWithSamples(
+        makeSamples(100),
+      );
+      const made: Array<{ closed: boolean; close(): void }> = [];
+      (globalThis as any).createImageBitmap = async () => {
+        const bitmap = {
+          closed: false,
+          close() {
+            this.closed = true;
+          },
+        };
+        made.push(bitmap);
+        return bitmap;
+      };
+      const { Mp4BoxVideoBackend } = await import(
+        "../../src/video/mp4box-video.js"
+      );
+      const backend = new Mp4BoxVideoBackend(new Blob([new Uint8Array(16)]));
+      const shown = await backend.getFrame(20);
+      const cache = (backend as any).cache as Map<number, unknown>;
+      expect(cache.size).toBeGreaterThan(10);
+
+      backend.setCacheOptions({ cacheSize: 3 });
+      expect(cache.size).toBe(3);
+      expect(cache.get(20)).toBe(shown);
+      expect(made.filter((b) => !b.closed)).toHaveLength(3);
+      backend.close();
+    });
+
+    it("a new lookahead applies to the next decode", async () => {
+      (globalThis as any).MP4Box = createMp4BoxMockWithSamples(
+        makeSamples(100),
+      );
+      const { Mp4BoxVideoBackend } = await import(
+        "../../src/video/mp4box-video.js"
+      );
+      const backend = new Mp4BoxVideoBackend(new Blob([new Uint8Array(16)]));
+      await backend.getFrameTimes();
+      const ranges: number[][] = [];
+      const orig = (backend as any).decodeRange.bind(backend);
+      (backend as any).decodeRange = async (...args: any[]) => {
+        ranges.push(args.slice(0, 3));
+        return orig(...args);
+      };
+      backend.setCacheOptions({ lookahead: 5 });
+      await backend.getFrame(20);
+      expect(ranges).toEqual([[15, 25, 20]]);
+      backend.close();
+    });
+  });
 });

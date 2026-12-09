@@ -2,7 +2,10 @@
 //
 // Helpers shared by the backends that cache decoded frames as `ImageBitmap`s
 // (mp4box, worker mp4, MediaBunny, AVI): what to do when their cache is
-// emptied from outside (`clearCache`) while a read is still running.
+// emptied from outside (`clearCache`) while a read is still running, and the
+// validation of the sizes `setCacheOptions` takes.
+
+import type { VideoCacheOptions } from "./backend.js";
 
 /**
  * How many times a read whose frame was closed by a cache clear decodes it
@@ -37,6 +40,38 @@ export async function readAcrossClears<T>(
     if (frame !== null && isCached(frame)) return frame;
     if (attempt >= MAX_REDECODES_AFTER_CLEAR || !mayRetry()) return null;
   }
+}
+
+/** Every key of {@link VideoCacheOptions}. */
+export const CACHE_OPTION_NAMES = [
+  "cacheSize",
+  "lookahead",
+  "bytesCacheBytes",
+  "decodedCacheBytes",
+  "prefetchAhead",
+  "prefetchBehind",
+  "cacheBytes",
+] as const satisfies ReadonlyArray<keyof VideoCacheOptions>;
+
+/**
+ * Throw a `RangeError` unless every size given in `options` is a finite number
+ * of at least 0 (see {@link VideoCacheOptions}).
+ */
+export function checkCacheOptions(options: VideoCacheOptions): void {
+  for (const name of CACHE_OPTION_NAMES) {
+    const value: unknown = options[name];
+    if (value === undefined) continue;
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+      throw new RangeError(
+        `${name} must be a finite number of at least 0, got ${String(value)}.`,
+      );
+    }
+  }
+}
+
+/** A frame count from a {@link VideoCacheOptions} value (rounded down). */
+export function frameCount(value: number): number {
+  return Math.floor(value);
 }
 
 /** Close an `ImageBitmap`, ignoring one that is already closed or detached. */

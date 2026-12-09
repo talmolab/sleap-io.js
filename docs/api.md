@@ -241,10 +241,29 @@ Backends keep decoded frames in a cache for as long as they are open:
   still resolves to its frame. `CropVideoBackend` and `GrayscaleVideoBackend`
   forward it to the backend they wrap. Backends without a frame cache
   (`.seq`, HDF5, `MediaVideoBackend`) don't have it.
+- `backend.setCacheOptions?.(options)` changes sizes on an open backend.
+  `options` is a `VideoCacheOptions`, with the names the constructors take:
+  `cacheSize` and `lookahead` (frames; mp4/MediaBunny/AVI, `lookahead` only
+  mp4), `bytesCacheBytes`, `decodedCacheBytes`, `prefetchAhead` and
+  `prefetchBehind` (`ImageVideoBackend`), `cacheBytes` and `prefetchAhead`
+  (`TiffVideoBackend`). Each backend applies the options that concern it and
+  ignores the others, so one settings object can be passed to every video. A
+  smaller cache evicts down to its new size at once, least recently used
+  first (for the mp4 backends, frames that were never returned before ones
+  that were); read-ahead sizes apply from the next read. A negative or
+  non-finite size throws a `RangeError` and changes nothing. The wrappers
+  forward it.
+
+  ```ts
+  // Apply changed preferences to every open video.
+  for (const video of labels.videos) {
+    video.backend?.setCacheOptions?.({ cacheSize: 60, lookahead: 30, cacheBytes: 128 << 20 });
+  }
+  ```
 - **Lifetime of a returned frame.** `getFrame` returns the cached object
   itself: don't close or modify it. An `ImageBitmap` stays open until your
-  code next yields (an `await`), unless you call `clearCache()` or `close()` on
-  that backend before then; after that any call into the backend may close
+  code next yields (an `await`), unless you call `clearCache()`,
+  `setCacheOptions()` or `close()` on that backend before then; after that any call into the backend may close
   it, so copy it (e.g. `drawImage` onto your own canvas) before your next
   `await` if you need it longer. `ImageData` frames (image sequences, TIFF)
   are never closed.

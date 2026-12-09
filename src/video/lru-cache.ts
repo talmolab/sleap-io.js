@@ -17,9 +17,35 @@ export class LruCache<K, V> {
    * @param sizeOf Byte size of a value. Must be deterministic for a given value.
    */
   constructor(
-    private readonly maxBytes: number,
+    private maxBytes: number,
     private readonly sizeOf: (value: V) => number,
   ) {}
+
+  /** The byte budget. */
+  get budget(): number {
+    return this.maxBytes;
+  }
+
+  /**
+   * Change the byte budget, evicting least-recently-used entries at once until
+   * the total fits. Unlike eviction on {@link set}, no entry is spared: one
+   * larger than the new budget is evicted too.
+   */
+  setMaxBytes(maxBytes: number): void {
+    this.maxBytes = maxBytes;
+    while (this.bytes > this.maxBytes && this.map.size > 0) this.evictOldest();
+  }
+
+  /** Evict the least-recently-used entry; returns its size (0 when empty). */
+  evictOldest(): number {
+    const oldest = this.map.keys().next();
+    if (oldest.done) return 0;
+    const entry = this.map.get(oldest.value);
+    if (!entry) return 0;
+    this.bytes -= entry.size;
+    this.map.delete(oldest.value);
+    return entry.size;
+  }
 
   get size(): number {
     return this.map.size;
