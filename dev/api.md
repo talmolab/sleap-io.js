@@ -85,6 +85,7 @@ const labels = await loadSlp("/data/session.slp", {
 - `options.h5.stream`: `"auto" | "range" | "download"` (browser URL streaming).
 - `options.h5.filenameHint`: helps name temporary files.
 - `options.lazy` (default `false`): use lazy loading for on-demand frame materialization.
+- `options.videoCache` (`VideoBackendCacheOptions`): frame-cache sizes and a shared `FrameCacheBudget` for the video backends `loadSlp` opens (see [Frame caches and memory](#frame-caches-and-memory)). The browser streaming reader opens only embedded videos, which keep no decoded-frame cache, so it applies to the main-thread reader (Node, `h5.stream: "download"`, or a browser without workers). `loadSlpSet` takes it too, sharing one budget across every file's videos.
 - `options.format3`: what a later save may do with an SLP format 3.0 file: `"keep"` (default) loads it editable and saves keep format 3.0; `"view"` marks it view-only, so every SLP writer refuses it; `"edit"` saves it in the 2.x layout, dropping what that layout cannot store; `"ask"` throws `SlpFormat3ChoiceError` with a summary of the file, for applications that ask the user first. Without the option, a file holding content this version does not read (the summary's `unreadTables`) throws as `"ask"` does. Ignored for files before 3.0; any other value throws a `TypeError`. See "Opening a format 3.0 file" in the usage guide.
 - `options.cleanLegacyPoints`: whether to clean up the points of a file older than SLP format 3.0, as Python sleap-io's `clean_legacy_points` (default `true`): hidden points get NaN coordinates and stay labelled (absent), and visible points without coordinates become hidden. `false` keeps the stored points as they are. Files in format 3.0 are never changed.
 - `options.legacyHidden`: how hidden points in a file older than 3.0 are read, as Python's `legacy_hidden`: `"absent"` (default) or `"unlabeled"` (not labelled). `"unlabeled"` with `cleanLegacyPoints: false` throws a `TypeError`, as does any other value of either option, before anything is read. The same two options are taken by `loadSlpSet`, `readSlp`, `readSlpLazy` and `readSlpStreaming`. See "Hidden points in files older than format 3.0" in the usage guide.
@@ -169,6 +170,7 @@ const video = await loadVideo(fileInput.files[0]);
 - `options.tiffFormat`: TIFF frame layout to use instead of detecting it.
 - `options.fileOrder`: frame order of a `File[]` image sequence: `"name"` (default) sorts by file name in plain character order, as Python sleap-io does, so labels made there on the same folder match (`img1`, `img10`, `img2`); `"natural"` compares numbers as numbers (`img1`, `img2`, `img10`); `"given"` keeps the order of the list. Files without an image extension and hidden files are left out, unless no file has one, when the list is used as given.
 - `options.shape`, `options.fps`, `options.displayRange`, `options.grayscale`, `options.headers`: forwarded to the backend (see `CreateVideoBackendOptions`).
+- `options.cacheSize`, `lookahead`, `bytesCacheBytes`, `decodedCacheBytes`, `prefetchAhead`, `prefetchBehind`, `cacheBytes`, `cacheBudget` (`VideoBackendCacheOptions`): frame-cache sizes and a shared `FrameCacheBudget`, forwarded to the backend; each backend takes the ones that apply to it (see [Frame caches and memory](#frame-caches-and-memory)). `createVideoBackend` takes the same options; a negative or non-finite size rejects with a `RangeError`.
 
 ## Video Backends
 
@@ -224,6 +226,86 @@ const back = view.toSourceCoords(local); // add (x1, y1)
   `[x,y]` pairs or a flat interleaved buffer.
 - Standalone primitives: `cropPoints`, `uncropPoints`, `cropFrame`, and the
   `CropVideoBackend` class are all exported (browser-safe).
+
+### Frame caches and memory
+
+Backends keep decoded frames in a cache for as long as they are open:
+`Mp4BoxVideoBackend`, `WorkerMp4BoxBackend`, `MediaBunnyVideoBackend` and
+`AviVideoBackend` up to `cacheSize` frames (default 120) as `ImageBitmap`s,
+`ImageVideoBackend` up to `bytesCacheBytes` (128 MB) of read bytes plus
+`decodedCacheBytes` (64 MB) of decoded frames, and `TiffVideoBackend` up to
+`cacheBytes` (256 MB).
+
+- `backend.clearCache?.()` frees a backend's decoded frames (closing its
+  `ImageBitmap`s) without closing it: the parsed index, decoder setup and byte
+  source stay, so the next `getFrame` decodes again. Use it for a video that is
+  not being viewed. Read-ahead in flight is cancelled; a `getFrame` in flight
+  still resolves to its frame. `CropVideoBackend` and `GrayscaleVideoBackend`
+  forward it to the backend they wrap. Backends without a frame cache
+  (`.seq`, HDF5, `MediaVideoBackend`) don't have it.
+- `backend.setCacheOptions?.(options)` changes sizes on an open backend.
+  `options` is a `VideoCacheOptions`, with the names the constructors take:
+  `cacheSize` and `lookahead` (frames; mp4/MediaBunny/AVI, `lookahead` only
+  mp4), `bytesCacheBytes`, `decodedCacheBytes`, `prefetchAhead` and
+  `prefetchBehind` (`ImageVideoBackend`), `cacheBytes` and `prefetchAhead`
+  (`TiffVideoBackend`). Each backend applies the options that concern it and
+  ignores the others, so one settings object can be passed to every video. A
+  smaller cache evicts down to its new size at once, least recently used
+  first (for the mp4 backends, frames that were never returned before ones
+  that were); read-ahead sizes apply from the next read. A negative or
+  non-finite size throws a `RangeError` and changes nothing. The wrappers
+  forward it.
+
+  ```ts
+  // Apply changed preferences to every open video.
+  for (const video of labels.videos) {
+    video.backend?.setCacheOptions?.({ cacheSize: 60, lookahead: 30, cacheBytes: 128 << 20 });
+  }
+  ```
+- `FrameCacheBudget` bounds the total across videos. Pass one instance as
+  `cacheBudget` to every backend (constructor option of all six backends
+  above, `WorkerMp4BoxBackend` included). Each backend still evicts within its
+  own size. When a backend's cache grows and the members' total is over
+  `maxBytes`, the budget evicts from the *other* members, least recently used
+  video first (a video is used when `getFrame` or `decodeAhead` is called on
+  it), until the total fits. Nothing is closed or reopened: an evicted video
+  just decodes again when it is next read.
+
+  ```ts
+  const cacheBudget = new FrameCacheBudget(1024 ** 3); // 1 GiB for all videos
+  const a = new Mp4BoxVideoBackend(fileA, { cacheBudget });
+  const b = await TiffVideoBackend.create(fileB, { cacheBudget });
+  cacheBudget.totalBytes; // bytes held by a and b together
+  cacheBudget.setMaxBytes(512 * 1024 ** 2); // evicts at once if over
+  ```
+
+  The video being read is never evicted by the budget (a decode would lose
+  the frame it is decoding); it is bounded by its own size. Nor is each
+  video's most recently returned frame. So the total can exceed `maxBytes`
+  by the part of the active video's own cache above the budget, plus one
+  frame per other video; keep per-video sizes below the budget for a tight
+  bound. Bytes counted: 4 per pixel for an `ImageBitmap`, the buffer size of
+  `ImageData`, decoded TIFF pixels and read image bytes. `close()` and
+  `clearCache()` give a video's bytes back. Members: `maxBytes`,
+  `totalBytes`, `memberCount`, `setMaxBytes(n)`.
+
+  The budget holds its videos weakly, so it never keeps a backend alive. A
+  backend you drop without `close()` stays a member, and its frames stay
+  evictable, until it is garbage collected; then its remaining bytes are
+  given back and `memberCount` no longer counts it. `close()` is still the
+  prompt way to leave.
+- `createVideoBackend`, `loadVideo` and `loadSlp` (`options.videoCache`)
+  forward all of the above (`VideoBackendCacheOptions`: the
+  `VideoCacheOptions` sizes plus `cacheBudget`) to the backends they build.
+- **Lifetime of a returned frame.** `getFrame` returns the cached object
+  itself: don't close or modify it. An `ImageBitmap` stays open until your
+  code next yields (an `await`), unless you call `clearCache()`,
+  `setCacheOptions()` or `close()` on that backend before then (a shared
+  budget never closes a video's most recently returned frame); after that
+  any call into the backend, or another video's read under a shared budget,
+  may close it, so copy it (e.g. `drawImage` onto your own canvas) before your next
+  `await` if you need it longer. `ImageData` frames (image sequences, TIFF)
+  are never closed.
 
 ### `Mp4BoxVideoBackend`
 Browser-only backend for `.mp4` with WebCodecs + mp4box. Supports range requests when the server honors `Range` and falls back to full download.

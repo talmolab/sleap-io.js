@@ -16,6 +16,8 @@ import {
   Embedding,
   ErrorMode,
   ExportCancelled,
+  FrameCacheBudget,
+  FrameCacheShare,
   FrameStrategy,
   GrayscaleVideoBackend,
   IDENTITY_INSTANCE_MATCHER,
@@ -263,6 +265,7 @@ import {
   toDict,
   toNumpy,
   traceMaskContours,
+  trimViewed,
   uncropPoints,
   videoPathCandidates,
   videoSetsStemMap,
@@ -271,7 +274,7 @@ import {
   writeGeoJSON,
   writeLabelTablesInPlace,
   writeSkeletonJson
-} from "./chunk-QVVBOX7G.js";
+} from "./chunk-EMKV6H74.js";
 import {
   BlobByteSource,
   Camera,
@@ -3504,6 +3507,8 @@ export {
   Embedding,
   ErrorMode,
   ExportCancelled,
+  FrameCacheBudget,
+  FrameCacheShare,
   FrameGroup,
   FrameStrategy,
   GDRIVE_HOSTS,
@@ -3869,6 +3874,7 @@ export {
   toNumpy,
   toPNG,
   traceMaskContours,
+  trimViewed,
   uncropPoints,
   urlFromConfirmation,
   videoPathCandidates,

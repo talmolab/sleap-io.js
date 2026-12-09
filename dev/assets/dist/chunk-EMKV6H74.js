@@ -4742,6 +4742,21 @@ var CropVideoBackend = class _CropVideoBackend {
     return uncropPoints(points, this.crop);
   }
   /**
+   * Forward to the wrapped backend's `clearCache` (a no-op when it has
+   * none). An inner shared by several crops (`shareDecode`) is cleared for
+   * all of them.
+   */
+  clearCache() {
+    this.inner.clearCache?.();
+  }
+  /**
+   * Forward to the wrapped backend's `setCacheOptions` (a no-op when it has
+   * none).
+   */
+  setCacheOptions(options) {
+    this.inner.setCacheOptions?.(options);
+  }
+  /**
    * Release this wrapper's handle and the inner's, if owned.
    *
    * Cascades to `inner.close()` only when {@link ownsInner} (a shared-decode
@@ -4951,6 +4966,20 @@ var GrayscaleVideoBackend = class _GrayscaleVideoBackend {
       this.inner.embeddedChannelOrder
     );
     return detectGrayscale(readable);
+  }
+  /**
+   * Forward to the wrapped backend's `clearCache` (a no-op when it has
+   * none).
+   */
+  clearCache() {
+    this.inner.clearCache?.();
+  }
+  /**
+   * Forward to the wrapped backend's `setCacheOptions` (a no-op when it has
+   * none).
+   */
+  setCacheOptions(options) {
+    this.inner.setCacheOptions?.(options);
   }
   /** Release this wrapper's handle by releasing the inner's (always cascades). */
   close() {
@@ -6273,6 +6302,183 @@ function concatBytes(parts) {
   return out;
 }
 
+// src/video/frame-cache-budget.ts
+var FrameCacheBudget = class {
+  max;
+  total = 0;
+  clock = 0;
+  enforcing = false;
+  /** Every live member's state; holds no member strongly. */
+  states = /* @__PURE__ */ new Set();
+  byMember = /* @__PURE__ */ new WeakMap();
+  registry = typeof FinalizationRegistry === "function" ? new FinalizationRegistry((state) => this.forget(state)) : null;
+  /** @param maxBytes Total bytes the members may hold (finite, at least 0). */
+  constructor(maxBytes) {
+    this.max = checkBudget(maxBytes);
+  }
+  /** The budget in bytes. */
+  get maxBytes() {
+    return this.max;
+  }
+  /** Bytes currently held by all members together. */
+  get totalBytes() {
+    this.sweep();
+    return this.total;
+  }
+  /**
+   * Number of backends sharing this budget: joined, not closed and not
+   * garbage collected.
+   */
+  get memberCount() {
+    this.sweep();
+    return this.states.size;
+  }
+  /**
+   * Change the budget. A smaller one evicts at once, least recently used
+   * video first (still sparing each video's most recently returned frame).
+   */
+  setMaxBytes(maxBytes) {
+    this.max = checkBudget(maxBytes);
+    this.enforce(null);
+  }
+  /**
+   * Add a backend. Called by the backends' constructors; the returned share
+   * is how the backend reports what it holds.
+   */
+  join(member) {
+    const old = this.byMember.get(member);
+    if (old) this.forget(old);
+    const state = { ref: weakRef(member), bytes: 0, lastUsed: 0 };
+    this.states.add(state);
+    this.byMember.set(member, state);
+    this.registry?.register(member, state, state);
+    return new FrameCacheShare(this, member);
+  }
+  /** @internal */
+  _add(member, bytes) {
+    const state = this.byMember.get(member);
+    if (!state || bytes <= 0) return;
+    state.bytes += bytes;
+    this.total += bytes;
+    this.enforce(member);
+  }
+  /** @internal */
+  _remove(member, bytes) {
+    const state = this.byMember.get(member);
+    if (!state || bytes <= 0) return;
+    const removed = Math.min(bytes, state.bytes);
+    state.bytes -= removed;
+    this.total -= removed;
+  }
+  /** @internal */
+  _touch(member) {
+    const state = this.byMember.get(member);
+    if (state) state.lastUsed = ++this.clock;
+  }
+  /** @internal */
+  _leave(member) {
+    const state = this.byMember.get(member);
+    if (!state) return;
+    this.byMember.delete(member);
+    this.forget(state);
+  }
+  /** @internal */
+  _bytesOf(member) {
+    return this.byMember.get(member)?.bytes ?? 0;
+  }
+  /**
+   * Drop a member's state and give back its bytes: on leave, and when the
+   * member was garbage collected (the finalization registry calls this).
+   */
+  forget(state) {
+    if (!this.states.delete(state)) return;
+    this.total -= state.bytes;
+    state.bytes = 0;
+    this.registry?.unregister(state);
+  }
+  /** Forget members already collected whose finalizer has not run yet. */
+  sweep() {
+    for (const state of this.states) {
+      if (state.ref.deref() === void 0) this.forget(state);
+    }
+  }
+  /**
+   * While over budget, ask members other than `adding`, least recently used
+   * first, to evict the excess.
+   */
+  enforce(adding) {
+    if (this.enforcing || this.total <= this.max) return;
+    this.enforcing = true;
+    try {
+      this.sweep();
+      const order = [...this.states].filter((state) => state.bytes > 0 && state.ref.deref() !== adding).sort((a, b) => a.lastUsed - b.lastUsed);
+      for (const state of order) {
+        if (this.total <= this.max) break;
+        state.ref.deref()?.evictForBudget(this.total - this.max);
+      }
+    } finally {
+      this.enforcing = false;
+    }
+  }
+};
+var FrameCacheShare = class {
+  constructor(budget, member) {
+    this.budget = budget;
+    this.member = member;
+  }
+  left = false;
+  /** Bytes this backend holds, as reported. */
+  get bytes() {
+    return this.left ? 0 : this.budget._bytesOf(this.member);
+  }
+  /** Report `bytes` newly cached (may evict other members' frames). */
+  add(bytes) {
+    if (!this.left) this.budget._add(this.member, bytes);
+  }
+  /** Report `bytes` no longer cached. */
+  remove(bytes) {
+    if (!this.left) this.budget._remove(this.member, bytes);
+  }
+  /** Mark this backend as the most recently used. */
+  touch() {
+    if (!this.left) this.budget._touch(this.member);
+  }
+  /** Leave the budget (on close), giving back everything still counted. */
+  leave() {
+    if (this.left) return;
+    this.left = true;
+    this.budget._leave(this.member);
+  }
+};
+async function leaveOnFailure(share, run) {
+  try {
+    return await run;
+  } catch (err) {
+    share?.leave();
+    throw err;
+  }
+}
+function weakRef(member) {
+  return typeof WeakRef === "function" ? new WeakRef(member) : { deref: () => member };
+}
+function checkBudget(maxBytes) {
+  if (typeof maxBytes !== "number" || !Number.isFinite(maxBytes) || maxBytes < 0) {
+    throw new RangeError(
+      `FrameCacheBudget maxBytes must be a finite number of at least 0, got ${String(maxBytes)}.`
+    );
+  }
+  return maxBytes;
+}
+function reportTo(share) {
+  return (delta) => {
+    if (delta > 0) share()?.add(delta);
+    else share()?.remove(-delta);
+  };
+}
+function bitmapBytes(bitmap, width = 0, height = 0) {
+  return (bitmap.width || width) * (bitmap.height || height) * 4;
+}
+
 // src/video/mediabunny-video.ts
 import {
   Input,
@@ -6283,6 +6489,52 @@ import {
   EncodedPacketSink,
   ALL_FORMATS
 } from "mediabunny";
+
+// src/video/frame-cache.ts
+var MAX_REDECODES_AFTER_CLEAR = 2;
+async function readAcrossClears(read, epoch, isCached, mayRetry) {
+  for (let attempt = 0; ; attempt += 1) {
+    const before = epoch();
+    const frame = await read();
+    if (epoch() === before) return frame;
+    if (frame !== null && isCached(frame)) return frame;
+    if (attempt >= MAX_REDECODES_AFTER_CLEAR || !mayRetry()) return null;
+  }
+}
+var CACHE_OPTION_NAMES = [
+  "cacheSize",
+  "lookahead",
+  "bytesCacheBytes",
+  "decodedCacheBytes",
+  "prefetchAhead",
+  "prefetchBehind",
+  "cacheBytes"
+];
+function checkCacheOptions(options) {
+  for (const name of CACHE_OPTION_NAMES) {
+    const value = options[name];
+    if (value === void 0) continue;
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+      throw new RangeError(
+        `${name} must be a finite number of at least 0, got ${String(value)}.`
+      );
+    }
+  }
+}
+function frameCount(value) {
+  return Math.floor(value);
+}
+function* evictableKeys(keys, spared) {
+  for (const key of keys) if (key !== spared) yield key;
+}
+function closeBitmap(bitmap) {
+  try {
+    bitmap?.close();
+  } catch {
+  }
+}
+
+// src/video/mediabunny-video.ts
 var ISOBMFF_MIME_TYPES = /* @__PURE__ */ new Set(["video/mp4", "video/quicktime"]);
 async function isIsobmff(input) {
   try {
@@ -6305,9 +6557,18 @@ var MediaBunnyVideoBackend = class _MediaBunnyVideoBackend {
   cacheSize;
   frameCount = 0;
   decodingPromise = null;
+  /** Bumped by {@link clearCache}; lets a read notice its frame was closed. */
+  cacheEpoch = 0;
+  /** This backend's part of a shared {@link FrameCacheBudget}, if any. */
+  share;
+  /** Index of the frame {@link getFrame} returned last. */
+  lastReturned = null;
   constructor(filename, options = {}) {
     this.filename = filename;
     this.cacheSize = options.cacheSize ?? 120;
+    this.share = options.cacheBudget?.join({
+      evictForBudget: (bytes) => this.evictForBudget(bytes)
+    }) ?? null;
   }
   static async fromUrl(url, options) {
     const backend = new _MediaBunnyVideoBackend(url, options);
@@ -6316,7 +6577,7 @@ var MediaBunnyVideoBackend = class _MediaBunnyVideoBackend {
       source: new UrlSource(url, requestInit ? { requestInit } : void 0),
       formats: ALL_FORMATS
     });
-    await backend.initialize();
+    await leaveOnFailure(backend.share, backend.initialize());
     return backend;
   }
   static async fromBlob(blob, filename, options) {
@@ -6325,7 +6586,7 @@ var MediaBunnyVideoBackend = class _MediaBunnyVideoBackend {
       source: new BlobSource(blob),
       formats: ALL_FORMATS
     });
-    await backend.initialize();
+    await leaveOnFailure(backend.share, backend.initialize());
     return backend;
   }
   /**
@@ -6347,7 +6608,7 @@ var MediaBunnyVideoBackend = class _MediaBunnyVideoBackend {
       }),
       formats: ALL_FORMATS
     });
-    await backend.initialize();
+    await leaveOnFailure(backend.share, backend.initialize());
     return backend;
   }
   async initialize() {
@@ -6405,16 +6666,26 @@ var MediaBunnyVideoBackend = class _MediaBunnyVideoBackend {
     if (frameIndex < 0 || frameIndex >= this.frameCount) {
       return null;
     }
+    this.share?.touch();
+    return readAcrossClears(
+      () => this.readFrame(frameIndex),
+      () => this.cacheEpoch,
+      (frame) => this.cache.get(frameIndex) === frame,
+      () => this.sink !== null
+    );
+  }
+  /** One attempt of {@link getFrame}. */
+  async readFrame(frameIndex) {
     const cached = this.cache.get(frameIndex);
     if (cached) {
       this.cache.delete(frameIndex);
       this.cache.set(frameIndex, cached);
-      return cached;
+      return this.returned(frameIndex, cached);
     }
     if (this.decodingPromise) {
       await this.decodingPromise;
       if (this.cache.has(frameIndex)) {
-        return this.cache.get(frameIndex) ?? null;
+        return this.returned(frameIndex, this.cache.get(frameIndex) ?? null);
       }
     }
     return this.decodeSingleFrame(frameIndex);
@@ -6429,8 +6700,7 @@ var MediaBunnyVideoBackend = class _MediaBunnyVideoBackend {
     const videoFrame = sample.toVideoFrame();
     const bitmap = await createImageBitmap(videoFrame);
     videoFrame.close();
-    this.cacheFrame(frameIndex, bitmap);
-    return bitmap;
+    return this.returned(frameIndex, this.cacheFrame(frameIndex, bitmap));
   }
   async prefetch(startIndex, endIndex) {
     startIndex = Math.max(0, startIndex);
@@ -6506,26 +6776,91 @@ var MediaBunnyVideoBackend = class _MediaBunnyVideoBackend {
   get numFrames() {
     return this.frameCount;
   }
+  /**
+   * Close and drop every cached frame, keeping the demuxer, the sample sink
+   * and the frame time index (see {@link VideoBackend.clearCache}). Frames a
+   * {@link prefetch} in flight still decodes are cached as usual.
+   */
+  clearCache() {
+    this.cacheEpoch += 1;
+    for (const index of [...this.cache.keys()]) this.dropFrame(index);
+    this.lastReturned = null;
+  }
   close() {
     this.cache.forEach((bitmap) => {
       bitmap.close();
     });
     this.cache.clear();
+    this.share?.leave();
     this.sink = null;
     this.input = null;
     this._frameTimes = [];
     this.frameCount = 0;
   }
+  /**
+   * Change `cacheSize` (see {@link VideoBackend.setCacheOptions}); other
+   * options are ignored. A smaller cache evicts its oldest frames at once.
+   */
+  setCacheOptions(options) {
+    checkCacheOptions(options);
+    if (options.cacheSize === void 0) return;
+    this.cacheSize = frameCount(options.cacheSize);
+    if (this.cache.size > this.cacheSize) this.cacheEpoch += 1;
+    while (this.cache.size > this.cacheSize) {
+      this.dropFrame(this.cache.keys().next().value);
+    }
+  }
+  /** Close and forget one cached frame; returns the bytes it held. */
+  dropFrame(frameIndex) {
+    const bitmap = this.cache.get(frameIndex);
+    if (!bitmap) return 0;
+    const bytes = this.frameBytes(bitmap);
+    this.share?.remove(bytes);
+    closeBitmap(bitmap);
+    this.cache.delete(frameIndex);
+    return bytes;
+  }
+  /** Decoded size of a cached frame (read it before closing the bitmap). */
+  frameBytes(bitmap) {
+    return bitmapBytes(bitmap, this.shape?.[2], this.shape?.[1]);
+  }
+  /** Record `frameIndex` as the frame returned last (see evictForBudget). */
+  returned(frameIndex, frame) {
+    if (frame) this.lastReturned = frameIndex;
+    return frame;
+  }
+  /**
+   * Evict for the shared budget, oldest frames first, sparing the frame
+   * returned last.
+   */
+  evictForBudget(bytes) {
+    let freed = 0;
+    while (freed < bytes) {
+      const victim = evictableKeys(this.cache.keys(), this.lastReturned).next();
+      if (victim.done) break;
+      freed += this.dropFrame(victim.value);
+    }
+    if (freed > 0) this.cacheEpoch += 1;
+    return freed;
+  }
+  /**
+   * Cache a decoded frame and return the cached one: when the frame is
+   * already cached (decoded twice by concurrent reads), the copy already
+   * there stays (a caller may hold it) and the new one is closed.
+   */
   cacheFrame(frameIndex, bitmap) {
+    const existing = this.cache.get(frameIndex);
+    if (existing) {
+      if (existing !== bitmap) closeBitmap(bitmap);
+      return existing;
+    }
     if (this.cache.size >= this.cacheSize) {
       const oldestKey = this.cache.keys().next().value;
-      if (oldestKey !== void 0) {
-        const evicted = this.cache.get(oldestKey);
-        evicted?.close();
-        this.cache.delete(oldestKey);
-      }
+      if (oldestKey !== void 0) this.dropFrame(oldestKey);
     }
     this.cache.set(frameIndex, bitmap);
+    this.share?.add(this.frameBytes(bitmap));
+    return bitmap;
   }
 };
 
@@ -6557,8 +6892,8 @@ function fromNumpy(data, options) {
   return labels;
 }
 function labelsFromNumpy(data, options) {
-  const frameCount = data.length;
-  if (!frameCount || data[0].length === void 0) {
+  const frameCount2 = data.length;
+  if (!frameCount2 || data[0].length === void 0) {
     throw new Error("Input array must have 4 dimensions.");
   }
   const trackCount = data[0].length;
@@ -6570,7 +6905,7 @@ function labelsFromNumpy(data, options) {
   const tracks = trackNames.map((name) => new Track(name));
   const labeledFrames = [];
   const startFrame = options.firstFrame ?? 0;
-  for (let frameIdx = 0; frameIdx < frameCount; frameIdx += 1) {
+  for (let frameIdx = 0; frameIdx < frameCount2; frameIdx += 1) {
     const instances = [];
     for (let trackIdx = 0; trackIdx < trackCount; trackIdx += 1) {
       const points = data[frameIdx][trackIdx];
@@ -10168,8 +10503,8 @@ var MediaVideoBackend = class {
     if (!this.video || !this.ctx || !this.canvas) return null;
     await this.ready;
     const duration = this.video.duration;
-    const frameCount = Math.floor(duration * (this.video?.playbackRate || 1) * 30) || 1;
-    const fps = duration ? frameCount / duration : 30;
+    const frameCount2 = Math.floor(duration * (this.video?.playbackRate || 1) * 30) || 1;
+    const fps = duration ? frameCount2 / duration : 30;
     const targetTime = frameIndex / fps;
     await seekVideo(this.video, targetTime);
     this.ctx.drawImage(this.video, 0, 0, this.canvas.width, this.canvas.height);
@@ -10489,6 +10824,9 @@ function computeCacheWindow(start, end, target, cacheSize) {
 function markViewed(viewed, frame, capacity) {
   viewed.delete(frame);
   if (capacity > 0) viewed.add(frame);
+  trimViewed(viewed, capacity);
+}
+function trimViewed(viewed, capacity) {
   while (viewed.size > capacity) {
     const oldest = viewed.values().next();
     if (oldest.done) break;
@@ -10664,6 +11002,12 @@ var Mp4BoxVideoBackend = class {
   aheadScheduled;
   /** Extra HTTP headers (e.g. Authorization) applied to every byte fetch. */
   headers;
+  /** Bumped by {@link clearCache}; lets a read notice its frame was closed. */
+  cacheEpoch = 0;
+  /** This backend's part of a shared {@link FrameCacheBudget}, if any. */
+  share;
+  /** `samples` index of the frame {@link getFrame} returned last. */
+  lastReturned = null;
   constructor(source, options) {
     if (!hasWebCodecs()) {
       throw new Error("Mp4BoxVideoBackend requires WebCodecs support.");
@@ -10700,6 +11044,9 @@ var Mp4BoxVideoBackend = class {
       this.fileSize = source.size;
       this.supportsRangeRequests = false;
     }
+    this.share = options?.cacheBudget?.join({
+      evictForBudget: (bytes) => this.evictForBudget(bytes)
+    }) ?? null;
     this.ready = this.init();
   }
   async getFrame(frameIndex, opts) {
@@ -10707,6 +11054,17 @@ var Mp4BoxVideoBackend = class {
     if (frameIndex < 0) return null;
     frameIndex += this.hiddenLeadingFrames;
     if (frameIndex < 0 || frameIndex >= this.samples.length) return null;
+    this.share?.touch();
+    const index = frameIndex;
+    return readAcrossClears(
+      () => this.readFrame(index, opts),
+      () => this.cacheEpoch,
+      (frame) => this.cache.get(index) === frame,
+      () => !opts?.signal?.aborted && (opts?.pinned === true || this.latestRequestedFrame === index)
+    );
+  }
+  /** One attempt of {@link getFrame}, for a `samples` index. */
+  async readFrame(frameIndex, opts) {
     if (this.cache.has(frameIndex)) {
       return this.takeFromCache(frameIndex, opts);
     }
@@ -10735,6 +11093,7 @@ var Mp4BoxVideoBackend = class {
     if (!bitmap) return null;
     this.cache.delete(frameIndex);
     this.cache.set(frameIndex, bitmap);
+    this.lastReturned = frameIndex;
     if (!opts?.pinned) {
       markViewed(this.viewed, frameIndex, viewedFrameCapacity(this.cacheSize));
     }
@@ -10754,6 +11113,7 @@ var Mp4BoxVideoBackend = class {
     if (!this.samples.length) return;
     fromFrame = Math.max(0, fromFrame) + this.hiddenLeadingFrames;
     if (opts?.signal?.aborted) return;
+    this.share?.touch();
     if (this.aheadScheduled) return;
     const probe = fromFrame + DECODE_AHEAD_MARGIN;
     if (probe >= this.samples.length) return;
@@ -10823,6 +11183,42 @@ var Mp4BoxVideoBackend = class {
     );
     return Math.max(0, this.findKeyframeBefore(clamped) - hidden);
   }
+  /**
+   * Close and drop every cached frame, keeping the parsed sample table, the
+   * decoder config and the byte source (see {@link VideoBackend.clearCache}).
+   * Decode-ahead in flight is cancelled; a demand decode in flight caches the
+   * frames it still produces, and its {@link getFrame} decodes its frame again
+   * if this closed it.
+   */
+  clearCache() {
+    this.aheadAbort?.abort();
+    this.cacheEpoch += 1;
+    for (const index of [...this.cache.keys()]) this.dropFrame(index);
+    this.viewed.clear();
+    this.lastReturned = null;
+  }
+  /**
+   * Change `cacheSize` and/or `lookahead` (see
+   * {@link VideoBackend.setCacheOptions}); other options are ignored. A
+   * smaller cache evicts at once, speculative frames before viewed ones, as
+   * a full cache does.
+   */
+  setCacheOptions(options) {
+    checkCacheOptions(options);
+    if (options.lookahead !== void 0) {
+      this.lookahead = frameCount(options.lookahead);
+    }
+    if (options.cacheSize !== void 0) {
+      this.cacheSize = frameCount(options.cacheSize);
+      if (this.cache.size > this.cacheSize) this.cacheEpoch += 1;
+      while (this.cache.size > this.cacheSize) {
+        const victim = pickEvictionVictim(this.cache.keys(), this.viewed);
+        if (victim === void 0) break;
+        this.dropFrame(victim);
+      }
+      trimViewed(this.viewed, viewedFrameCapacity(this.cacheSize));
+    }
+  }
   close() {
     if (this.decoder) {
       try {
@@ -10836,6 +11232,7 @@ var Mp4BoxVideoBackend = class {
     });
     this.cache.clear();
     this.viewed.clear();
+    this.share?.leave();
     this.fileBlob = null;
     this.rangeSource = null;
   }
@@ -10899,10 +11296,10 @@ var Mp4BoxVideoBackend = class {
     this.extractSamples();
     const duration = this.videoTrack.duration / this.videoTrack.timescale;
     this.fps = duration ? this.samples.length / duration : void 0;
-    const frameCount = this.samples.length - this.hiddenLeadingFrames;
+    const frameCount2 = this.samples.length - this.hiddenLeadingFrames;
     const height = this.videoTrack.video.height;
     const width = this.videoTrack.video.width;
-    this.shape = [frameCount, height, width, 3];
+    this.shape = [frameCount2, height, width, 3];
   }
   async openSource() {
     const response = await fetchRetrying(this.filename, {
@@ -11157,17 +11554,49 @@ var Mp4BoxVideoBackend = class {
   addToCache(frameIndex, bitmap) {
     const existing = this.cache.get(frameIndex);
     if (existing) {
-      if (existing !== bitmap) existing.close();
+      if (existing !== bitmap) {
+        this.share?.remove(this.frameBytes(existing));
+        existing.close();
+      }
       this.cache.delete(frameIndex);
     } else if (this.cache.size >= this.cacheSize) {
       const victim = pickEvictionVictim(this.cache.keys(), this.viewed);
-      if (victim !== void 0) {
-        this.cache.get(victim)?.close();
-        this.cache.delete(victim);
-        this.viewed.delete(victim);
-      }
+      if (victim !== void 0) this.dropFrame(victim);
     }
     this.cache.set(frameIndex, bitmap);
+    if (existing !== bitmap) this.share?.add(this.frameBytes(bitmap));
+  }
+  /** Close and forget one cached frame; returns the bytes it held. */
+  dropFrame(frameIndex) {
+    const bitmap = this.cache.get(frameIndex);
+    if (!bitmap) return 0;
+    const bytes = this.frameBytes(bitmap);
+    this.share?.remove(bytes);
+    closeBitmap(bitmap);
+    this.cache.delete(frameIndex);
+    this.viewed.delete(frameIndex);
+    return bytes;
+  }
+  /** Decoded size of a cached frame (read it before closing the bitmap). */
+  frameBytes(bitmap) {
+    return bitmapBytes(bitmap, this.shape?.[2], this.shape?.[1]);
+  }
+  /**
+   * Evict for the shared budget, in the order a full cache evicts (frames
+   * never returned first, oldest first), sparing the frame returned last.
+   */
+  evictForBudget(bytes) {
+    let freed = 0;
+    while (freed < bytes) {
+      const victim = pickEvictionVictim(
+        evictableKeys(this.cache.keys(), this.lastReturned),
+        this.viewed
+      );
+      if (victim === void 0) break;
+      freed += this.dropFrame(victim);
+    }
+    if (freed > 0) this.cacheEpoch += 1;
+    return freed;
   }
 };
 
@@ -11481,6 +11910,14 @@ var WorkerMp4BoxBackend = class _WorkerMp4BoxBackend {
   aheadReqId;
   aheadInFlight;
   closed;
+  /** Bumped by {@link clearCache}; lets a read notice its frame was closed. */
+  cacheEpoch = 0;
+  /** `samples` index of the newest non-pinned read that missed the cache. */
+  latestDemand = null;
+  /** This backend's part of a shared {@link FrameCacheBudget}, if any. */
+  share;
+  /** `samples` index of the frame {@link getFrame} returned last. */
+  lastReturned = null;
   /** Resolves once the worker reports `ready`; rejects on `unsupported`. */
   ready;
   resolveReady;
@@ -11503,6 +11940,9 @@ var WorkerMp4BoxBackend = class _WorkerMp4BoxBackend {
     this.aheadReqId = null;
     this.aheadInFlight = false;
     this.closed = false;
+    this.share = params.cacheBudget?.join({
+      evictForBudget: (bytes) => this.evictForBudget(bytes)
+    }) ?? null;
     this.ready = new Promise((resolve, reject) => {
       this.resolveReady = resolve;
       this.rejectReady = reject;
@@ -11584,6 +12024,17 @@ var WorkerMp4BoxBackend = class _WorkerMp4BoxBackend {
     }
   }
   async getFrame(frameIndex, opts) {
+    const index = frameIndex + this.hiddenLeadingFrames;
+    this.share?.touch();
+    return readAcrossClears(
+      () => this.readFrame(frameIndex, opts),
+      () => this.cacheEpoch,
+      (frame) => this.cache.get(index) === frame,
+      () => !this.closed && !opts?.signal?.aborted && (opts?.pinned === true || this.latestDemand === index)
+    );
+  }
+  /** One attempt of {@link getFrame} (public frame index). */
+  async readFrame(frameIndex, opts) {
     await this.ready;
     if (frameIndex < 0) return null;
     frameIndex += this.hiddenLeadingFrames;
@@ -11591,6 +12042,7 @@ var WorkerMp4BoxBackend = class _WorkerMp4BoxBackend {
     if (this.cache.has(frameIndex)) {
       return this.noteReturned(frameIndex, this.cache.get(frameIndex), opts);
     }
+    if (!opts?.pinned) this.latestDemand = frameIndex;
     if (this.aheadInFlight && this.aheadReqId != null) {
       this.worker.postMessage({ type: "abort", reqId: this.aheadReqId });
     }
@@ -11668,6 +12120,7 @@ var WorkerMp4BoxBackend = class _WorkerMp4BoxBackend {
     if (cached === frame) {
       this.cache.delete(frameIndex);
       this.cache.set(frameIndex, cached);
+      this.lastReturned = frameIndex;
       if (!opts?.pinned) {
         markViewed(
           this.viewed,
@@ -11682,6 +12135,7 @@ var WorkerMp4BoxBackend = class _WorkerMp4BoxBackend {
     if (this.closed || !this.samplesLength) return;
     fromFrame = Math.max(0, fromFrame) + this.hiddenLeadingFrames;
     if (opts?.signal?.aborted) return;
+    this.share?.touch();
     if (this.aheadInFlight) return;
     const has = (i) => this.cache.has(i);
     if (!shouldDecodeAhead(
@@ -11738,27 +12192,88 @@ var WorkerMp4BoxBackend = class _WorkerMp4BoxBackend {
   addToCache(frameIndex, bitmap) {
     const existing = this.cache.get(frameIndex);
     if (existing && existing !== bitmap) {
-      try {
-        existing.close();
-      } catch {
-      }
+      this.share?.remove(this.frameBytes(existing));
+      closeBitmap(existing);
       this.cache.delete(frameIndex);
     }
     if (!this.cache.has(frameIndex) && this.cache.size >= this.cacheSize) {
       const victim = pickEvictionVictim(this.cache.keys(), this.viewed);
-      if (victim !== void 0) {
-        const evicted = this.cache.get(victim);
-        if (evicted) {
-          try {
-            evicted.close();
-          } catch {
-          }
-        }
-        this.cache.delete(victim);
-        this.viewed.delete(victim);
-      }
+      if (victim !== void 0) this.dropFrame(victim);
     }
+    const added = existing !== bitmap;
     this.cache.set(frameIndex, bitmap);
+    if (added) this.share?.add(this.frameBytes(bitmap));
+  }
+  /** Close and forget one cached frame; returns the bytes it held. */
+  dropFrame(frameIndex) {
+    const bitmap = this.cache.get(frameIndex);
+    if (!bitmap) return 0;
+    const bytes = this.frameBytes(bitmap);
+    this.share?.remove(bytes);
+    closeBitmap(bitmap);
+    this.cache.delete(frameIndex);
+    this.viewed.delete(frameIndex);
+    return bytes;
+  }
+  /** Decoded size of a cached frame (read it before closing the bitmap). */
+  frameBytes(bitmap) {
+    return bitmapBytes(bitmap, this.shape?.[2], this.shape?.[1]);
+  }
+  /**
+   * Evict for the shared budget, in the order a full cache evicts (frames
+   * never returned first, oldest first), sparing the frame returned last.
+   */
+  evictForBudget(bytes) {
+    let freed = 0;
+    while (freed < bytes) {
+      const victim = pickEvictionVictim(
+        evictableKeys(this.cache.keys(), this.lastReturned),
+        this.viewed
+      );
+      if (victim === void 0) break;
+      freed += this.dropFrame(victim);
+    }
+    if (freed > 0) this.cacheEpoch += 1;
+    return freed;
+  }
+  /**
+   * Change `cacheSize` and/or `lookahead` (see
+   * {@link VideoBackend.setCacheOptions}); other options are ignored. They
+   * apply to reads posted from now on; a smaller cache evicts at once,
+   * speculative frames before viewed ones, as a full cache does.
+   */
+  setCacheOptions(options) {
+    checkCacheOptions(options);
+    if (options.lookahead !== void 0) {
+      this.lookahead = frameCount(options.lookahead);
+    }
+    if (options.cacheSize !== void 0) {
+      this.cacheSize = frameCount(options.cacheSize);
+      if (this.cache.size > this.cacheSize) this.cacheEpoch += 1;
+      while (this.cache.size > this.cacheSize) {
+        const victim = pickEvictionVictim(this.cache.keys(), this.viewed);
+        if (victim === void 0) break;
+        this.dropFrame(victim);
+      }
+      trimViewed(this.viewed, viewedFrameCapacity(this.cacheSize));
+    }
+  }
+  /**
+   * Close and drop every cached frame; the worker keeps its decoder and byte
+   * source (see {@link VideoBackend.clearCache}). Decode-ahead in flight is
+   * aborted. Bitmaps the worker still sends for reads in flight are cached
+   * as usual, and a pending {@link getFrame} whose frame this closed reads it
+   * again.
+   */
+  clearCache() {
+    if (this.closed) return;
+    if (this.aheadInFlight && this.aheadReqId != null) {
+      this.worker.postMessage({ type: "abort", reqId: this.aheadReqId });
+    }
+    this.cacheEpoch += 1;
+    for (const index of [...this.cache.keys()]) this.dropFrame(index);
+    this.viewed.clear();
+    this.lastReturned = null;
   }
   close() {
     this.closed = true;
@@ -11778,6 +12293,7 @@ var WorkerMp4BoxBackend = class _WorkerMp4BoxBackend {
     });
     this.cache.clear();
     this.viewed.clear();
+    this.share?.leave();
     this.pending.forEach((pending) => {
       if (!pending.settled) {
         pending.settled = true;
@@ -11820,19 +12336,28 @@ var AviVideoBackend = class _AviVideoBackend {
   decodeQueue = Promise.resolve();
   /** Newest requested frame — lets an in-flight decode bail during a scrub. */
   latestRequested = -1;
+  /** Bumped by {@link clearCache}; lets a read notice its frame was closed. */
+  cacheEpoch = 0;
+  /** This backend's part of a shared {@link FrameCacheBudget}, if any. */
+  share;
+  /** Index of the frame {@link getFrame} returned last. */
+  lastReturned = null;
   constructor(filename, options = {}) {
     this.filename = filename;
     this.cacheSize = options.cacheSize ?? 120;
+    this.share = options.cacheBudget?.join({
+      evictForBudget: (bytes) => this.evictForBudget(bytes)
+    }) ?? null;
   }
   static async fromBlob(blob, filename, options) {
     const backend = new _AviVideoBackend(filename, options);
     const file = typeof File !== "undefined" && blob instanceof File ? blob : new File([blob], filename);
-    await backend.initialize(file);
+    await leaveOnFailure(backend.share, backend.initialize(file));
     return backend;
   }
   static async fromUrl(url, options) {
     const backend = new _AviVideoBackend(url, options);
-    await backend.initialize(url);
+    await leaveOnFailure(backend.share, backend.initialize(url));
     return backend;
   }
   /**
@@ -11844,7 +12369,10 @@ var AviVideoBackend = class _AviVideoBackend {
   static async fromRangeSource(rangeSource, filename, options) {
     const backend = new _AviVideoBackend(filename, options);
     const bytes = await rangeSource.readRange(0, rangeSource.size);
-    await backend.initialize(new File([bytes], filename));
+    await leaveOnFailure(
+      backend.share,
+      backend.initialize(new File([bytes], filename))
+    );
     return backend;
   }
   async initialize(source) {
@@ -11899,11 +12427,21 @@ var AviVideoBackend = class _AviVideoBackend {
   }
   async getFrame(frameIndex, opts) {
     if (frameIndex < 0 || frameIndex >= this.frameCount) return null;
+    this.share?.touch();
+    return readAcrossClears(
+      () => this.readFrame(frameIndex, opts),
+      () => this.cacheEpoch,
+      (frame) => this.cache.get(frameIndex) === frame,
+      () => this.demuxer !== null && !opts?.signal?.aborted && (opts?.pinned === true || this.latestRequested === frameIndex)
+    );
+  }
+  /** One attempt of {@link getFrame}. */
+  async readFrame(frameIndex, opts) {
     const cached = this.cache.get(frameIndex);
     if (cached) {
       this.cache.delete(frameIndex);
       this.cache.set(frameIndex, cached);
-      return cached;
+      return this.returned(frameIndex, cached);
     }
     if (!opts?.pinned) this.latestRequested = frameIndex;
     if (this.mode === "mjpeg") {
@@ -11925,21 +12463,24 @@ var AviVideoBackend = class _AviVideoBackend {
   async decodeMjpegFrame(frameIndex, signal) {
     if (!this.demuxer) throw new Error("Backend not initialized");
     if (signal?.aborted) return null;
-    if (this.cache.has(frameIndex)) return this.cache.get(frameIndex) ?? null;
+    if (this.cache.has(frameIndex)) {
+      return this.returned(frameIndex, this.cache.get(frameIndex) ?? null);
+    }
     const time = (frameIndex + 0.5) / (this.fps || 1);
     const packet = await this.demuxer.getAVPacket(time);
     if (!packet?.data?.length) return null;
     const blob = new Blob([packet.data], { type: "image/jpeg" });
     const bitmap = await createImageBitmap(blob);
-    this.cacheFrame(frameIndex, bitmap);
-    return bitmap;
+    return this.returned(frameIndex, this.cacheFrame(frameIndex, bitmap));
   }
   // ── WebCodecs: seek to keyframe ≤ target, decode GOP forward ─────────────────
   async decodeWebCodecsFrame(target, signal, pinned = false) {
     if (!this.demuxer || !this.decoderConfig) {
       throw new Error("Backend not initialized");
     }
-    if (this.cache.has(target)) return this.cache.get(target) ?? null;
+    if (this.cache.has(target)) {
+      return this.returned(target, this.cache.get(target) ?? null);
+    }
     if (signal?.aborted) return null;
     const fps = this.fps || 1;
     const startTime = target / fps;
@@ -11981,30 +12522,97 @@ var AviVideoBackend = class _AviVideoBackend {
       }
     }
     await Promise.all(bitmapJobs);
-    return this.cache.get(target) ?? null;
+    return this.returned(target, this.cache.get(target) ?? null);
   }
   get numFrames() {
     return this.frameCount;
+  }
+  /**
+   * Close and drop every cached frame, keeping the demuxer and decoder
+   * config (see {@link VideoBackend.clearCache}). A decode in flight caches
+   * the frames it still produces, and its {@link getFrame} decodes its frame
+   * again if this closed it.
+   */
+  clearCache() {
+    this.cacheEpoch += 1;
+    for (const index of [...this.cache.keys()]) this.dropFrame(index);
+    this.lastReturned = null;
   }
   close() {
     this.cache.forEach((bitmap) => {
       bitmap.close();
     });
     this.cache.clear();
+    this.share?.leave();
     this.demuxer?.destroy();
     this.demuxer = null;
     this.decoderConfig = null;
     this.frameCount = 0;
   }
+  /**
+   * Change `cacheSize` (see {@link VideoBackend.setCacheOptions}); other
+   * options are ignored. A smaller cache evicts its oldest frames at once.
+   */
+  setCacheOptions(options) {
+    checkCacheOptions(options);
+    if (options.cacheSize === void 0) return;
+    this.cacheSize = frameCount(options.cacheSize);
+    if (this.cache.size > this.cacheSize) this.cacheEpoch += 1;
+    while (this.cache.size > this.cacheSize) {
+      this.dropFrame(this.cache.keys().next().value);
+    }
+  }
+  /** Close and forget one cached frame; returns the bytes it held. */
+  dropFrame(frameIndex) {
+    const bitmap = this.cache.get(frameIndex);
+    if (!bitmap) return 0;
+    const bytes = this.frameBytes(bitmap);
+    this.share?.remove(bytes);
+    closeBitmap(bitmap);
+    this.cache.delete(frameIndex);
+    return bytes;
+  }
+  /** Decoded size of a cached frame (read it before closing the bitmap). */
+  frameBytes(bitmap) {
+    return bitmapBytes(bitmap, this.shape?.[2], this.shape?.[1]);
+  }
+  /** Record `frameIndex` as the frame returned last (see evictForBudget). */
+  returned(frameIndex, frame) {
+    if (frame) this.lastReturned = frameIndex;
+    return frame;
+  }
+  /**
+   * Evict for the shared budget, oldest frames first, sparing the frame
+   * returned last.
+   */
+  evictForBudget(bytes) {
+    let freed = 0;
+    while (freed < bytes) {
+      const victim = evictableKeys(this.cache.keys(), this.lastReturned).next();
+      if (victim.done) break;
+      freed += this.dropFrame(victim.value);
+    }
+    if (freed > 0) this.cacheEpoch += 1;
+    return freed;
+  }
+  /**
+   * Cache a decoded frame and return the cached one: when the frame is
+   * already cached, the copy already there stays (a caller may hold it) and
+   * the new one is closed.
+   */
   cacheFrame(frameIndex, bitmap) {
+    const existing = this.cache.get(frameIndex);
+    if (existing) {
+      if (existing !== bitmap) closeBitmap(bitmap);
+      return existing;
+    }
     if (this.cache.size >= this.cacheSize) {
       const oldestKey = this.cache.keys().next().value;
-      if (oldestKey !== void 0) {
-        this.cache.get(oldestKey)?.close();
-        this.cache.delete(oldestKey);
-      }
+      if (oldestKey !== void 0) this.dropFrame(oldestKey);
     }
     this.cache.set(frameIndex, bitmap);
+    this.share?.add(this.frameBytes(bitmap));
+    return bitmap;
   }
 };
 function parseFrameRate(rate) {
@@ -12084,10 +12692,10 @@ function trimPaddedRow(row, size) {
   while (end > 0 && row[end - 1] === 0) end--;
   return end === row.length ? row : row.subarray(0, end);
 }
-function classifyLayout(shape, frameCount) {
+function classifyLayout(shape, frameCount2) {
   if (shape.length >= 2) return "padded";
   if (shape.length === 1) {
-    if (frameCount > 0) return shape[0] === frameCount ? "vlen" : "concat";
+    if (frameCount2 > 0) return shape[0] === frameCount2 ? "vlen" : "concat";
     return "ambiguous1d";
   }
   return "ambiguous1d";
@@ -12465,13 +13073,40 @@ var LruCache = class {
    *   total is within budget — except the entry just set is never evicted, so a
    *   single oversized entry is kept (you still need it to render).
    * @param sizeOf Byte size of a value. Must be deterministic for a given value.
+   * @param onBytesChange Called with every change of {@link totalBytes}
+   *   (positive when an entry is added, negative when one is removed), e.g. to
+   *   report to a shared budget.
    */
-  constructor(maxBytes, sizeOf) {
+  constructor(maxBytes, sizeOf, onBytesChange) {
     this.maxBytes = maxBytes;
     this.sizeOf = sizeOf;
+    this.onBytesChange = onBytesChange;
   }
   map = /* @__PURE__ */ new Map();
   bytes = 0;
+  /** The byte budget. */
+  get budget() {
+    return this.maxBytes;
+  }
+  /**
+   * Change the byte budget, evicting least-recently-used entries at once until
+   * the total fits. Unlike eviction on {@link set}, no entry is spared: one
+   * larger than the new budget is evicted too.
+   */
+  setMaxBytes(maxBytes) {
+    this.maxBytes = maxBytes;
+    while (this.bytes > this.maxBytes && this.map.size > 0) this.evictOldest();
+  }
+  /** Evict the least-recently-used entry; returns its size (0 when empty). */
+  evictOldest() {
+    const oldest = this.map.keys().next();
+    if (oldest.done) return 0;
+    const entry = this.map.get(oldest.value);
+    if (!entry) return 0;
+    this.map.delete(oldest.value);
+    this.account(-entry.size);
+    return entry.size;
+  }
   get size() {
     return this.map.size;
   }
@@ -12491,35 +13126,37 @@ var LruCache = class {
   set(key, value) {
     const existing = this.map.get(key);
     if (existing) {
-      this.bytes -= existing.size;
       this.map.delete(key);
+      this.account(-existing.size);
     }
     const size = this.sizeOf(value);
     this.map.set(key, { value, size });
     this.bytes += size;
     this.evict();
+    this.onBytesChange?.(size);
   }
   delete(key) {
     const entry = this.map.get(key);
     if (!entry) return false;
-    this.bytes -= entry.size;
-    return this.map.delete(key);
+    this.map.delete(key);
+    this.account(-entry.size);
+    return true;
   }
   clear() {
+    const bytes = this.bytes;
     this.map.clear();
-    this.bytes = 0;
+    this.account(-bytes);
   }
   keys() {
     return this.map.keys();
   }
+  account(delta) {
+    if (delta === 0) return;
+    this.bytes += delta;
+    this.onBytesChange?.(delta);
+  }
   evict() {
-    while (this.bytes > this.maxBytes && this.map.size > 1) {
-      const oldest = this.map.keys().next().value;
-      const entry = this.map.get(oldest);
-      if (!entry) break;
-      this.bytes -= entry.size;
-      this.map.delete(oldest);
-    }
+    while (this.bytes > this.maxBytes && this.map.size > 1) this.evictOldest();
   }
 };
 
@@ -12586,15 +13223,26 @@ var ImageVideoBackend = class _ImageVideoBackend {
    * callers normally ignore it.
    */
   lastPrefetch = Promise.resolve();
+  /** This backend's part of a shared {@link FrameCacheBudget}, if any. */
+  share;
   constructor(filename, reader, files, shape, cfg) {
     this.filename = filename;
     this.reader = reader;
     this.files = files;
     this.shape = shape;
-    this.bytesCache = new LruCache(cfg.bytesCacheBytes, (b) => b.byteLength);
+    this.share = cfg.cacheBudget?.join({
+      evictForBudget: (bytes) => this.evictForBudget(bytes)
+    }) ?? null;
+    const report = reportTo(() => this.share);
+    this.bytesCache = new LruCache(
+      cfg.bytesCacheBytes,
+      (b) => b.byteLength,
+      report
+    );
     this.decodedCache = new LruCache(
       cfg.decodedCacheBytes,
-      (f) => f.data.byteLength
+      (f) => f.data.byteLength,
+      report
     );
     this.prefetchConcurrency = cfg.prefetchConcurrency;
     this.prefetchAhead = cfg.prefetchAhead;
@@ -12639,13 +13287,17 @@ var ImageVideoBackend = class _ImageVideoBackend {
         decodedCacheBytes: opts.decodedCacheBytes ?? DEFAULT_DECODED_CACHE,
         prefetchConcurrency: opts.prefetchConcurrency ?? DEFAULT_PREFETCH_CONCURRENCY,
         prefetchAhead: opts.prefetchAhead ?? DEFAULT_PREFETCH_AHEAD,
-        prefetchBehind: opts.prefetchBehind ?? DEFAULT_PREFETCH_BEHIND
+        prefetchBehind: opts.prefetchBehind ?? DEFAULT_PREFETCH_BEHIND,
+        cacheBudget: opts.cacheBudget
       }
     );
     if (opts.displayRange) be.explicitRange = [...opts.displayRange];
     if (seedBytes) {
       be.bytesCache.set(0, seedBytes);
-      const seedFrame = await be.decodeFrame(0, seedBytes);
+      const seedFrame = await leaveOnFailure(
+        be.share,
+        be.decodeFrame(0, seedBytes)
+      );
       be.decodedCache.set(0, seedFrame);
       be.shape = [
         frames,
@@ -12749,6 +13401,7 @@ var ImageVideoBackend = class _ImageVideoBackend {
   async getRawFrame(frameIndex, opts) {
     if (frameIndex < 0 || frameIndex >= this.filename.length) return null;
     if (opts?.signal?.aborted) return null;
+    this.share?.touch();
     const bytes = await this.startRead(frameIndex);
     if (opts?.signal?.aborted) return null;
     if (isTiffBytes(bytes)) {
@@ -12762,6 +13415,7 @@ var ImageVideoBackend = class _ImageVideoBackend {
   }
   async getFrame(frameIndex, opts) {
     if (frameIndex < 0 || frameIndex >= this.filename.length) return null;
+    this.share?.touch();
     if (opts?.prefetch !== false) this.triggerPrefetch(frameIndex);
     const decoded = this.decodedCache.get(frameIndex);
     if (decoded) return decoded;
@@ -12867,10 +13521,58 @@ var ImageVideoBackend = class _ImageVideoBackend {
       return false;
     }
   }
+  /**
+   * Drop both cache tiers (read bytes and decoded frames), keeping the file
+   * list and reader (see {@link VideoBackend.clearCache}). Read-ahead stops
+   * starting new reads; reads already in flight still land in the bytes tier.
+   * Frames returned earlier stay usable (`ImageData` is never closed).
+   */
+  clearCache() {
+    this.prefetchGen++;
+    this.bytesCache.clear();
+    this.decodedCache.clear();
+  }
+  /**
+   * Change `bytesCacheBytes`, `decodedCacheBytes`, `prefetchAhead` and/or
+   * `prefetchBehind` (see {@link VideoBackend.setCacheOptions}); other
+   * options are ignored. A smaller tier evicts its least recently used
+   * entries at once; read-ahead sizes apply from the next `getFrame`.
+   */
+  setCacheOptions(options) {
+    checkCacheOptions(options);
+    if (options.bytesCacheBytes !== void 0) {
+      this.bytesCache.setMaxBytes(options.bytesCacheBytes);
+    }
+    if (options.decodedCacheBytes !== void 0) {
+      this.decodedCache.setMaxBytes(options.decodedCacheBytes);
+    }
+    if (options.prefetchAhead !== void 0) {
+      this.prefetchAhead = frameCount(options.prefetchAhead);
+    }
+    if (options.prefetchBehind !== void 0) {
+      this.prefetchBehind = frameCount(options.prefetchBehind);
+    }
+  }
+  /**
+   * Evict for the shared budget: decoded frames first (rebuilt from the bytes
+   * tier without a read), then read bytes, least recently used first.
+   * `ImageData` is never closed, so frames returned earlier stay usable.
+   */
+  evictForBudget(bytes) {
+    let freed = 0;
+    while (freed < bytes && this.decodedCache.size > 0) {
+      freed += this.decodedCache.evictOldest();
+    }
+    while (freed < bytes && this.bytesCache.size > 0) {
+      freed += this.bytesCache.evictOldest();
+    }
+    return freed;
+  }
   close() {
     this.bytesCache.clear();
     this.decodedCache.clear();
     this.inflight.clear();
+    this.share?.leave();
   }
 };
 
@@ -13907,6 +14609,7 @@ function detectLayout(series, page) {
 
 // src/video/tiff-video.ts
 var DEFAULT_CACHE_BYTES = 256 * 1024 * 1024;
+var fullArrayBudget = (cacheBytes) => Math.max(cacheBytes, 512 * 1024 * 1024);
 var RGBA_CACHE_BYTES = 64 * 1024 * 1024;
 var AUTO_RANGE_FRAMES2 = 16;
 var TiffVideoBackend = class _TiffVideoBackend {
@@ -13947,6 +14650,8 @@ var TiffVideoBackend = class _TiffVideoBackend {
   rgbaCache;
   inflight = /* @__PURE__ */ new Map();
   fullArray = null;
+  /** Bytes of {@link fullArray} once it has been decoded and kept, else 0. */
+  fullArrayBytes = 0;
   fullArrayBudget;
   explicitRange;
   autoRange = null;
@@ -13957,6 +14662,8 @@ var TiffVideoBackend = class _TiffVideoBackend {
   prefetchGen = 0;
   lastIndex = null;
   closed = false;
+  /** This backend's part of a shared {@link FrameCacheBudget}, if any. */
+  share;
   constructor(init) {
     this.filename = init.filename;
     this.file = init.file;
@@ -13978,12 +14685,17 @@ var TiffVideoBackend = class _TiffVideoBackend {
       init.frameDims.channels
     ];
     const budget = init.options.cacheBytes ?? DEFAULT_CACHE_BYTES;
-    this.rawCache = new LruCache(budget, (f) => f.data.byteLength);
+    this.share = init.options.cacheBudget?.join({
+      evictForBudget: (bytes) => this.evictForBudget(bytes)
+    }) ?? null;
+    const report = reportTo(() => this.share);
+    this.rawCache = new LruCache(budget, (f) => f.data.byteLength, report);
     this.rgbaCache = new LruCache(
       Math.min(RGBA_CACHE_BYTES, budget),
-      (f) => f.data.byteLength
+      (f) => f.data.byteLength,
+      report
     );
-    this.fullArrayBudget = Math.max(budget, 512 * 1024 * 1024);
+    this.fullArrayBudget = fullArrayBudget(budget);
     this.explicitRange = init.options.displayRange ? [...init.options.displayRange] : null;
     this.prefetchAhead = Math.max(0, init.options.prefetchAhead ?? 1);
   }
@@ -14262,6 +14974,7 @@ var TiffVideoBackend = class _TiffVideoBackend {
       return null;
     }
     if (opts?.signal?.aborted) return null;
+    this.share?.touch();
     if (opts?.prefetch !== false && !opts?.scrub)
       this.triggerPrefetch(frameIndex);
     const cached = this.rgbaCache.get(frameIndex);
@@ -14294,6 +15007,7 @@ var TiffVideoBackend = class _TiffVideoBackend {
       return null;
     }
     if (opts?.signal?.aborted) return null;
+    this.share?.touch();
     if (opts?.prefetch === true) this.triggerPrefetch(frameIndex);
     const raw = await this.readRaw(frameIndex);
     if (!raw || opts?.signal?.aborted || this.closed) return null;
@@ -14308,6 +15022,65 @@ var TiffVideoBackend = class _TiffVideoBackend {
     }
   }
   /**
+   * Drop the decoded frames (native and display tiers, and a whole-stack
+   * array kept for HWT/CHWT layouts), keeping the open source, the parsed
+   * page index and the display range (see {@link VideoBackend.clearCache}).
+   * Read-ahead stops; decodes already in flight still land in the cache.
+   * Frames returned earlier stay usable (`ImageData` is never closed).
+   */
+  clearCache() {
+    if (this.closed) return;
+    this.prefetchGen++;
+    this.rawCache.clear();
+    this.rgbaCache.clear();
+    this.dropFullArray();
+  }
+  /**
+   * Change `cacheBytes` and/or `prefetchAhead` (see
+   * {@link VideoBackend.setCacheOptions}); other options are ignored. A
+   * smaller budget evicts the least recently used frames at once (and a kept
+   * whole-stack array that no longer fits); `prefetchAhead` applies from the
+   * next `getFrame`.
+   */
+  setCacheOptions(options) {
+    checkCacheOptions(options);
+    if (options.prefetchAhead !== void 0) {
+      this.prefetchAhead = frameCount(options.prefetchAhead);
+    }
+    if (options.cacheBytes !== void 0) {
+      const budget = options.cacheBytes;
+      this.rawCache.setMaxBytes(budget);
+      this.rgbaCache.setMaxBytes(Math.min(RGBA_CACHE_BYTES, budget));
+      this.fullArrayBudget = fullArrayBudget(budget);
+      if (this.fullArrayBytes > this.fullArrayBudget) this.dropFullArray();
+    }
+  }
+  /** Forget the kept whole-stack array (a decode in flight keeps running). */
+  dropFullArray() {
+    this.fullArray = null;
+    this.share?.remove(this.fullArrayBytes);
+    this.fullArrayBytes = 0;
+  }
+  /**
+   * Evict for the shared budget: display frames first, then native frames,
+   * least recently used first, then a kept whole-stack array. `ImageData`
+   * and raw frames are never closed, so frames returned earlier stay usable.
+   */
+  evictForBudget(bytes) {
+    let freed = 0;
+    while (freed < bytes && this.rgbaCache.size > 0) {
+      freed += this.rgbaCache.evictOldest();
+    }
+    while (freed < bytes && this.rawCache.size > 0) {
+      freed += this.rawCache.evictOldest();
+    }
+    if (freed < bytes && this.fullArrayBytes > 0) {
+      freed += this.fullArrayBytes;
+      this.dropFullArray();
+    }
+    return freed;
+  }
+  /**
    * Release the source. Reads still in flight resolve `null` (like the
    * worker MP4 backend's pending reads) and cache nothing; later reads return
    * `null`.
@@ -14320,6 +15093,7 @@ var TiffVideoBackend = class _TiffVideoBackend {
     this.rgbaCache.clear();
     this.inflight.clear();
     this.fullArray = null;
+    this.share?.leave();
     this.file.close();
   }
   // ---------------------------------------------------------------------------
@@ -14474,11 +15248,15 @@ var TiffVideoBackend = class _TiffVideoBackend {
     this.fullArray = p;
     p.then(
       (arr) => {
-        if (!arr || arr.byteLength > this.fullArrayBudget)
-          this.fullArray = null;
+        if (this.fullArray !== p) return;
+        if (!arr || arr.byteLength > this.fullArrayBudget) this.dropFullArray();
+        else {
+          this.fullArrayBytes = arr.byteLength;
+          this.share?.add(arr.byteLength);
+        }
       },
       () => {
-        this.fullArray = null;
+        if (this.fullArray === p) this.dropFullArray();
       }
     );
     return p;
@@ -17870,7 +18648,34 @@ function isImageSource(source) {
   const ext = extensionOf(source);
   return IMAGE_EXTENSIONS.includes(ext) && !TIFF_EXTENSIONS.includes(ext);
 }
+function mp4CacheOptions(o) {
+  return {
+    cacheSize: o?.cacheSize,
+    lookahead: o?.lookahead,
+    cacheBudget: o?.cacheBudget
+  };
+}
+function bitmapCacheOptions(o) {
+  return { cacheSize: o?.cacheSize, cacheBudget: o?.cacheBudget };
+}
+function imageCacheOptions(o) {
+  return {
+    bytesCacheBytes: o?.bytesCacheBytes,
+    decodedCacheBytes: o?.decodedCacheBytes,
+    prefetchAhead: o?.prefetchAhead,
+    prefetchBehind: o?.prefetchBehind,
+    cacheBudget: o?.cacheBudget
+  };
+}
+function tiffCacheOptions(o) {
+  return {
+    cacheBytes: o?.cacheBytes,
+    prefetchAhead: o?.prefetchAhead,
+    cacheBudget: o?.cacheBudget
+  };
+}
 async function createVideoBackend(source, options) {
+  if (options) checkCacheOptions(options);
   const backend = await createConcreteVideoBackend(source, options);
   if (options?.grayscale === void 0) return backend;
   return GrayscaleVideoBackend.wrap({
@@ -17900,7 +18705,8 @@ async function createConcreteVideoBackend(source, options) {
       return ImageVideoBackend.create({
         filename: source,
         shape: options?.shape,
-        displayRange: options?.displayRange
+        displayRange: options?.displayRange,
+        ...imageCacheOptions(options)
       });
     }
     if (typeof Blob !== "undefined" && source.every((s) => s instanceof Blob)) {
@@ -17908,7 +18714,8 @@ async function createConcreteVideoBackend(source, options) {
         files: source,
         fileOrder: options?.fileOrder,
         shape: options?.shape,
-        displayRange: options?.displayRange
+        displayRange: options?.displayRange,
+        ...imageCacheOptions(options)
       });
     }
     throw new TypeError(
@@ -17924,7 +18731,8 @@ async function createConcreteVideoBackend(source, options) {
         format: requestedTiffLayout(options),
         shape: options?.shape,
         fps: options?.fps,
-        displayRange: options?.displayRange
+        displayRange: options?.displayRange,
+        ...tiffCacheOptions(options)
       });
     }
     if (ext2 === "seq")
@@ -17932,7 +18740,8 @@ async function createConcreteVideoBackend(source, options) {
     if (ext2 === "mp4" || ext2 === "mov" || ext2 === "m4v") {
       return new Mp4BoxVideoBackend(source, {
         filename: name,
-        headers: options?.headers
+        headers: options?.headers,
+        ...mp4CacheOptions(options)
       });
     }
     throw new UnsupportedVideoFormatError(
@@ -17971,7 +18780,8 @@ async function createConcreteVideoBackend(source, options) {
       shape: options?.shape,
       fps: options?.fps,
       headers,
-      displayRange: options?.displayRange
+      displayRange: options?.displayRange,
+      ...tiffCacheOptions(options)
     });
   }
   if (IMAGE_EXTENSIONS.includes(ext)) {
@@ -17979,18 +18789,29 @@ async function createConcreteVideoBackend(source, options) {
       filename: [filename],
       files: isBlob ? [source] : void 0,
       shape: options?.shape,
-      displayRange: options?.displayRange
+      displayRange: options?.displayRange,
+      ...imageCacheOptions(options)
     });
   }
   const videoUrl = !isBlob && typeof filename === "string" && isUrl(filename) ? resolveVideoUrl(filename) : filename;
   if (options?.backend === "mediabunny") {
     if (isBlob)
-      return MediaBunnyVideoBackend.fromBlob(source, filename);
-    return MediaBunnyVideoBackend.fromUrl(videoUrl, { headers });
+      return MediaBunnyVideoBackend.fromBlob(
+        source,
+        filename,
+        bitmapCacheOptions(options)
+      );
+    return MediaBunnyVideoBackend.fromUrl(videoUrl, {
+      headers,
+      ...bitmapCacheOptions(options)
+    });
   }
   if (options?.backend === "mp4box") {
-    if (isBlob) return new Mp4BoxVideoBackend(source);
-    return new Mp4BoxVideoBackend(videoUrl, { headers });
+    if (isBlob) return new Mp4BoxVideoBackend(source, mp4CacheOptions(options));
+    return new Mp4BoxVideoBackend(videoUrl, {
+      headers,
+      ...mp4CacheOptions(options)
+    });
   }
   if (options?.backend === "media") {
     if (isBlob)
@@ -17998,8 +18819,13 @@ async function createConcreteVideoBackend(source, options) {
     return new MediaVideoBackend(videoUrl);
   }
   if (options?.backend === "avi") {
-    if (isBlob) return AviVideoBackend.fromBlob(source, filename);
-    return AviVideoBackend.fromUrl(videoUrl);
+    if (isBlob)
+      return AviVideoBackend.fromBlob(
+        source,
+        filename,
+        bitmapCacheOptions(options)
+      );
+    return AviVideoBackend.fromUrl(videoUrl, bitmapCacheOptions(options));
   }
   if (UNSUPPORTED_EXTENSIONS.includes(ext)) {
     throw new UnsupportedVideoFormatError(ext);
@@ -18009,22 +18835,44 @@ async function createConcreteVideoBackend(source, options) {
     const nativeOk = await ensureNativeH264Probe();
     if (!nativeOk) {
       if (isBlob)
-        return MediaBunnyVideoBackend.fromBlob(source, filename);
-      return MediaBunnyVideoBackend.fromUrl(videoUrl, { headers });
+        return MediaBunnyVideoBackend.fromBlob(
+          source,
+          filename,
+          bitmapCacheOptions(options)
+        );
+      return MediaBunnyVideoBackend.fromUrl(videoUrl, {
+        headers,
+        ...bitmapCacheOptions(options)
+      });
     }
   }
   if (supportsWebCodecs && ext === "mp4") {
-    if (isBlob) return new Mp4BoxVideoBackend(source);
-    return new Mp4BoxVideoBackend(videoUrl, { headers });
+    if (isBlob) return new Mp4BoxVideoBackend(source, mp4CacheOptions(options));
+    return new Mp4BoxVideoBackend(videoUrl, {
+      headers,
+      ...mp4CacheOptions(options)
+    });
   }
   if (supportsWebCodecs && MEDIABUNNY_EXTENSIONS.includes(ext)) {
     if (isBlob)
-      return MediaBunnyVideoBackend.fromBlob(source, filename);
-    return MediaBunnyVideoBackend.fromUrl(videoUrl, { headers });
+      return MediaBunnyVideoBackend.fromBlob(
+        source,
+        filename,
+        bitmapCacheOptions(options)
+      );
+    return MediaBunnyVideoBackend.fromUrl(videoUrl, {
+      headers,
+      ...bitmapCacheOptions(options)
+    });
   }
   if (supportsWebCodecs && AVI_EXTENSIONS.includes(ext)) {
-    if (isBlob) return AviVideoBackend.fromBlob(source, filename);
-    return AviVideoBackend.fromUrl(videoUrl);
+    if (isBlob)
+      return AviVideoBackend.fromBlob(
+        source,
+        filename,
+        bitmapCacheOptions(options)
+      );
+    return AviVideoBackend.fromUrl(videoUrl, bitmapCacheOptions(options));
   }
   if (isBlob) return new MediaVideoBackend(URL.createObjectURL(source));
   return new MediaVideoBackend(videoUrl);
@@ -18203,8 +19051,8 @@ function describeMismatch(options, row, nodeCount) {
   if (skeleton?.name) mismatch.skeletonName = skeleton.name;
   const instStarts = framesData.instance_id_start;
   const instEnds = framesData.instance_id_end;
-  const frameCount = instStarts?.length ?? 0;
-  for (let f = 0; f < frameCount; f++) {
+  const frameCount2 = instStarts?.length ?? 0;
+  for (let f = 0; f < frameCount2; f++) {
     const lo = Number(instStarts?.[f]);
     const hi = Number(instEnds?.[f]);
     if (row < lo || row >= hi) continue;
@@ -19169,10 +20017,10 @@ async function readVideosStreaming(file, labelsPath, openVideos = false, formatI
       const meta = metadataList[videoIndex];
       if (lazyVideoMetadata && meta.embedded) {
         const datasetPath2 = meta.dataset ?? `video${videoIndex}/video`;
-        const frameCount2 = resolveSourceFrameCount({
+        const frameCount3 = resolveSourceFrameCount({
           jsonFrameCount: meta.frameCount
         });
-        const shape2 = meta.height && meta.width && meta.channels ? [frameCount2 ?? 0, meta.height, meta.width, meta.channels] : void 0;
+        const shape2 = meta.height && meta.width && meta.channels ? [frameCount3 ?? 0, meta.height, meta.width, meta.channels] : void 0;
         const channelOrder2 = meta.channelOrder ?? (formatId < 1.4 ? "BGR" : "RGB");
         const backend2 = new StreamingHdf5VideoBackend({
           filename: Array.isArray(meta.filename) ? meta.filename[0] ?? "" : meta.filename,
@@ -19240,12 +20088,12 @@ async function readVideosStreaming(file, labelsPath, openVideos = false, formatI
         frameNumbers = await readFrameNumbersStreaming(file, datasetPath);
         frameSizes = await readFrameSizesStreaming(file, datasetPath);
       }
-      const frameCount = resolveSourceFrameCount({
+      const frameCount2 = resolveSourceFrameCount({
         framesAttr: frameCountFromAttrs,
         jsonFrameCount: meta.frameCount,
         frameNumbers
       });
-      const shape = meta.height && meta.width && meta.channels ? [frameCount ?? 0, meta.height, meta.width, meta.channels] : void 0;
+      const shape = meta.height && meta.width && meta.channels ? [frameCount2 ?? 0, meta.height, meta.width, meta.channels] : void 0;
       const channelOrder = meta.channelOrder ?? channelOrderFromAttrs ?? (formatId < 1.4 ? "BGR" : "RGB");
       let backend = null;
       if (openVideos && meta.embedded && datasetPath) {
@@ -19264,7 +20112,7 @@ async function readVideosStreaming(file, labelsPath, openVideos = false, formatI
           fps: meta.fps
         });
         if (!shape || shape[0] === 0) {
-          await backend.probeShape(frameCount ?? void 0);
+          await backend.probeShape(frameCount2 ?? void 0);
         }
       }
       let videoBackend = backend;
@@ -25291,9 +26139,9 @@ async function planEmbedding(labels, embedMode, onProgress, embedAllVideos = tru
         channelOrder: video.backend.embeddedChannelOrder ?? "RGB"
       });
     } else if (isRealMode && video.backend && !readFrames) {
-      const frameCount = video.shape?.[0];
+      const frameCount2 = video.shape?.[0];
       const frameNumbers = toEncode[vi].filter(
-        (f) => frameCount == null || f < frameCount
+        (f) => frameCount2 == null || f < frameCount2
       );
       if (frameNumbers.length === 0) continue;
       plan.set(vi, {
@@ -25477,7 +26325,7 @@ async function collectEncodedFrames(video, sortedFrames, progress, encoding) {
   const frameData = /* @__PURE__ */ new Map();
   if (!video?.backend) return { frameData, encodedFormat: null };
   let encodedToPng = false;
-  const frameCount = video.shape?.[0];
+  const frameCount2 = video.shape?.[0];
   const unreadable = [];
   for (const frameIdx of sortedFrames) {
     const fileBytes = encoding ? await imageFileBytes(video.backend, frameIdx, encoding) : null;
@@ -25497,7 +26345,7 @@ async function collectEncodedFrames(video, sortedFrames, progress, encoding) {
       continue;
     }
     if (!frame) {
-      if (frameCount == null || frameIdx < frameCount)
+      if (frameCount2 == null || frameIdx < frameCount2)
         unreadable.push(frameIdx);
       continue;
     }
@@ -31789,7 +32637,8 @@ async function readSlp(source, options) {
   const report = (i) => onProgress?.(i, total, EAGER_STAGES[i]);
   const { file, close } = await openH5File(source, options?.h5);
   const remote = {
-    urlHeaders: options?.h5?.headers
+    urlHeaders: options?.h5?.headers,
+    videoCache: options?.videoCache
   };
   try {
     report(0);
@@ -32099,7 +32948,8 @@ async function readSlpLazy(source, options) {
   const report = (i) => onProgress?.(i, total, LAZY_STAGES[i]);
   const { file, close } = await openH5File(source, options?.h5);
   const remote = {
-    urlHeaders: options?.h5?.headers
+    urlHeaders: options?.h5?.headers,
+    videoCache: options?.videoCache
   };
   try {
     report(0);
@@ -32514,12 +33364,12 @@ async function readVideos(dataset, labelsPath, openVideos, file, formatId, video
     const height = jsonShape?.[1] ?? heightFromAttrs;
     const width = jsonShape?.[2] ?? widthFromAttrs;
     const channels = jsonShape?.[3] ?? channelsFromAttrs;
-    const frameCount = resolveSourceFrameCount({
+    const frameCount2 = resolveSourceFrameCount({
       framesAttr: frameCountFromAttrs,
       jsonFrameCount: jsonShape?.[0],
       frameNumbers
     });
-    const shape = height && width && channels ? [frameCount ?? 0, height, width, channels] : void 0;
+    const shape = height && width && channels ? [frameCount2 ?? 0, height, width, channels] : void 0;
     const channelOrder = backendMeta.channel_order ?? channelOrderFromAttrs ?? (formatId < 1.4 ? "BGR" : "RGB");
     let openFilename = filename;
     let sourceMissing = false;
@@ -32561,7 +33411,8 @@ async function readVideos(dataset, labelsPath, openVideos, file, formatId, video
             // backends so reopens / existence probes stay authenticated. The
             // factory only uses them for URL-backed backends; embedded/local
             // backends ignore them.
-            headers: urlHeaders
+            headers: urlHeaders,
+            ...remote?.videoCache
           });
         } catch (err) {
           backend = null;
@@ -34324,6 +35175,7 @@ async function loadSlp(source, options) {
       onProgress: options?.onProgress,
       repairPointSpans: options?.repairPointSpans,
       format3: options?.format3,
+      videoCache: options?.videoCache,
       ...legacyPoints
     });
   }
@@ -34333,6 +35185,7 @@ async function loadSlp(source, options) {
     onProgress: options?.onProgress,
     repairPointSpans: options?.repairPointSpans,
     format3: options?.format3,
+    videoCache: options?.videoCache,
     ...legacyPoints
   });
 }
@@ -34420,7 +35273,15 @@ async function loadVideo(source, options) {
     displayRange: options?.displayRange,
     fileOrder: options?.fileOrder,
     grayscale: options?.grayscale,
-    headers: options?.headers
+    headers: options?.headers,
+    cacheSize: options?.cacheSize,
+    lookahead: options?.lookahead,
+    bytesCacheBytes: options?.bytesCacheBytes,
+    decodedCacheBytes: options?.decodedCacheBytes,
+    prefetchAhead: options?.prefetchAhead,
+    prefetchBehind: options?.prefetchBehind,
+    cacheBytes: options?.cacheBytes,
+    cacheBudget: options?.cacheBudget
   });
   if (Array.isArray(source) && source.some((s) => typeof s !== "string")) {
     filename = backend.filename;
@@ -36648,6 +37509,8 @@ export {
   nativeH264DecodableSync,
   LibavH264Decoder,
   registerLibavH264Decoder,
+  FrameCacheBudget,
+  FrameCacheShare,
   MediaBunnyVideoBackend,
   toDict,
   fromDict,
@@ -36665,6 +37528,7 @@ export {
   viewedFrameCapacity,
   computeCacheWindow,
   markViewed,
+  trimViewed,
   pickEvictionVictim,
   selectFeedSamples,
   planReadRegions,

@@ -170,6 +170,39 @@ interface GetFrameOptions {
     pinned?: boolean;
 }
 /**
+ * Cache and read-ahead sizes of the backends, under the names their
+ * constructors take. {@link VideoBackend.setCacheOptions} changes them on an
+ * open backend; `createVideoBackend`, `loadVideo` and `loadSlp` forward them
+ * (with a shared `FrameCacheBudget`) to the backends they build. Each backend uses the ones that apply to it and ignores the rest,
+ * so one object can carry an application's settings for every kind of video.
+ * Values must be finite and not negative; frame counts are rounded down.
+ */
+interface VideoCacheOptions {
+    /**
+     * Decoded frames kept (`Mp4BoxVideoBackend`, `WorkerMp4BoxBackend`,
+     * `MediaBunnyVideoBackend`, `AviVideoBackend`; default 120).
+     */
+    cacheSize?: number;
+    /**
+     * Frames decoded past the requested one on a cache miss
+     * (`Mp4BoxVideoBackend`, `WorkerMp4BoxBackend`; default 60).
+     */
+    lookahead?: number;
+    /** Bytes of read (still encoded) images kept (`ImageVideoBackend`; 128 MB). */
+    bytesCacheBytes?: number;
+    /** Bytes of decoded frames kept (`ImageVideoBackend`; 64 MB). */
+    decodedCacheBytes?: number;
+    /**
+     * Frames read ahead in the direction of travel (`ImageVideoBackend`,
+     * default 8; `TiffVideoBackend`, default 1; 0 disables).
+     */
+    prefetchAhead?: number;
+    /** Frames read behind the direction of travel (`ImageVideoBackend`; 2). */
+    prefetchBehind?: number;
+    /** Bytes of decoded frames kept (`TiffVideoBackend`; 256 MB). */
+    cacheBytes?: number;
+}
+/**
  * Native sample type of a backend's pixels (see {@link VideoBackend.dtype}).
  * Backends that only produce 8-bit frames (every codec-based backend) report
  * `"uint8"` or leave `dtype` unset.
@@ -241,6 +274,22 @@ interface VideoBackend {
      * nothing is hidden. See issue #274.
      */
     hiddenLeadingFrames?: number;
+    /**
+     * Read frame `frameIndex`, from the backend's cache or by decoding it.
+     *
+     * **Lifetime of the returned frame.** Backends that cache decoded frames
+     * return the cached object itself, so the caller must not close or modify
+     * it. An `ImageBitmap` (the mp4, MediaBunny and AVI backends) stays open
+     * until the caller's code next yields (an `await`, or returning to the event
+     * loop), unless the caller itself calls {@link clearCache},
+     * {@link setCacheOptions} or {@link close} on this backend before then.
+     * After that, any call into the backend may close it, and so may another
+     * video's read when they share a `FrameCacheBudget` (which spares only each
+     * backend's most recently returned frame). Copy it (e.g. `drawImage` onto
+     * your own canvas) before your next `await` if you need it longer.
+     * `ImageData` frames (image sequences, TIFF) are never closed, only dropped
+     * from the cache.
+     */
     getFrame(frameIndex: number, opts?: GetFrameOptions): Promise<VideoFrame | null>;
     /**
      * Optional: native sample type of {@link getRawFrame}'s pixels (e.g.
@@ -325,6 +374,27 @@ interface VideoBackend {
      * this. See scrub-proxy v2 keyframe-preview.
      */
     nearestKeyframe?(frameIndex: number): number;
+    /**
+     * Optional: release every decoded frame this backend caches (closing
+     * `ImageBitmap`s) while keeping it open: the parsed index, decoder setup and
+     * byte source stay, so the next {@link getFrame} decodes again. Use it to
+     * free the memory of a video that is not being viewed without paying a
+     * reopen when the user comes back to it. Frames returned earlier may be
+     * closed (see {@link getFrame}). Read-ahead in flight is cancelled; a
+     * demand read in flight still resolves to its frame, decoding it again if
+     * this call closed it. Backends without a frame cache omit this; wrappers
+     * forward it to the backend they wrap.
+     */
+    clearCache?(): void;
+    /**
+     * Optional: change cache and read-ahead sizes of an open backend. The
+     * options that apply to this backend take effect at once (a smaller cache
+     * evicts down to its new size, least recently used first; frames returned
+     * earlier may be closed, see {@link getFrame}); the others, and options left
+     * out, are ignored. Throws a `RangeError` for a negative or non-finite size.
+     * Wrappers forward it to the backend they wrap.
+     */
+    setCacheOptions?(options: VideoCacheOptions): void;
     close(): void;
 }
 
@@ -4214,4 +4284,4 @@ declare function toDict(labels: Labels, options?: {
 }): LabelsDict;
 declare function fromDict(data: LabelsDict): Labels;
 
-export { SUBSET_SKELETON_MATCHER as $, FrameStrategy as A, BoundingBox as B, Centroid as C, ErrorMode as D, Edge as E, FrameGroup as F, SkeletonMatcher as G, InstanceMatcher as H, Instance as I, TrackMatcher as J, VideoMatcher as K, LOSSLESS_FORMAT3_ASKS as L, type MetadataKindsByTable as M, Node as N, ConflictResolution as O, type PreviewMetadata as P, MergeError as Q, ROI as R, Skeleton as S, Track as T, UserROI as U, Video as V, SkeletonMismatchError as W, MergeResult as X, MatchResult as Y, MergeProgressBar as Z, STRUCTURE_SKELETON_MATCHER as _, type Format3Summary as a, LazyDataStore as a$, OVERLAP_SKELETON_MATCHER as a0, DUPLICATE_MATCHER as a1, IOU_MATCHER as a2, IDENTITY_INSTANCE_MATCHER as a3, NAME_TRACK_MATCHER as a4, IDENTITY_TRACK_MATCHER as a5, AUTO_VIDEO_MATCHER as a6, PATH_VIDEO_MATCHER as a7, BASENAME_VIDEO_MATCHER as a8, IMAGE_DEDUP_VIDEO_MATCHER as a9, type CropOptions as aA, resolveCropRect as aB, type VideoBackendErrorKind as aC, type VideoBackendError as aD, SuggestionFrame as aE, PREVIEW_FORMAT_VERSION as aF, DEFAULT_PREVIEW_MAX_SIZE as aG, DEFAULT_PREVIEW_QUALITY as aH, type PreviewFrameOptions as aI, PreviewFrame as aJ, type EncodePreviewOptions as aK, encodePreviewJpeg as aL, createPreviewFrameFromPixels as aM, createPreviewFrameFromVideoFrame as aN, rodriguesTransformation as aO, Camera as aP, CameraGroup as aQ, InstanceGroup as aR, RecordingSession as aS, injectSessionFrameResolver as aT, cloneRecordingSession as aU, makeCameraFromDict as aV, Identity as aW, Category as aX, Embedding as aY, Instance3D as aZ, PredictedInstance3D as a_, SHAPE_VIDEO_MATCHER as aa, setFsResolver as ab, type FsResolver as ac, type MergeStrategy as ad, _relinkFromPredicted as ae, _annotationCentroidXy as af, _findAnnotationMatches as ag, _findAnnotationLinkMatches as ah, _resolveMergedIsNegative as ai, _registerCentroidFactory as aj, _registerBboxFactory as ak, type Point as al, type PredictedPoint as am, type PointsArray as an, type PredictedPointsArray as ao, type PointColumns as ap, pointsEmpty as aq, predictedPointsEmpty as ar, clonePoint as as, pointsFromArray as at, predictedPointsFromArray as au, PointView as av, pointsFromDict as aw, predictedPointsFromDict as ax, type NodeOrIndex as ay, EXISTS_TTL_MS as az, Symmetry as b, LazyFrameList as b0, _registerMaskFactory as b1, AnnotationType as b2, type Geometry as b3, type ROIOptions as b4, rasterizeGeometry as b5, encodeWkb as b6, decodeWkb as b7, PredictedROI as b8, encodeRle as b9, type PixelDtype as bA, type PixelTypedArray as bB, type RawPixelFrame as bC, type GetRawFrameOptions as bD, type VideoBackend as bE, type LabelsDict as bF, toDict as bG, fromDict as bH, cropPoints as bI, uncropPoints as bJ, type CropRect as bK, type FlatPoints as bL, type PointPairs as bM, cropFrame as bN, detectGrayscale as bO, grayscaleFrame as bP, type FrameLike as bQ, type RawFrame as bR, type Fill as bS, type RangeSource as bT, type MetadataColumn as bU, type MetadataKind as bV, decodeRle as ba, resizeNearest as bb, traceMaskContours as bc, groupRingsIntoPolygons as bd, type SegmentationMaskOptions as be, type UserSegmentationMaskOptions as bf, UserSegmentationMask as bg, PredictedSegmentationMask as bh, type BboxPadding as bi, type BboxFromInstanceOptions as bj, type BoundingBoxOptions as bk, UserBoundingBox as bl, PredictedBoundingBox as bm, normalizeCentroidSource as bn, getCentroidSkeleton as bo, CENTROID_SKELETON as bp, type CentroidOptions as bq, UserCentroid as br, PredictedCentroid as bs, type LabelImageObjectInfo as bt, type LabelImageOptions as bu, UserLabelImage as bv, PredictedLabelImage as bw, normalizeLabelIds as bx, type VideoFrame as by, type GetFrameOptions as bz, SlpFormatError as c, SLP_FORMAT_ID_LIMIT as d, SLP_SUPPORTED_FEATURES as e, SlpFormat3ChoiceError as f, SlpViewOnlyError as g, SlpTableError as h, type Format3Access as i, type Format3Option as j, type SlpSourceFormat as k, Labels as l, LabeledFrame as m, LabelsSet as n, PredictedInstance as o, LabelImage as p, SegmentationMask as q, LEGACY_HIDDEN_MODES as r, type LegacyHidden as s, type LegacyPointsOptions as t, type RecordMetadata as u, type RecordMetadataValue as v, SkeletonMatchMethod as w, InstanceMatchMethod as x, TrackMatchMethod as y, VideoMatchMethod as z };
+export { SUBSET_SKELETON_MATCHER as $, FrameStrategy as A, BoundingBox as B, Centroid as C, ErrorMode as D, Edge as E, FrameGroup as F, SkeletonMatcher as G, InstanceMatcher as H, Instance as I, TrackMatcher as J, VideoMatcher as K, LOSSLESS_FORMAT3_ASKS as L, type MetadataKindsByTable as M, Node as N, ConflictResolution as O, type PreviewMetadata as P, MergeError as Q, ROI as R, Skeleton as S, Track as T, UserROI as U, Video as V, SkeletonMismatchError as W, MergeResult as X, MatchResult as Y, MergeProgressBar as Z, STRUCTURE_SKELETON_MATCHER as _, type Format3Summary as a, LazyDataStore as a$, OVERLAP_SKELETON_MATCHER as a0, DUPLICATE_MATCHER as a1, IOU_MATCHER as a2, IDENTITY_INSTANCE_MATCHER as a3, NAME_TRACK_MATCHER as a4, IDENTITY_TRACK_MATCHER as a5, AUTO_VIDEO_MATCHER as a6, PATH_VIDEO_MATCHER as a7, BASENAME_VIDEO_MATCHER as a8, IMAGE_DEDUP_VIDEO_MATCHER as a9, type CropOptions as aA, resolveCropRect as aB, type VideoBackendErrorKind as aC, type VideoBackendError as aD, SuggestionFrame as aE, PREVIEW_FORMAT_VERSION as aF, DEFAULT_PREVIEW_MAX_SIZE as aG, DEFAULT_PREVIEW_QUALITY as aH, type PreviewFrameOptions as aI, PreviewFrame as aJ, type EncodePreviewOptions as aK, encodePreviewJpeg as aL, createPreviewFrameFromPixels as aM, createPreviewFrameFromVideoFrame as aN, rodriguesTransformation as aO, Camera as aP, CameraGroup as aQ, InstanceGroup as aR, RecordingSession as aS, injectSessionFrameResolver as aT, cloneRecordingSession as aU, makeCameraFromDict as aV, Identity as aW, Category as aX, Embedding as aY, Instance3D as aZ, PredictedInstance3D as a_, SHAPE_VIDEO_MATCHER as aa, setFsResolver as ab, type FsResolver as ac, type MergeStrategy as ad, _relinkFromPredicted as ae, _annotationCentroidXy as af, _findAnnotationMatches as ag, _findAnnotationLinkMatches as ah, _resolveMergedIsNegative as ai, _registerCentroidFactory as aj, _registerBboxFactory as ak, type Point as al, type PredictedPoint as am, type PointsArray as an, type PredictedPointsArray as ao, type PointColumns as ap, pointsEmpty as aq, predictedPointsEmpty as ar, clonePoint as as, pointsFromArray as at, predictedPointsFromArray as au, PointView as av, pointsFromDict as aw, predictedPointsFromDict as ax, type NodeOrIndex as ay, EXISTS_TTL_MS as az, Symmetry as b, LazyFrameList as b0, _registerMaskFactory as b1, AnnotationType as b2, type Geometry as b3, type ROIOptions as b4, rasterizeGeometry as b5, encodeWkb as b6, decodeWkb as b7, PredictedROI as b8, encodeRle as b9, type VideoCacheOptions as bA, type PixelDtype as bB, type PixelTypedArray as bC, type RawPixelFrame as bD, type GetRawFrameOptions as bE, type VideoBackend as bF, type LabelsDict as bG, toDict as bH, fromDict as bI, cropPoints as bJ, uncropPoints as bK, type CropRect as bL, type FlatPoints as bM, type PointPairs as bN, cropFrame as bO, detectGrayscale as bP, grayscaleFrame as bQ, type FrameLike as bR, type RawFrame as bS, type Fill as bT, type RangeSource as bU, type MetadataColumn as bV, type MetadataKind as bW, decodeRle as ba, resizeNearest as bb, traceMaskContours as bc, groupRingsIntoPolygons as bd, type SegmentationMaskOptions as be, type UserSegmentationMaskOptions as bf, UserSegmentationMask as bg, PredictedSegmentationMask as bh, type BboxPadding as bi, type BboxFromInstanceOptions as bj, type BoundingBoxOptions as bk, UserBoundingBox as bl, PredictedBoundingBox as bm, normalizeCentroidSource as bn, getCentroidSkeleton as bo, CENTROID_SKELETON as bp, type CentroidOptions as bq, UserCentroid as br, PredictedCentroid as bs, type LabelImageObjectInfo as bt, type LabelImageOptions as bu, UserLabelImage as bv, PredictedLabelImage as bw, normalizeLabelIds as bx, type VideoFrame as by, type GetFrameOptions as bz, SlpFormatError as c, SLP_FORMAT_ID_LIMIT as d, SLP_SUPPORTED_FEATURES as e, SlpFormat3ChoiceError as f, SlpViewOnlyError as g, SlpTableError as h, type Format3Access as i, type Format3Option as j, type SlpSourceFormat as k, Labels as l, LabeledFrame as m, LabelsSet as n, PredictedInstance as o, LabelImage as p, SegmentationMask as q, LEGACY_HIDDEN_MODES as r, type LegacyHidden as s, type LegacyPointsOptions as t, type RecordMetadata as u, type RecordMetadataValue as v, SkeletonMatchMethod as w, InstanceMatchMethod as x, TrackMatchMethod as y, VideoMatchMethod as z };

@@ -1,5 +1,5 @@
-import { F as FrameGroup, S as Skeleton, T as Track, a as Format3Summary, P as PreviewMetadata } from './dictionary-WVWQb5HE.js';
-export { E as Edge, i as Format3Access, j as Format3Option, L as LOSSLESS_FORMAT3_ASKS, M as MetadataKindsByTable, N as Node, d as SLP_FORMAT_ID_LIMIT, e as SLP_SUPPORTED_FEATURES, f as SlpFormat3ChoiceError, c as SlpFormatError, k as SlpSourceFormat, h as SlpTableError, g as SlpViewOnlyError, b as Symmetry } from './dictionary-WVWQb5HE.js';
+import { F as FrameGroup, S as Skeleton, T as Track, a as Format3Summary, P as PreviewMetadata } from './dictionary-BXfv8hNr.js';
+export { E as Edge, i as Format3Access, j as Format3Option, L as LOSSLESS_FORMAT3_ASKS, M as MetadataKindsByTable, N as Node, d as SLP_FORMAT_ID_LIMIT, e as SLP_SUPPORTED_FEATURES, f as SlpFormat3ChoiceError, c as SlpFormatError, k as SlpSourceFormat, h as SlpTableError, g as SlpViewOnlyError, b as Symmetry } from './dictionary-BXfv8hNr.js';
 
 /**
  * jsfive-based HDF5 file interface.

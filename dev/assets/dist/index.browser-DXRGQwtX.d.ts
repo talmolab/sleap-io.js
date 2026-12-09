@@ -1,4 +1,4 @@
-import { bE as VideoBackend, bT as RangeSource$1, bz as GetFrameOptions, by as VideoFrame, k as SlpSourceFormat, bU as MetadataColumn, l as Labels, V as Video, S as Skeleton, T as Track, aE as SuggestionFrame, aW as Identity, aX as Category, aS as RecordingSession, a$ as LazyDataStore, m as LabeledFrame, bV as MetadataKind, bC as RawPixelFrame, bB as PixelTypedArray, bK as CropRect, bS as Fill, bA as PixelDtype, bD as GetRawFrameOptions, ac as FsResolver, bL as FlatPoints, bM as PointPairs, bv as UserLabelImage, j as Format3Option, t as LegacyPointsOptions, n as LabelsSet, b3 as Geometry, R as ROI, I as Instance, q as SegmentationMask, o as PredictedInstance, p as LabelImage, B as BoundingBox } from './dictionary-WVWQb5HE.js';
+import { bF as VideoBackend, bU as RangeSource$1, bz as GetFrameOptions, by as VideoFrame, bA as VideoCacheOptions, k as SlpSourceFormat, bV as MetadataColumn, l as Labels, V as Video, S as Skeleton, T as Track, aE as SuggestionFrame, aW as Identity, aX as Category, aS as RecordingSession, a$ as LazyDataStore, m as LabeledFrame, bW as MetadataKind, bD as RawPixelFrame, bC as PixelTypedArray, bL as CropRect, bT as Fill, bB as PixelDtype, bE as GetRawFrameOptions, ac as FsResolver, bM as FlatPoints, bN as PointPairs, bv as UserLabelImage, j as Format3Option, t as LegacyPointsOptions, n as LabelsSet, b3 as Geometry, R as ROI, I as Instance, q as SegmentationMask, o as PredictedInstance, p as LabelImage, B as BoundingBox } from './dictionary-BXfv8hNr.js';
 import { CustomVideoDecoder, EncodedPacket } from 'mediabunny';
 
 /**
@@ -179,6 +179,11 @@ declare function computeCacheWindow(start: number, end: number, target: number, 
  */
 declare function markViewed(viewed: Set<number>, frame: number, capacity: number): void;
 /**
+ * Drop the oldest entries of the `viewed` set beyond `capacity` (after the
+ * cache shrank). Dropped frames stay cached, unprotected.
+ */
+declare function trimViewed(viewed: Set<number>, capacity: number): void;
+/**
  * The cache key to evict when the cache is full: the least recently used frame
  * that is NOT protected (not in `protectedFrames`), else the least recently used
  * frame overall. `keysInLruOrder` is the cache `Map`'s keys (oldest first).
@@ -219,6 +224,129 @@ declare function nextUncached(from: number, length: number, has: (index: number)
  * `Mp4BoxVideoBackend.decodeAhead`.
  */
 declare function shouldDecodeAhead(fromFrame: number, length: number, margin: number, has: (index: number) => boolean): boolean;
+
+/**
+ * What a backend gives a {@link FrameCacheBudget} when it joins: a way to free
+ * its own cached data. Implemented by the backends; applications do not call
+ * it.
+ */
+interface FrameCacheBudgetMember {
+    /**
+     * Evict cached data until at least `bytes` are freed or nothing evictable
+     * is left, in the backend's own eviction order, reporting each removal to
+     * its {@link FrameCacheShare}. Must not evict the frame the backend's
+     * `getFrame` returned last (callers may still be drawing it). Returns the
+     * bytes freed.
+     */
+    evictForBudget(bytes: number): number;
+}
+/**
+ * A memory budget shared by the frame caches of several video backends, so
+ * that the total held across every open video stays bounded without closing
+ * any of them. Pass the same instance as `cacheBudget` to each backend (or to
+ * `createVideoBackend` / `loadVideo` / `loadSlp`).
+ *
+ * Each backend still evicts within its own size (`cacheSize`, `cacheBytes`,
+ * ...). In addition, whenever a backend's cache grows and the total of all
+ * members is over {@link maxBytes}, the budget evicts from the other members,
+ * least recently used video first (a video is used when `getFrame` or
+ * `decodeAhead` is called on it), until the total fits. The video that is
+ * adding frames is never evicted by the budget, so a decode never loses the
+ * frame it is decoding; it is bounded by its own cache size. Nor is each
+ * video's most recently returned frame, so a returned frame stays valid as
+ * `getFrame` documents. The total can therefore exceed `maxBytes` by at most
+ * the part of the active video's own cache above it plus one frame per other
+ * video; keep per-video sizes below the budget for a strict bound.
+ *
+ * The budget holds its members weakly: it does not keep a backend alive. A
+ * backend dropped without `close()` stays a member (its frames remain
+ * evictable) until it is garbage collected; then its remaining bytes are
+ * given back and it no longer counts in {@link memberCount}. `close()` is
+ * still the prompt way to leave.
+ *
+ * Bytes counted: 4 per pixel for an `ImageBitmap` (its decoded size), the
+ * buffer size of `ImageData`, decoded TIFF pixels and read image bytes.
+ *
+ * ```ts
+ * const cacheBudget = new FrameCacheBudget(1024 ** 3); // 1 GiB for all videos
+ * const a = await createVideoBackend(fileA, { cacheBudget });
+ * const b = await createVideoBackend(fileB, { cacheBudget });
+ * ```
+ */
+declare class FrameCacheBudget {
+    private max;
+    private total;
+    private clock;
+    private enforcing;
+    /** Every live member's state; holds no member strongly. */
+    private readonly states;
+    private readonly byMember;
+    private readonly registry;
+    /** @param maxBytes Total bytes the members may hold (finite, at least 0). */
+    constructor(maxBytes: number);
+    /** The budget in bytes. */
+    get maxBytes(): number;
+    /** Bytes currently held by all members together. */
+    get totalBytes(): number;
+    /**
+     * Number of backends sharing this budget: joined, not closed and not
+     * garbage collected.
+     */
+    get memberCount(): number;
+    /**
+     * Change the budget. A smaller one evicts at once, least recently used
+     * video first (still sparing each video's most recently returned frame).
+     */
+    setMaxBytes(maxBytes: number): void;
+    /**
+     * Add a backend. Called by the backends' constructors; the returned share
+     * is how the backend reports what it holds.
+     */
+    join(member: FrameCacheBudgetMember): FrameCacheShare;
+    /** @internal */
+    _add(member: FrameCacheBudgetMember, bytes: number): void;
+    /** @internal */
+    _remove(member: FrameCacheBudgetMember, bytes: number): void;
+    /** @internal */
+    _touch(member: FrameCacheBudgetMember): void;
+    /** @internal */
+    _leave(member: FrameCacheBudgetMember): void;
+    /** @internal */
+    _bytesOf(member: FrameCacheBudgetMember): number;
+    /**
+     * Drop a member's state and give back its bytes: on leave, and when the
+     * member was garbage collected (the finalization registry calls this).
+     */
+    private forget;
+    /** Forget members already collected whose finalizer has not run yet. */
+    private sweep;
+    /**
+     * While over budget, ask members other than `adding`, least recently used
+     * first, to evict the excess.
+     */
+    private enforce;
+}
+/**
+ * One backend's handle on a {@link FrameCacheBudget}: it reports the bytes it
+ * caches and when it is used, and leaves the budget when closed. Every method
+ * is a no-op after {@link leave}.
+ */
+declare class FrameCacheShare {
+    private readonly budget;
+    private readonly member;
+    private left;
+    constructor(budget: FrameCacheBudget, member: FrameCacheBudgetMember);
+    /** Bytes this backend holds, as reported. */
+    get bytes(): number;
+    /** Report `bytes` newly cached (may evict other members' frames). */
+    add(bytes: number): void;
+    /** Report `bytes` no longer cached. */
+    remove(bytes: number): void;
+    /** Mark this backend as the most recently used. */
+    touch(): void;
+    /** Leave the budget (on close), giving back everything still counted. */
+    leave(): void;
+}
 
 declare class Mp4BoxVideoBackend implements VideoBackend {
     filename: string;
@@ -271,14 +399,24 @@ declare class Mp4BoxVideoBackend implements VideoBackend {
     private aheadScheduled;
     /** Extra HTTP headers (e.g. Authorization) applied to every byte fetch. */
     private headers;
+    /** Bumped by {@link clearCache}; lets a read notice its frame was closed. */
+    private cacheEpoch;
+    /** This backend's part of a shared {@link FrameCacheBudget}, if any. */
+    private share;
+    /** `samples` index of the frame {@link getFrame} returned last. */
+    private lastReturned;
     constructor(source: string | File | Blob | RangeSource$1, options?: {
         cacheSize?: number;
         lookahead?: number;
+        /** Memory budget shared with other backends' frame caches. */
+        cacheBudget?: FrameCacheBudget;
         headers?: Record<string, string>;
         /** Display name when the source carries none (e.g. a {@link RangeSource}). */
         filename?: string;
     });
     getFrame(frameIndex: number, opts?: GetFrameOptions): Promise<VideoFrame | null>;
+    /** One attempt of {@link getFrame}, for a `samples` index. */
+    private readFrame;
     /**
      * Return a cached frame to a caller: touch it as most-recently-used and, for
      * a non-pinned read, mark it viewed so later decode windows don't evict it.
@@ -311,6 +449,21 @@ declare class Mp4BoxVideoBackend implements VideoBackend {
      * Clamps to the valid range; returns 0 before samples are parsed.
      */
     nearestKeyframe(frameIndex: number): number;
+    /**
+     * Close and drop every cached frame, keeping the parsed sample table, the
+     * decoder config and the byte source (see {@link VideoBackend.clearCache}).
+     * Decode-ahead in flight is cancelled; a demand decode in flight caches the
+     * frames it still produces, and its {@link getFrame} decodes its frame again
+     * if this closed it.
+     */
+    clearCache(): void;
+    /**
+     * Change `cacheSize` and/or `lookahead` (see
+     * {@link VideoBackend.setCacheOptions}); other options are ignored. A
+     * smaller cache evicts at once, speculative frames before viewed ones, as
+     * a full cache does.
+     */
+    setCacheOptions(options: VideoCacheOptions): void;
     close(): void;
     private init;
     private openSource;
@@ -321,6 +474,15 @@ declare class Mp4BoxVideoBackend implements VideoBackend {
     private readSampleDataByDecodeOrder;
     private decodeRange;
     private addToCache;
+    /** Close and forget one cached frame; returns the bytes it held. */
+    private dropFrame;
+    /** Decoded size of a cached frame (read it before closing the bitmap). */
+    private frameBytes;
+    /**
+     * Evict for the shared budget, in the order a full cache evicts (frames
+     * never returned first, oldest first), sparing the frame returned last.
+     */
+    private evictForBudget;
 }
 
 /**
@@ -462,6 +624,8 @@ interface WorkerBackendParams {
     lookahead?: number;
     /** Injectable worker factory (defaults to the real blob worker). For tests. */
     createWorker?: () => WorkerLike;
+    /** Memory budget shared with other backends' frame caches. */
+    cacheBudget?: FrameCacheBudget;
 }
 declare class WorkerMp4BoxBackend implements VideoBackend {
     filename: string;
@@ -492,6 +656,14 @@ declare class WorkerMp4BoxBackend implements VideoBackend {
     private aheadReqId;
     private aheadInFlight;
     private closed;
+    /** Bumped by {@link clearCache}; lets a read notice its frame was closed. */
+    private cacheEpoch;
+    /** `samples` index of the newest non-pinned read that missed the cache. */
+    private latestDemand;
+    /** This backend's part of a shared {@link FrameCacheBudget}, if any. */
+    private share;
+    /** `samples` index of the frame {@link getFrame} returned last. */
+    private lastReturned;
     /** Resolves once the worker reports `ready`; rejects on `unsupported`. */
     readonly ready: Promise<void>;
     private resolveReady;
@@ -507,6 +679,8 @@ declare class WorkerMp4BoxBackend implements VideoBackend {
     private onBitmap;
     private onDecodeSettled;
     getFrame(frameIndex: number, opts?: GetFrameOptions): Promise<VideoFrame | null>;
+    /** One attempt of {@link getFrame} (public frame index). */
+    private readFrame;
     /**
      * Bookkeeping for a frame handed to a caller: if it is (still) the cached
      * bitmap, touch it as most-recently-used and, for a non-pinned read, mark it
@@ -517,6 +691,30 @@ declare class WorkerMp4BoxBackend implements VideoBackend {
     nearestKeyframe(frameIndex: number): number;
     getFrameTimes(): Promise<number[] | null>;
     private addToCache;
+    /** Close and forget one cached frame; returns the bytes it held. */
+    private dropFrame;
+    /** Decoded size of a cached frame (read it before closing the bitmap). */
+    private frameBytes;
+    /**
+     * Evict for the shared budget, in the order a full cache evicts (frames
+     * never returned first, oldest first), sparing the frame returned last.
+     */
+    private evictForBudget;
+    /**
+     * Change `cacheSize` and/or `lookahead` (see
+     * {@link VideoBackend.setCacheOptions}); other options are ignored. They
+     * apply to reads posted from now on; a smaller cache evicts at once,
+     * speculative frames before viewed ones, as a full cache does.
+     */
+    setCacheOptions(options: VideoCacheOptions): void;
+    /**
+     * Close and drop every cached frame; the worker keeps its decoder and byte
+     * source (see {@link VideoBackend.clearCache}). Decode-ahead in flight is
+     * aborted. Bitmaps the worker still sends for reads in flight are cached
+     * as usual, and a pending {@link getFrame} whose frame this closed reads it
+     * again.
+     */
+    clearCache(): void;
     close(): void;
 }
 
@@ -533,6 +731,8 @@ declare class WorkerMp4BoxBackend implements VideoBackend {
 
 interface MediaBunnyOptions {
     cacheSize?: number;
+    /** Memory budget shared with other backends' frame caches. */
+    cacheBudget?: FrameCacheBudget;
 }
 declare class MediaBunnyVideoBackend implements VideoBackend {
     filename: string | string[];
@@ -548,6 +748,12 @@ declare class MediaBunnyVideoBackend implements VideoBackend {
     private cacheSize;
     private frameCount;
     private decodingPromise;
+    /** Bumped by {@link clearCache}; lets a read notice its frame was closed. */
+    private cacheEpoch;
+    /** This backend's part of a shared {@link FrameCacheBudget}, if any. */
+    private share;
+    /** Index of the frame {@link getFrame} returned last. */
+    private lastReturned;
     constructor(filename: string | string[], options?: MediaBunnyOptions);
     static fromUrl(url: string, options?: MediaBunnyOptions & {
         headers?: Record<string, string>;
@@ -563,13 +769,42 @@ declare class MediaBunnyVideoBackend implements VideoBackend {
     static fromRangeSource(rangeSource: RangeSource$1, filename: string, options?: MediaBunnyOptions): Promise<MediaBunnyVideoBackend>;
     private initialize;
     getFrame(frameIndex: number): Promise<VideoFrame | null>;
+    /** One attempt of {@link getFrame}. */
+    private readFrame;
     private decodeSingleFrame;
     prefetch(startIndex: number, endIndex: number): Promise<void>;
     getFrames(startIndex: number, endIndex: number): Promise<Map<number, ImageBitmap>>;
     private decodeRange;
     getFrameTimes(): Promise<number[] | null>;
     get numFrames(): number;
+    /**
+     * Close and drop every cached frame, keeping the demuxer, the sample sink
+     * and the frame time index (see {@link VideoBackend.clearCache}). Frames a
+     * {@link prefetch} in flight still decodes are cached as usual.
+     */
+    clearCache(): void;
     close(): void;
+    /**
+     * Change `cacheSize` (see {@link VideoBackend.setCacheOptions}); other
+     * options are ignored. A smaller cache evicts its oldest frames at once.
+     */
+    setCacheOptions(options: VideoCacheOptions): void;
+    /** Close and forget one cached frame; returns the bytes it held. */
+    private dropFrame;
+    /** Decoded size of a cached frame (read it before closing the bitmap). */
+    private frameBytes;
+    /** Record `frameIndex` as the frame returned last (see evictForBudget). */
+    private returned;
+    /**
+     * Evict for the shared budget, oldest frames first, sparing the frame
+     * returned last.
+     */
+    private evictForBudget;
+    /**
+     * Cache a decoded frame and return the cached one: when the frame is
+     * already cached (decoded twice by concurrent reads), the copy already
+     * there stays (a caller may hold it) and the new one is closed.
+     */
     private cacheFrame;
 }
 
@@ -614,6 +849,8 @@ declare function configureWebDemuxer(config: WebDemuxerConfig): void;
 declare function isWebDemuxerConfigured(): boolean;
 interface AviVideoOptions {
     cacheSize?: number;
+    /** Memory budget shared with other backends' frame caches. */
+    cacheBudget?: FrameCacheBudget;
 }
 declare class AviVideoBackend implements VideoBackend {
     filename: string | string[];
@@ -630,6 +867,12 @@ declare class AviVideoBackend implements VideoBackend {
     private decodeQueue;
     /** Newest requested frame — lets an in-flight decode bail during a scrub. */
     private latestRequested;
+    /** Bumped by {@link clearCache}; lets a read notice its frame was closed. */
+    private cacheEpoch;
+    /** This backend's part of a shared {@link FrameCacheBudget}, if any. */
+    private share;
+    /** Index of the frame {@link getFrame} returned last. */
+    private lastReturned;
     constructor(filename: string | string[], options?: AviVideoOptions);
     static fromBlob(blob: Blob, filename: string, options?: AviVideoOptions): Promise<AviVideoBackend>;
     static fromUrl(url: string, options?: AviVideoOptions): Promise<AviVideoBackend>;
@@ -645,12 +888,42 @@ declare class AviVideoBackend implements VideoBackend {
         signal?: AbortSignal;
         pinned?: boolean;
     }): Promise<VideoFrame | null>;
+    /** One attempt of {@link getFrame}. */
+    private readFrame;
     /** Serialize decodes: one `VideoDecoder`/packet-read at a time. */
     private enqueue;
     private decodeMjpegFrame;
     private decodeWebCodecsFrame;
     get numFrames(): number;
+    /**
+     * Close and drop every cached frame, keeping the demuxer and decoder
+     * config (see {@link VideoBackend.clearCache}). A decode in flight caches
+     * the frames it still produces, and its {@link getFrame} decodes its frame
+     * again if this closed it.
+     */
+    clearCache(): void;
     close(): void;
+    /**
+     * Change `cacheSize` (see {@link VideoBackend.setCacheOptions}); other
+     * options are ignored. A smaller cache evicts its oldest frames at once.
+     */
+    setCacheOptions(options: VideoCacheOptions): void;
+    /** Close and forget one cached frame; returns the bytes it held. */
+    private dropFrame;
+    /** Decoded size of a cached frame (read it before closing the bitmap). */
+    private frameBytes;
+    /** Record `frameIndex` as the frame returned last (see evictForBudget). */
+    private returned;
+    /**
+     * Evict for the shared budget, oldest frames first, sparing the frame
+     * returned last.
+     */
+    private evictForBudget;
+    /**
+     * Cache a decoded frame and return the cached one: when the frame is
+     * already cached, the copy already there stays (a caller may hold it) and
+     * the new one is closed.
+     */
     private cacheFrame;
 }
 
@@ -2557,6 +2830,8 @@ interface ImageVideoOptions {
      * {@link ImageVideoBackend.displayRange}).
      */
     displayRange?: DisplayRange;
+    /** Memory budget shared with other backends' frame caches. */
+    cacheBudget?: FrameCacheBudget;
 }
 /**
  * Indices to prefetch around `current`, biased ahead in the direction of travel
@@ -2590,6 +2865,8 @@ declare class ImageVideoBackend implements VideoBackend {
      * callers normally ignore it.
      */
     lastPrefetch: Promise<void>;
+    /** This backend's part of a shared {@link FrameCacheBudget}, if any. */
+    private share;
     private constructor();
     /**
      * Build a backend, inferring `shape` by decoding `filename[0]` once (cached)
@@ -2663,6 +2940,26 @@ declare class ImageVideoBackend implements VideoBackend {
      * the backend if not.
      */
     probeFirstFrame(): Promise<boolean>;
+    /**
+     * Drop both cache tiers (read bytes and decoded frames), keeping the file
+     * list and reader (see {@link VideoBackend.clearCache}). Read-ahead stops
+     * starting new reads; reads already in flight still land in the bytes tier.
+     * Frames returned earlier stay usable (`ImageData` is never closed).
+     */
+    clearCache(): void;
+    /**
+     * Change `bytesCacheBytes`, `decodedCacheBytes`, `prefetchAhead` and/or
+     * `prefetchBehind` (see {@link VideoBackend.setCacheOptions}); other
+     * options are ignored. A smaller tier evicts its least recently used
+     * entries at once; read-ahead sizes apply from the next `getFrame`.
+     */
+    setCacheOptions(options: VideoCacheOptions): void;
+    /**
+     * Evict for the shared budget: decoded frames first (rebuilt from the bytes
+     * tier without a read), then read bytes, least recently used first.
+     * `ImageData` is never closed, so frames returned earlier stay usable.
+     */
+    private evictForBudget;
     close(): void;
 }
 
@@ -3284,6 +3581,8 @@ interface TiffVideoOptions {
     cacheBytes?: number;
     /** Frames to decode ahead of a `getFrame` in the direction of travel (default 1; 0 disables). */
     prefetchAhead?: number;
+    /** Memory budget shared with other backends' frame caches. */
+    cacheBudget?: FrameCacheBudget;
 }
 /** Inputs {@link TiffVideoBackend.create} accepts. */
 type TiffSource = string | File | Blob | RangeSource$1 | ByteSource;
@@ -3330,6 +3629,8 @@ declare class TiffVideoBackend implements VideoBackend {
     private rgbaCache;
     private inflight;
     private fullArray;
+    /** Bytes of {@link fullArray} once it has been decoded and kept, else 0. */
+    private fullArrayBytes;
     private fullArrayBudget;
     private explicitRange;
     private autoRange;
@@ -3340,6 +3641,8 @@ declare class TiffVideoBackend implements VideoBackend {
     private prefetchGen;
     private lastIndex;
     private closed;
+    /** This backend's part of a shared {@link FrameCacheBudget}, if any. */
+    private share;
     private constructor();
     /**
      * Open a TIFF as a video: reads the header, page 0 and the series metadata
@@ -3395,6 +3698,30 @@ declare class TiffVideoBackend implements VideoBackend {
     getRawFrame(frameIndex: number, opts?: GetRawFrameOptions): Promise<RawPixelFrame | null>;
     /** Cheap liveness probe: resolves page 0's tags (no pixel decode). */
     probeFirstFrame(): Promise<boolean>;
+    /**
+     * Drop the decoded frames (native and display tiers, and a whole-stack
+     * array kept for HWT/CHWT layouts), keeping the open source, the parsed
+     * page index and the display range (see {@link VideoBackend.clearCache}).
+     * Read-ahead stops; decodes already in flight still land in the cache.
+     * Frames returned earlier stay usable (`ImageData` is never closed).
+     */
+    clearCache(): void;
+    /**
+     * Change `cacheBytes` and/or `prefetchAhead` (see
+     * {@link VideoBackend.setCacheOptions}); other options are ignored. A
+     * smaller budget evicts the least recently used frames at once (and a kept
+     * whole-stack array that no longer fits); `prefetchAhead` applies from the
+     * next `getFrame`.
+     */
+    setCacheOptions(options: VideoCacheOptions): void;
+    /** Forget the kept whole-stack array (a decode in flight keeps running). */
+    private dropFullArray;
+    /**
+     * Evict for the shared budget: display frames first, then native frames,
+     * least recently used first, then a kept whole-stack array. `ImageData`
+     * and raw frames are never closed, so frames returned earlier stay usable.
+     */
+    private evictForBudget;
     /**
      * Release the source. Reads still in flight resolve `null` (like the
      * worker MP4 backend's pending reads) and cache nothing; later reads return
@@ -3475,7 +3802,18 @@ declare const TIFF_EXTENSIONS: string[];
  * {@link CreateVideoBackendOptions.filename}).
  */
 type VideoSource = string | string[] | File | Blob | File[] | Blob[] | RangeSource$1;
-interface CreateVideoBackendOptions {
+/**
+ * Frame-cache settings {@link createVideoBackend} (and `loadVideo` /
+ * `loadSlp`) hand to the backend they build: the sizes of
+ * {@link VideoCacheOptions}, under the backends' own option names (each
+ * backend takes the ones that apply to it), and a {@link FrameCacheBudget}
+ * shared with other videos. Left out, every backend keeps its defaults.
+ */
+interface VideoBackendCacheOptions extends VideoCacheOptions {
+    /** Memory budget shared with other videos' frame caches. */
+    cacheBudget?: FrameCacheBudget;
+}
+interface CreateVideoBackendOptions extends VideoBackendCacheOptions {
     dataset?: string;
     embedded?: boolean;
     frameNumbers?: number[];
@@ -3687,6 +4025,17 @@ declare class CropVideoBackend implements VideoBackend {
     toSourceCoords<T extends FlatPoints>(points: T): T;
     toSourceCoords(points: PointPairs): [number, number][];
     /**
+     * Forward to the wrapped backend's `clearCache` (a no-op when it has
+     * none). An inner shared by several crops (`shareDecode`) is cleared for
+     * all of them.
+     */
+    clearCache(): void;
+    /**
+     * Forward to the wrapped backend's `setCacheOptions` (a no-op when it has
+     * none).
+     */
+    setCacheOptions(options: VideoCacheOptions): void;
+    /**
      * Release this wrapper's handle and the inner's, if owned.
      *
      * Cascades to `inner.close()` only when {@link ownsInner} (a shared-decode
@@ -3851,6 +4200,16 @@ declare class GrayscaleVideoBackend implements VideoBackend {
      * detection runs on `frameSrc` (already decoded by the caller) directly.
      */
     private resolveAutodetect;
+    /**
+     * Forward to the wrapped backend's `clearCache` (a no-op when it has
+     * none).
+     */
+    clearCache(): void;
+    /**
+     * Forward to the wrapped backend's `setCacheOptions` (a no-op when it has
+     * none).
+     */
+    setCacheOptions(options: VideoCacheOptions): void;
     /** Release this wrapper's handle by releasing the inner's (always cascades). */
     close(): void;
 }
@@ -4193,6 +4552,13 @@ declare function loadSlp(source: SlpSource, options?: {
     repairPointSpans?: boolean;
     onProgress?: (current: number, total: number, message?: string) => void;
     format3?: Format3Option;
+    /**
+     * Frame-cache sizes and a shared `FrameCacheBudget` for the video
+     * backends `loadSlp` opens itself (see `VideoBackendCacheOptions`). The
+     * browser streaming reader opens only embedded videos, which keep no
+     * decoded-frame cache, so there it has no effect.
+     */
+    videoCache?: VideoBackendCacheOptions;
 } & LegacyPointsOptions): Promise<Labels>;
 /**
  * Save labels to a SLEAP labels file (.slp).
@@ -4324,6 +4690,8 @@ declare function loadSlpSet(sources: string[] | Record<string, string>, options?
     openVideos?: boolean;
     h5?: OpenH5Options;
     format3?: Format3Option;
+    /** See `loadSlp`: one budget passed here is shared by every file's videos. */
+    videoCache?: VideoBackendCacheOptions;
 } & LegacyPointsOptions): Promise<LabelsSet>;
 /**
  * Save all labels in a LabelsSet to their respective file paths.
@@ -4356,8 +4724,11 @@ declare function saveSlpSet(labelsSet: LabelsSet, options?: {
      */
     savedToSource?: boolean;
 }): Promise<void>;
-/** Options for {@link loadVideo}. */
-interface LoadVideoOptions {
+/**
+ * Options for {@link loadVideo}. The frame-cache sizes and `cacheBudget` of
+ * {@link VideoBackendCacheOptions} are forwarded to the backend.
+ */
+interface LoadVideoOptions extends VideoBackendCacheOptions {
     /** HDF5 dataset path for embedded videos. */
     dataset?: string;
     /** Whether to open the backend (default: true). */
@@ -5803,4 +6174,4 @@ declare function copySourceMark(from: object | null | undefined, to: object | nu
  */
 declare function setSourceAccess(labels: Labels, access: SlpSourceFormat["access"]): number;
 
-export { detectRank4Format as $, SeqHeader as A, SeqIndex as B, type Config as C, type DlcFileSystem as D, BlobByteSource as E, RangeByteSource as F, openByteSource as G, setFileByteSourceFactory as H, type ImageBytesReader as I, hasFileByteSourceFactory as J, createFileByteSource as K, LibavH264Decoder as L, MemoryByteSource as M, type ByteSource as N, type ByteSourceInput as O, type PaletteName as P, type FileByteSourceFactory as Q, type ReadCocoOptions as R, SeqVideoBackend as S, TiffVideoBackend as T, UrlByteSource as U, type VideoOptions as V, type TiffVideoOptions as W, type TiffSource as X, TIFF_LAYOUTS as Y, isTiffLayout as Z, detectRank3Format as _, type RenderOptions as a, computeCacheWindow as a$, type TiffLayout as a0, type TiffSeriesInfo as a1, TiffFile as a2, isTiffBytes as a3, type TiffPage as a4, type DecodedPage as a5, UnsupportedVideoFormatError as a6, UnsupportedTiffError as a7, TiffFormatError as a8, type UnsupportedTiffFeature as a9, isRangeSource as aA, serviceRangeBridge as aB, serviceWriteBridge as aC, serviceTruncateBridge as aD, type StreamingH5Source as aE, type RangeSource as aF, type RangeSink as aG, readSlpStreaming as aH, StreamingIncompleteError as aI, SlpPointSpanError as aJ, type PointSpanMismatch as aK, copySourceMark as aL, sourceMarkOf as aM, setSourceAccess as aN, type EditListEntry as aO, editListStartTime as aP, countHiddenLeadingSamples as aQ, Mp4BoxVideoBackend as aR, type Mp4Sample as aS, type SerializableDecoderConfig as aT, type Mp4ParseResult as aU, type FeedEntry as aV, type ReadRegion as aW, findKeyframeBefore as aX, planDecodeRange as aY, CACHE_WINDOW_BEHIND as aZ, viewedFrameCapacity as a_, rawToRgba as aa, pixelMinMax as ab, cropRawFrame as ac, selectRawChannel as ad, type DisplayRange as ae, type RawToRgbaOptions as af, createVideoBackend as ag, IMAGE_EXTENSIONS as ah, TIFF_EXTENSIONS as ai, type VideoBackendType as aj, type VideoSource as ak, type CreateVideoBackendOptions as al, CropVideoBackend as am, type CropWrapOptions as an, GrayscaleVideoBackend as ao, type GrayscaleWrapOptions as ap, parseGdrive as aq, urlFromConfirmation as ar, checkDownloadHost as as, openGdrive as at, DEFAULT_MAX_BYTES as au, StreamingH5File as av, StreamingH5Writer as aw, openStreamingH5 as ax, openH5Worker as ay, isStreamingSupported as az, type RGB as b, saveSlpMergedFromStores as b$, markViewed as b0, pickEvictionVictim as b1, selectFeedSamples as b2, planReadRegions as b3, readSamplesByDecodeOrder as b4, nextUncached as b5, shouldDecodeAhead as b6, type ByteSourceDescriptor as b7, type WorkerInMessage as b8, type WorkerOutMessage as b9, loadNwb as bA, loadSlpSet as bB, saveSlpSet as bC, type LoadVideoOptions as bD, loadVideo as bE, loadLabelImages as bF, setLabelImageFileReader as bG, type PagesAs as bH, type LoadLabelImagesOptions as bI, type LabelImageFileReader as bJ, saveSlpToBytes as bK, resolveSlpVersion as bL, setV3Defaults as bM, getV3Defaults as bN, V3_DEFAULTS_ENV as bO, type SlpVersion as bP, type SlpLayout as bQ, ExportCancelled as bR, type EmbedOption as bS, type SlpWriteOptions as bT, type PreviewOption as bU, checkEmbedImageFormat as bV, EMBED_IMAGE_FORMATS as bW, type EmbedImageFormat as bX, saveSlpStructureToBytes as bY, openSlpWriter as bZ, SlpStreamWriter as b_, MP4_DECODE_WORKER_CODE as ba, createDecodeWorker as bb, isWorkerDecodeAvailable as bc, type WorkerLike as bd, type WorkerBackendParams as be, WorkerMp4BoxBackend as bf, type MediaBunnyOptions as bg, MediaBunnyVideoBackend as bh, type WebDemuxerConfig as bi, configureWebDemuxer as bj, isWebDemuxerConfigured as bk, type AviVideoOptions as bl, AviVideoBackend as bm, StreamingHdf5VideoBackend as bn, type ImageFileOrder as bo, selectImageFiles as bp, type ImageVideoOptions as bq, computePrefetchWindow as br, ImageVideoBackend as bs, type ReadLabelsOptions as bt, type WriteLabelsOptions as bu, loadSlp as bv, saveSlp as bw, loadAnalysisH5 as bx, saveAnalysisH5 as by, saveAnalysisH5ToBytes as bz, type RawLabelImage as c, fetchRetrying as c$, saveSlpMergedToSink as c0, type SlpWriteHeader as c1, type AppendStoreOptions as c2, type SlpWriteSink as c3, type MergeStoresOptions as c4, buildSerializableEmbedPlan as c5, type EmbeddedVideoAttrs as c6, type SerializableEmbedEntry as c7, type SerializableEncodeEntry as c8, type SerializableEmbedPlan as c9, type InPlaceWritable as cA, type DatasetMetaLike as cB, isAnalysisH5File as cC, readNwb as cD, isNwbFile as cE, labelsToCsv as cF, saveLabelsCsv as cG, type CsvExportOptions as cH, URL_SCHEMES as cI, CLOUD_SCHEMES as cJ, GDRIVE_HOSTS as cK, SENSITIVE_HEADERS as cL, SENSITIVE_QUERY_PARAMS as cM, RETRYABLE_STATUSES as cN, isUrl as cO, isGdriveUrl as cP, redactUrl as cQ, redactedCauseSummary as cR, RemoteIOError as cS, type ResolvedUrl as cT, resolveUrl as cU, statusToMessage as cV, raiseRemote as cW, identityHeaders as cX, stripCrossOriginHeaders as cY, withRetries as cZ, parseRetryAfterMs as c_, appendEncodedVideos as ca, type AppendEncodedVideosOptions as cb, type EncodeFramePayload as cc, type EncodedVideoSink as cd, type ExternalFrameReader as ce, buildLabelTableRows as cf, buildLabelTableUpdate as cg, buildMetadataJson as ch, buildTracksJson as ci, buildSuggestionsJson as cj, buildVideoSignatures as ck, buildExpectedSidecars as cl, checkInPlaceWritable as cm, markSavedToSource as cn, onDiskTableFromMeta as co, onDiskColumnTableFromMeta as cp, onDiskTablesFromFile as cq, writeLabelTablesInPlace as cr, type LabelTable as cs, type LabelTableRows as ct, type LabelTableUpdate as cu, type MarkSavedToSourceOptions as cv, type OnDiskMember as cw, type OnDiskTable as cx, type OnDiskTables as cy, type OnDiskSidecars as cz, configureLibavDecoder as d, drawDiamond as d$, headOrRangeProbe as d0, type GeoJSONFeature as d1, type GeoJSONFeatureCollection as d2, roisToGeoJSON as d3, roisFromGeoJSON as d4, writeGeoJSON as d5, readGeoJSON as d6, type CocoCategory as d7, type CocoImage as d8, type CocoRle as d9, type ReadDlcOptions as dA, type ReadDlcProjectOptions as dB, type DlcDataframe as dC, toNumpy as dD, fromNumpy as dE, labelsFromNumpy as dF, decodeYamlSkeleton as dG, encodeYamlSkeleton as dH, readSkeletonJson as dI, writeSkeletonJson as dJ, readTrainingConfigSkeletons as dK, readTrainingConfigSkeleton as dL, isTrainingConfig as dM, type RGBA as dN, type ColorSpec as dO, type ColorScheme as dP, type MarkerShape as dQ, type Overlay as dR, type VideoOverlay as dS, NAMED_COLORS as dT, PALETTES as dU, getPalette as dV, resolveColor as dW, rgbToCSS as dX, determineColorScheme as dY, drawCircle as dZ, drawSquare as d_, type CocoSegmentation as da, type CocoAnnotation as db, type CocoJson as dc, isCocoData as dd, parseCocoJson as de, createSkeletonFromCategory as df, decodeKeypoints as dg, decodeCompressedRleCounts as dh, decodeCocoRle as di, decodeSegmentation as dj, readCoco as dk, readCocoSet as dl, readDlc as dm, readDlcProject as dn, isDlcData as dp, parseDlcCrop as dq, looksLikeDlcConfig as dr, attachConfigSkeleton as ds, videoSetsStemMap as dt, extractFrameIndex as du, resolveConfig as dv, setSourceVideo as dw, findProjectCsvs as dx, resolveProjectConfigPath as dy, readDlcDataframe as dz, ensureNativeH264Probe as e, drawTriangle as e0, drawCross as e1, drawTrails as e2, getMarkerFunction as e3, MARKER_FUNCTIONS as e4, type DrawTrailsOptions as e5, resolveTrailNode as e6, computeTrails as e7, nTrailPaletteColors as e8, collectTracks as e9, type TrailTarget as ea, type Trail as eb, RenderContext as ec, InstanceContext as ed, drawMasks as ee, drawLabelImage as ef, warn as eg, isDlcProjectPath as eh, readDlcConfig as ei, discoverConfig as ej, clampAlpha as ek, pickColor as el, type LibavDecoderConfig as f, getImageBytesReader as g, resolveVideoSource as h, isLibavDecoderConfigured as i, anchorCandidate as j, derivePrefixSwap as k, applyPrefixSwap as l, resolveFirstExisting as m, nativeH264DecodableSync as n, overrideNativeH264Decodable as o, parsePath as p, formatPath as q, registerLibavH264Decoder as r, setImageBytesReader as s, posixDirname as t, posixBasename as u, videoPathCandidates as v, posixJoin as w, type PosixPath as x, type PrefixSwap as y, type ResolvedVideoSource as z };
+export { detectRank4Format as $, SeqHeader as A, SeqIndex as B, type Config as C, type DlcFileSystem as D, BlobByteSource as E, RangeByteSource as F, openByteSource as G, setFileByteSourceFactory as H, type ImageBytesReader as I, hasFileByteSourceFactory as J, createFileByteSource as K, LibavH264Decoder as L, MemoryByteSource as M, type ByteSource as N, type ByteSourceInput as O, type PaletteName as P, type FileByteSourceFactory as Q, type ReadCocoOptions as R, SeqVideoBackend as S, TiffVideoBackend as T, UrlByteSource as U, type VideoOptions as V, type TiffVideoOptions as W, type TiffSource as X, TIFF_LAYOUTS as Y, isTiffLayout as Z, detectRank3Format as _, type RenderOptions as a, findKeyframeBefore as a$, type TiffLayout as a0, type TiffSeriesInfo as a1, TiffFile as a2, isTiffBytes as a3, type TiffPage as a4, type DecodedPage as a5, UnsupportedVideoFormatError as a6, UnsupportedTiffError as a7, TiffFormatError as a8, type UnsupportedTiffFeature as a9, StreamingH5Writer as aA, openStreamingH5 as aB, openH5Worker as aC, isStreamingSupported as aD, isRangeSource as aE, serviceRangeBridge as aF, serviceWriteBridge as aG, serviceTruncateBridge as aH, type StreamingH5Source as aI, type RangeSource as aJ, type RangeSink as aK, readSlpStreaming as aL, StreamingIncompleteError as aM, SlpPointSpanError as aN, type PointSpanMismatch as aO, copySourceMark as aP, sourceMarkOf as aQ, setSourceAccess as aR, type EditListEntry as aS, editListStartTime as aT, countHiddenLeadingSamples as aU, Mp4BoxVideoBackend as aV, type Mp4Sample as aW, type SerializableDecoderConfig as aX, type Mp4ParseResult as aY, type FeedEntry as aZ, type ReadRegion as a_, rawToRgba as aa, pixelMinMax as ab, cropRawFrame as ac, selectRawChannel as ad, type DisplayRange as ae, type RawToRgbaOptions as af, createVideoBackend as ag, IMAGE_EXTENSIONS as ah, TIFF_EXTENSIONS as ai, type VideoBackendType as aj, type VideoSource as ak, type CreateVideoBackendOptions as al, type VideoBackendCacheOptions as am, CropVideoBackend as an, type CropWrapOptions as ao, GrayscaleVideoBackend as ap, type GrayscaleWrapOptions as aq, FrameCacheBudget as ar, FrameCacheShare as as, type FrameCacheBudgetMember as at, parseGdrive as au, urlFromConfirmation as av, checkDownloadHost as aw, openGdrive as ax, DEFAULT_MAX_BYTES as ay, StreamingH5File as az, type RGB as b, EMBED_IMAGE_FORMATS as b$, planDecodeRange as b0, CACHE_WINDOW_BEHIND as b1, viewedFrameCapacity as b2, computeCacheWindow as b3, markViewed as b4, trimViewed as b5, pickEvictionVictim as b6, selectFeedSamples as b7, planReadRegions as b8, readSamplesByDecodeOrder as b9, loadSlp as bA, saveSlp as bB, loadAnalysisH5 as bC, saveAnalysisH5 as bD, saveAnalysisH5ToBytes as bE, loadNwb as bF, loadSlpSet as bG, saveSlpSet as bH, type LoadVideoOptions as bI, loadVideo as bJ, loadLabelImages as bK, setLabelImageFileReader as bL, type PagesAs as bM, type LoadLabelImagesOptions as bN, type LabelImageFileReader as bO, saveSlpToBytes as bP, resolveSlpVersion as bQ, setV3Defaults as bR, getV3Defaults as bS, V3_DEFAULTS_ENV as bT, type SlpVersion as bU, type SlpLayout as bV, ExportCancelled as bW, type EmbedOption as bX, type SlpWriteOptions as bY, type PreviewOption as bZ, checkEmbedImageFormat as b_, nextUncached as ba, shouldDecodeAhead as bb, type ByteSourceDescriptor as bc, type WorkerInMessage as bd, type WorkerOutMessage as be, MP4_DECODE_WORKER_CODE as bf, createDecodeWorker as bg, isWorkerDecodeAvailable as bh, type WorkerLike as bi, type WorkerBackendParams as bj, WorkerMp4BoxBackend as bk, type MediaBunnyOptions as bl, MediaBunnyVideoBackend as bm, type WebDemuxerConfig as bn, configureWebDemuxer as bo, isWebDemuxerConfigured as bp, type AviVideoOptions as bq, AviVideoBackend as br, StreamingHdf5VideoBackend as bs, type ImageFileOrder as bt, selectImageFiles as bu, type ImageVideoOptions as bv, computePrefetchWindow as bw, ImageVideoBackend as bx, type ReadLabelsOptions as by, type WriteLabelsOptions as bz, type RawLabelImage as c, raiseRemote as c$, type EmbedImageFormat as c0, saveSlpStructureToBytes as c1, openSlpWriter as c2, SlpStreamWriter as c3, saveSlpMergedFromStores as c4, saveSlpMergedToSink as c5, type SlpWriteHeader as c6, type AppendStoreOptions as c7, type SlpWriteSink as c8, type MergeStoresOptions as c9, type MarkSavedToSourceOptions as cA, type OnDiskMember as cB, type OnDiskTable as cC, type OnDiskTables as cD, type OnDiskSidecars as cE, type InPlaceWritable as cF, type DatasetMetaLike as cG, isAnalysisH5File as cH, readNwb as cI, isNwbFile as cJ, labelsToCsv as cK, saveLabelsCsv as cL, type CsvExportOptions as cM, URL_SCHEMES as cN, CLOUD_SCHEMES as cO, GDRIVE_HOSTS as cP, SENSITIVE_HEADERS as cQ, SENSITIVE_QUERY_PARAMS as cR, RETRYABLE_STATUSES as cS, isUrl as cT, isGdriveUrl as cU, redactUrl as cV, redactedCauseSummary as cW, RemoteIOError as cX, type ResolvedUrl as cY, resolveUrl as cZ, statusToMessage as c_, buildSerializableEmbedPlan as ca, type EmbeddedVideoAttrs as cb, type SerializableEmbedEntry as cc, type SerializableEncodeEntry as cd, type SerializableEmbedPlan as ce, appendEncodedVideos as cf, type AppendEncodedVideosOptions as cg, type EncodeFramePayload as ch, type EncodedVideoSink as ci, type ExternalFrameReader as cj, buildLabelTableRows as ck, buildLabelTableUpdate as cl, buildMetadataJson as cm, buildTracksJson as cn, buildSuggestionsJson as co, buildVideoSignatures as cp, buildExpectedSidecars as cq, checkInPlaceWritable as cr, markSavedToSource as cs, onDiskTableFromMeta as ct, onDiskColumnTableFromMeta as cu, onDiskTablesFromFile as cv, writeLabelTablesInPlace as cw, type LabelTable as cx, type LabelTableRows as cy, type LabelTableUpdate as cz, configureLibavDecoder as d, resolveColor as d$, identityHeaders as d0, stripCrossOriginHeaders as d1, withRetries as d2, parseRetryAfterMs as d3, fetchRetrying as d4, headOrRangeProbe as d5, type GeoJSONFeature as d6, type GeoJSONFeatureCollection as d7, roisToGeoJSON as d8, roisFromGeoJSON as d9, resolveConfig as dA, setSourceVideo as dB, findProjectCsvs as dC, resolveProjectConfigPath as dD, readDlcDataframe as dE, type ReadDlcOptions as dF, type ReadDlcProjectOptions as dG, type DlcDataframe as dH, toNumpy as dI, fromNumpy as dJ, labelsFromNumpy as dK, decodeYamlSkeleton as dL, encodeYamlSkeleton as dM, readSkeletonJson as dN, writeSkeletonJson as dO, readTrainingConfigSkeletons as dP, readTrainingConfigSkeleton as dQ, isTrainingConfig as dR, type RGBA as dS, type ColorSpec as dT, type ColorScheme as dU, type MarkerShape as dV, type Overlay as dW, type VideoOverlay as dX, NAMED_COLORS as dY, PALETTES as dZ, getPalette as d_, writeGeoJSON as da, readGeoJSON as db, type CocoCategory as dc, type CocoImage as dd, type CocoRle as de, type CocoSegmentation as df, type CocoAnnotation as dg, type CocoJson as dh, isCocoData as di, parseCocoJson as dj, createSkeletonFromCategory as dk, decodeKeypoints as dl, decodeCompressedRleCounts as dm, decodeCocoRle as dn, decodeSegmentation as dp, readCoco as dq, readCocoSet as dr, readDlc as ds, readDlcProject as dt, isDlcData as du, parseDlcCrop as dv, looksLikeDlcConfig as dw, attachConfigSkeleton as dx, videoSetsStemMap as dy, extractFrameIndex as dz, ensureNativeH264Probe as e, rgbToCSS as e0, determineColorScheme as e1, drawCircle as e2, drawSquare as e3, drawDiamond as e4, drawTriangle as e5, drawCross as e6, drawTrails as e7, getMarkerFunction as e8, MARKER_FUNCTIONS as e9, type DrawTrailsOptions as ea, resolveTrailNode as eb, computeTrails as ec, nTrailPaletteColors as ed, collectTracks as ee, type TrailTarget as ef, type Trail as eg, RenderContext as eh, InstanceContext as ei, drawMasks as ej, drawLabelImage as ek, warn as el, isDlcProjectPath as em, readDlcConfig as en, discoverConfig as eo, clampAlpha as ep, pickColor as eq, type LibavDecoderConfig as f, getImageBytesReader as g, resolveVideoSource as h, isLibavDecoderConfigured as i, anchorCandidate as j, derivePrefixSwap as k, applyPrefixSwap as l, resolveFirstExisting as m, nativeH264DecodableSync as n, overrideNativeH264Decodable as o, parsePath as p, formatPath as q, registerLibavH264Decoder as r, setImageBytesReader as s, posixDirname as t, posixBasename as u, videoPathCandidates as v, posixJoin as w, type PosixPath as x, type PrefixSwap as y, type ResolvedVideoSource as z };
