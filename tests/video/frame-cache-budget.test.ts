@@ -48,6 +48,26 @@ function fakeMember(budget: FrameCacheBudget, size: number) {
   return member;
 }
 
+/** The budget's private state, to drive the garbage-collected path. */
+interface BudgetInternals {
+  states: Set<{
+    ref: { deref(): unknown };
+    bytes: number;
+    lastUsed: number;
+  }>;
+  registry: unknown;
+  forget(state: unknown): void;
+}
+
+function internals(budget: FrameCacheBudget): BudgetInternals {
+  return budget as unknown as BudgetInternals;
+}
+
+/** Member states in join order. */
+function statesOf(budget: FrameCacheBudget) {
+  return [...internals(budget).states];
+}
+
 describe("FrameCacheBudget", () => {
   it("counts what members hold", () => {
     const budget = new FrameCacheBudget(1000);
@@ -120,6 +140,53 @@ describe("FrameCacheBudget", () => {
     a.share.touch();
     expect(budget.totalBytes).toBe(0);
     expect(a.share.bytes).toBe(0);
+  });
+
+  it("holds its members weakly", () => {
+    const budget = new FrameCacheBudget(1000);
+    fakeMember(budget, 10);
+    const [state] = statesOf(budget);
+    expect(state.ref).toBeInstanceOf(WeakRef);
+    expect(internals(budget).registry).toBeInstanceOf(FinalizationRegistry);
+  });
+
+  it("forgets a collected member before its finalizer runs", () => {
+    const budget = new FrameCacheBudget(60);
+    const a = fakeMember(budget, 10);
+    const b = fakeMember(budget, 10);
+    a.add(3);
+    b.add(2);
+    expect(budget.totalBytes).toBe(50);
+    // a's backend was dropped and collected: its weak reference is empty.
+    statesOf(budget)[0].ref = { deref: () => undefined };
+    expect(budget.memberCount).toBe(1);
+    expect(budget.totalBytes).toBe(20);
+    // Not asked to evict any more, while b still is.
+    const c = fakeMember(budget, 10);
+    c.share.touch();
+    c.add(5);
+    expect(a.evicted).toEqual([]);
+    expect(b.evicted).toEqual([0]);
+    expect(budget.totalBytes).toBe(60);
+  });
+
+  it("the finalizer gives a collected member's bytes back, once", () => {
+    const budget = new FrameCacheBudget(1000);
+    const a = fakeMember(budget, 10);
+    const b = fakeMember(budget, 10);
+    a.add(3);
+    b.add(2);
+    const [stateA, stateB] = statesOf(budget);
+    internals(budget).forget(stateA); // what the finalization registry calls
+    expect(budget.memberCount).toBe(1);
+    expect(budget.totalBytes).toBe(20);
+    internals(budget).forget(stateA);
+    expect(budget.totalBytes).toBe(20);
+    // A member that left first is not given back twice when collected.
+    b.share.leave();
+    internals(budget).forget(stateB);
+    expect(budget.totalBytes).toBe(0);
+    expect(budget.memberCount).toBe(0);
   });
 
   it("rejects a negative or non-finite budget", () => {

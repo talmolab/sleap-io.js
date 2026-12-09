@@ -22,6 +22,8 @@ export interface FrameCacheBudgetMember {
 }
 
 interface MemberState {
+  /** Weak, so the budget does not keep a dropped backend alive. */
+  ref: { deref(): FrameCacheBudgetMember | undefined };
   bytes: number;
   lastUsed: number;
 }
@@ -44,6 +46,12 @@ interface MemberState {
  * the part of the active video's own cache above it plus one frame per other
  * video; keep per-video sizes below the budget for a strict bound.
  *
+ * The budget holds its members weakly: it does not keep a backend alive. A
+ * backend dropped without `close()` stays a member (its frames remain
+ * evictable) until it is garbage collected; then its remaining bytes are
+ * given back and it no longer counts in {@link memberCount}. `close()` is
+ * still the prompt way to leave.
+ *
  * Bytes counted: 4 per pixel for an `ImageBitmap` (its decoded size), the
  * buffer size of `ImageData`, decoded TIFF pixels and read image bytes.
  *
@@ -58,7 +66,16 @@ export class FrameCacheBudget {
   private total = 0;
   private clock = 0;
   private enforcing = false;
-  private readonly members = new Map<FrameCacheBudgetMember, MemberState>();
+  /** Every live member's state; holds no member strongly. */
+  private readonly states = new Set<MemberState>();
+  private readonly byMember = new WeakMap<
+    FrameCacheBudgetMember,
+    MemberState
+  >();
+  private readonly registry =
+    typeof FinalizationRegistry === "function"
+      ? new FinalizationRegistry<MemberState>((state) => this.forget(state))
+      : null;
 
   /** @param maxBytes Total bytes the members may hold (finite, at least 0). */
   constructor(maxBytes: number) {
@@ -72,12 +89,17 @@ export class FrameCacheBudget {
 
   /** Bytes currently held by all members together. */
   get totalBytes(): number {
+    this.sweep();
     return this.total;
   }
 
-  /** Number of backends sharing this budget (open, not yet closed). */
+  /**
+   * Number of backends sharing this budget: joined, not closed and not
+   * garbage collected.
+   */
   get memberCount(): number {
-    return this.members.size;
+    this.sweep();
+    return this.states.size;
   }
 
   /**
@@ -94,13 +116,18 @@ export class FrameCacheBudget {
    * is how the backend reports what it holds.
    */
   join(member: FrameCacheBudgetMember): FrameCacheShare {
-    this.members.set(member, { bytes: 0, lastUsed: 0 });
+    const old = this.byMember.get(member);
+    if (old) this.forget(old);
+    const state: MemberState = { ref: weakRef(member), bytes: 0, lastUsed: 0 };
+    this.states.add(state);
+    this.byMember.set(member, state);
+    this.registry?.register(member, state, state);
     return new FrameCacheShare(this, member);
   }
 
   /** @internal */
   _add(member: FrameCacheBudgetMember, bytes: number): void {
-    const state = this.members.get(member);
+    const state = this.byMember.get(member);
     if (!state || bytes <= 0) return;
     state.bytes += bytes;
     this.total += bytes;
@@ -109,7 +136,7 @@ export class FrameCacheBudget {
 
   /** @internal */
   _remove(member: FrameCacheBudgetMember, bytes: number): void {
-    const state = this.members.get(member);
+    const state = this.byMember.get(member);
     if (!state || bytes <= 0) return;
     const removed = Math.min(bytes, state.bytes);
     state.bytes -= removed;
@@ -118,21 +145,39 @@ export class FrameCacheBudget {
 
   /** @internal */
   _touch(member: FrameCacheBudgetMember): void {
-    const state = this.members.get(member);
+    const state = this.byMember.get(member);
     if (state) state.lastUsed = ++this.clock;
   }
 
   /** @internal */
   _leave(member: FrameCacheBudgetMember): void {
-    const state = this.members.get(member);
+    const state = this.byMember.get(member);
     if (!state) return;
-    this.total -= state.bytes;
-    this.members.delete(member);
+    this.byMember.delete(member);
+    this.forget(state);
   }
 
   /** @internal */
   _bytesOf(member: FrameCacheBudgetMember): number {
-    return this.members.get(member)?.bytes ?? 0;
+    return this.byMember.get(member)?.bytes ?? 0;
+  }
+
+  /**
+   * Drop a member's state and give back its bytes: on leave, and when the
+   * member was garbage collected (the finalization registry calls this).
+   */
+  private forget(state: MemberState): void {
+    if (!this.states.delete(state)) return;
+    this.total -= state.bytes;
+    state.bytes = 0;
+    this.registry?.unregister(state);
+  }
+
+  /** Forget members already collected whose finalizer has not run yet. */
+  private sweep(): void {
+    for (const state of this.states) {
+      if (state.ref.deref() === undefined) this.forget(state);
+    }
   }
 
   /**
@@ -143,12 +188,13 @@ export class FrameCacheBudget {
     if (this.enforcing || this.total <= this.max) return;
     this.enforcing = true;
     try {
-      const order = [...this.members]
-        .filter(([member, state]) => member !== adding && state.bytes > 0)
-        .sort((a, b) => a[1].lastUsed - b[1].lastUsed);
-      for (const [member] of order) {
+      this.sweep();
+      const order = [...this.states]
+        .filter((state) => state.bytes > 0 && state.ref.deref() !== adding)
+        .sort((a, b) => a.lastUsed - b.lastUsed);
+      for (const state of order) {
         if (this.total <= this.max) break;
-        member.evictForBudget(this.total - this.max);
+        state.ref.deref()?.evictForBudget(this.total - this.max);
       }
     } finally {
       this.enforcing = false;
@@ -212,6 +258,13 @@ export async function leaveOnFailure<T>(
     share?.leave();
     throw err;
   }
+}
+
+/** A weak reference, or a strong one where `WeakRef` is missing. */
+function weakRef(member: FrameCacheBudgetMember): MemberState["ref"] {
+  return typeof WeakRef === "function"
+    ? new WeakRef(member)
+    : { deref: () => member };
 }
 
 function checkBudget(maxBytes: number): number {
