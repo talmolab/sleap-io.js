@@ -258,6 +258,12 @@ interface FrameCacheBudgetMember {
  * the part of the active video's own cache above it plus one frame per other
  * video; keep per-video sizes below the budget for a strict bound.
  *
+ * The budget holds its members weakly: it does not keep a backend alive. A
+ * backend dropped without `close()` stays a member (its frames remain
+ * evictable) until it is garbage collected; then its remaining bytes are
+ * given back and it no longer counts in {@link memberCount}. `close()` is
+ * still the prompt way to leave.
+ *
  * Bytes counted: 4 per pixel for an `ImageBitmap` (its decoded size), the
  * buffer size of `ImageData`, decoded TIFF pixels and read image bytes.
  *
@@ -272,14 +278,20 @@ declare class FrameCacheBudget {
     private total;
     private clock;
     private enforcing;
-    private readonly members;
+    /** Every live member's state; holds no member strongly. */
+    private readonly states;
+    private readonly byMember;
+    private readonly registry;
     /** @param maxBytes Total bytes the members may hold (finite, at least 0). */
     constructor(maxBytes: number);
     /** The budget in bytes. */
     get maxBytes(): number;
     /** Bytes currently held by all members together. */
     get totalBytes(): number;
-    /** Number of backends sharing this budget (open, not yet closed). */
+    /**
+     * Number of backends sharing this budget: joined, not closed and not
+     * garbage collected.
+     */
     get memberCount(): number;
     /**
      * Change the budget. A smaller one evicts at once, least recently used
@@ -301,6 +313,13 @@ declare class FrameCacheBudget {
     _leave(member: FrameCacheBudgetMember): void;
     /** @internal */
     _bytesOf(member: FrameCacheBudgetMember): number;
+    /**
+     * Drop a member's state and give back its bytes: on leave, and when the
+     * member was garbage collected (the finalization registry calls this).
+     */
+    private forget;
+    /** Forget members already collected whose finalizer has not run yet. */
+    private sweep;
     /**
      * While over budget, ask members other than `adding`, least recently used
      * first, to evict the excess.

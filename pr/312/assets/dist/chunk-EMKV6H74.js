@@ -6308,7 +6308,10 @@ var FrameCacheBudget = class {
   total = 0;
   clock = 0;
   enforcing = false;
-  members = /* @__PURE__ */ new Map();
+  /** Every live member's state; holds no member strongly. */
+  states = /* @__PURE__ */ new Set();
+  byMember = /* @__PURE__ */ new WeakMap();
+  registry = typeof FinalizationRegistry === "function" ? new FinalizationRegistry((state) => this.forget(state)) : null;
   /** @param maxBytes Total bytes the members may hold (finite, at least 0). */
   constructor(maxBytes) {
     this.max = checkBudget(maxBytes);
@@ -6319,11 +6322,16 @@ var FrameCacheBudget = class {
   }
   /** Bytes currently held by all members together. */
   get totalBytes() {
+    this.sweep();
     return this.total;
   }
-  /** Number of backends sharing this budget (open, not yet closed). */
+  /**
+   * Number of backends sharing this budget: joined, not closed and not
+   * garbage collected.
+   */
   get memberCount() {
-    return this.members.size;
+    this.sweep();
+    return this.states.size;
   }
   /**
    * Change the budget. A smaller one evicts at once, least recently used
@@ -6338,12 +6346,17 @@ var FrameCacheBudget = class {
    * is how the backend reports what it holds.
    */
   join(member) {
-    this.members.set(member, { bytes: 0, lastUsed: 0 });
+    const old = this.byMember.get(member);
+    if (old) this.forget(old);
+    const state = { ref: weakRef(member), bytes: 0, lastUsed: 0 };
+    this.states.add(state);
+    this.byMember.set(member, state);
+    this.registry?.register(member, state, state);
     return new FrameCacheShare(this, member);
   }
   /** @internal */
   _add(member, bytes) {
-    const state = this.members.get(member);
+    const state = this.byMember.get(member);
     if (!state || bytes <= 0) return;
     state.bytes += bytes;
     this.total += bytes;
@@ -6351,7 +6364,7 @@ var FrameCacheBudget = class {
   }
   /** @internal */
   _remove(member, bytes) {
-    const state = this.members.get(member);
+    const state = this.byMember.get(member);
     if (!state || bytes <= 0) return;
     const removed = Math.min(bytes, state.bytes);
     state.bytes -= removed;
@@ -6359,19 +6372,35 @@ var FrameCacheBudget = class {
   }
   /** @internal */
   _touch(member) {
-    const state = this.members.get(member);
+    const state = this.byMember.get(member);
     if (state) state.lastUsed = ++this.clock;
   }
   /** @internal */
   _leave(member) {
-    const state = this.members.get(member);
+    const state = this.byMember.get(member);
     if (!state) return;
-    this.total -= state.bytes;
-    this.members.delete(member);
+    this.byMember.delete(member);
+    this.forget(state);
   }
   /** @internal */
   _bytesOf(member) {
-    return this.members.get(member)?.bytes ?? 0;
+    return this.byMember.get(member)?.bytes ?? 0;
+  }
+  /**
+   * Drop a member's state and give back its bytes: on leave, and when the
+   * member was garbage collected (the finalization registry calls this).
+   */
+  forget(state) {
+    if (!this.states.delete(state)) return;
+    this.total -= state.bytes;
+    state.bytes = 0;
+    this.registry?.unregister(state);
+  }
+  /** Forget members already collected whose finalizer has not run yet. */
+  sweep() {
+    for (const state of this.states) {
+      if (state.ref.deref() === void 0) this.forget(state);
+    }
   }
   /**
    * While over budget, ask members other than `adding`, least recently used
@@ -6381,10 +6410,11 @@ var FrameCacheBudget = class {
     if (this.enforcing || this.total <= this.max) return;
     this.enforcing = true;
     try {
-      const order = [...this.members].filter(([member, state]) => member !== adding && state.bytes > 0).sort((a, b) => a[1].lastUsed - b[1].lastUsed);
-      for (const [member] of order) {
+      this.sweep();
+      const order = [...this.states].filter((state) => state.bytes > 0 && state.ref.deref() !== adding).sort((a, b) => a.lastUsed - b.lastUsed);
+      for (const state of order) {
         if (this.total <= this.max) break;
-        member.evictForBudget(this.total - this.max);
+        state.ref.deref()?.evictForBudget(this.total - this.max);
       }
     } finally {
       this.enforcing = false;
@@ -6427,6 +6457,9 @@ async function leaveOnFailure(share, run) {
     share?.leave();
     throw err;
   }
+}
+function weakRef(member) {
+  return typeof WeakRef === "function" ? new WeakRef(member) : { deref: () => member };
 }
 function checkBudget(maxBytes) {
   if (typeof maxBytes !== "number" || !Number.isFinite(maxBytes) || maxBytes < 0) {

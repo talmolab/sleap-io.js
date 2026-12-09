@@ -1028,7 +1028,12 @@ re-encoded). See <a href="../cropping/">Virtual Cropping</a> for the full guide.
   bound. Bytes counted: 4 per pixel for an <code>ImageBitmap</code>, the buffer size of
   <code>ImageData</code>, decoded TIFF pixels and read image bytes. <code>close()</code> and
   <code>clearCache()</code> give a video's bytes back. Members: <code>maxBytes</code>,
-  <code>totalBytes</code>, <code>memberCount</code>, <code>setMaxBytes(n)</code>.
+  <code>totalBytes</code>, <code>memberCount</code>, <code>setMaxBytes(n)</code>.</p>
+<p>The budget holds its videos weakly, so it never keeps a backend alive. A
+  backend you drop without <code>close()</code> stays a member, and its frames stay
+  evictable, until it is garbage collected; then its remaining bytes are
+  given back and <code>memberCount</code> no longer counts it. <code>close()</code> is still the
+  prompt way to leave.
 - <code>createVideoBackend</code>, <code>loadVideo</code> and <code>loadSlp</code> (<code>options.videoCache</code>)
   forward all of the above (<code>VideoBackendCacheOptions</code>: the
   <code>VideoCacheOptions</code> sizes plus <code>cacheBudget</code>) to the backends they build.

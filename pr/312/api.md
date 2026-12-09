@@ -288,6 +288,12 @@ Backends keep decoded frames in a cache for as long as they are open:
   `ImageData`, decoded TIFF pixels and read image bytes. `close()` and
   `clearCache()` give a video's bytes back. Members: `maxBytes`,
   `totalBytes`, `memberCount`, `setMaxBytes(n)`.
+
+  The budget holds its videos weakly, so it never keeps a backend alive. A
+  backend you drop without `close()` stays a member, and its frames stay
+  evictable, until it is garbage collected; then its remaining bytes are
+  given back and `memberCount` no longer counts it. `close()` is still the
+  prompt way to leave.
 - `createVideoBackend`, `loadVideo` and `loadSlp` (`options.videoCache`)
   forward all of the above (`VideoBackendCacheOptions`: the
   `VideoCacheOptions` sizes plus `cacheBudget`) to the backends they build.
