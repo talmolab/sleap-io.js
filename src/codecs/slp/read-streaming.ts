@@ -1,3 +1,18 @@
+import { markNanTrackingScore } from "../../model/stored-nan.js";
+import { readPreviewStreaming } from "./preview.js";
+import {
+  buildColumnCarry,
+  carriedColumn,
+  isCarriable,
+  isUnknownColumn,
+  METADATA_TABLES,
+  type TableMember,
+  unreadMetadataMembers,
+  unreadTableMembers,
+  POSE_TABLES,
+  sessionCarryOwners,
+  type UnknownColumns,
+} from "./carry-read.js";
 /**
  * Streaming SLP file reader using HTTP range requests.
  *
@@ -8,7 +23,64 @@
  * @module
  */
 
-import { checkSlpFormat } from "./format-check.js";
+import {
+  checkPoseTables,
+  countUnlabeledPoints,
+  hasSkippedInstanceRows,
+  isColumnarTable,
+  isKnownPoseColumn,
+  skipsInstanceRow,
+  METADATA_SUBGROUP,
+  negativeFrameKeysFromFrames,
+  type PoseTableName,
+  poseTableFromColumns,
+  unknownColumns,
+} from "./columnar.js";
+import {
+  type ColumnTable,
+  FORMAT3_TABLES,
+  type Format3TableName,
+  isKnownTableColumn,
+  linkProblems,
+  reportTableProblems,
+  sessionProblems,
+  TABLE_SPECS,
+  tableFromColumns,
+  unknownTableColumns,
+  unknownTableGroups,
+} from "./columnar-tables.js";
+import { checkSlpFormat, SlpFormatError } from "./format-check.js";
+import { streamingUnreadMembers } from "./streaming-coverage.js";
+import {
+  checkLegacyPointsOptions,
+  cleanLegacyPointTable,
+  type LegacyPointsOptions,
+  loadedRawLegacyPoints,
+} from "./legacy-points.js";
+import {
+  buildFormat3Summary,
+  checkFormat3Option,
+  checkMetadataColumns,
+  chooseFormat3Access,
+  type Format3Option,
+  metadataKindsOf,
+  isFormat3,
+  metadataColumn,
+  metadataKindFromH5,
+  PARTLY_READ_GROUPS,
+  type SlpSourceFormat,
+  unreadMembers,
+} from "./format3.js";
+import {
+  type MetadataColumns,
+  metadataKeys,
+  metadataRecord,
+} from "../../model/record-metadata.js";
+import {
+  markFrameSource,
+  markSessionSource,
+  markSource,
+} from "../../model/source-mark.js";
 import {
   openH5Worker,
   type StreamingH5File,
@@ -25,6 +97,7 @@ import {
   decodeEntryText,
   sessionsReadError,
   reconstructColumnarFrameGroups,
+  sessionMetadataFromJson,
   type SessionData,
   type SessionPointMatrix,
   parseSkeletons,
@@ -67,6 +140,12 @@ import {
   RecordingSession,
 } from "../../model/camera.js";
 import { Identity } from "../../model/identity.js";
+import { linkedRowsOf, recordLinks } from "../../model/loaded-links.js";
+import type { Category } from "../../model/category.js";
+import {
+  categoriesFromCatalog,
+  categoryCatalogSignature,
+} from "./category-catalog.js";
 import { Embedding } from "../../model/embedding.js";
 import { StreamingHdf5VideoBackend } from "../../video/streaming-hdf5-video.js";
 import { CropVideoBackend } from "../../video/crop-backend.js";
@@ -78,7 +157,7 @@ import type { Fill } from "../../transform/frame.js";
 /**
  * Options for streaming SLP file loading.
  */
-export interface StreamingSlpOptions {
+export interface StreamingSlpOptions extends LegacyPointsOptions {
   /** URL hint for h5wasm CDN */
   h5wasmUrl?: string;
   /** Filename hint for the HDF5 file */
@@ -127,7 +206,8 @@ export interface StreamingSlpOptions {
    * no instances to begin with (e.g. negative frames) are kept. A user
    * instance's `fromPredicted` link is left unset, and recording sessions
    * (multi-camera groupings) aren't read. Default `false`. Can't be combined
-   * with `lazy`.
+   * with `lazy`, and a file in SLP format 3.0 opens with it only with
+   * `format3: "view"` (a save would lose what the filter skipped).
    */
   userInstancesOnly?: boolean;
   /**
@@ -147,6 +227,44 @@ export interface StreamingSlpOptions {
    * elsewhere in the library (Labels.merge, RenderOptions.onProgress).
    */
   onProgress?: (current: number, total: number, message?: string) => void;
+  /**
+   * What a later save may do with a file in SLP format 3.0: `"keep"` (saves
+   * keep format 3.0; also the default, unless the file holds what this
+   * reader does not read, which then throws as `"ask"`), `"view"` (read-only, every SLP writer
+   * refuses the labels), `"edit"` (a save writes the 2.x layout and drops what
+   * it cannot store) or `"ask"` (throw `SlpFormat3ChoiceError`). See
+   * `readSlp`.
+   */
+  format3?: Format3Option;
+  /**
+   * For a file in SLP format 3.0: throw {@link StreamingIncompleteError},
+   * before reading any table, when it holds content this reader does not read
+   * (ROIs, masks, label images, links and embeddings of detections other than
+   * instances), so the caller can use the in-memory reader instead. `loadSlp`
+   * does that in its default (`"auto"`) mode. Default `false`: such content is
+   * not read, and the file's summary lists it as something an edit drops.
+   * Files before 3.0 are read as always (this reader skips that content in
+   * them too, without a summary).
+   */
+  failIfIncomplete?: boolean;
+}
+
+/**
+ * Thrown by the streaming reader, when asked (`failIfIncomplete`), for a file
+ * that holds content it does not read. `unread` lists it, as paths.
+ */
+export class StreamingIncompleteError extends Error {
+  readonly unread: string[];
+
+  constructor(labelsPath: string, unread: string[]) {
+    super(
+      `The streaming reader does not read ${unread.join(", ")} of ` +
+        `'${labelsPath}'; read it with readSlp or readSlpLazy instead.`,
+    );
+    this.name = "StreamingIncompleteError";
+    this.unread = unread;
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
 }
 
 /**
@@ -251,6 +369,7 @@ async function readCentroidsStreaming(
 async function readBboxesStreaming(
   file: StreamingH5File,
   tracks: Track[],
+  metadata?: MetadataColumns | null,
 ): Promise<[BoundingBox, number, number][]> {
   try {
     if (!file.keys().includes("bboxes")) return [];
@@ -291,7 +410,14 @@ async function readBboxesStreaming(
       const categories = await strCol("category");
       const names = await strCol("name");
       const sources = await strCol("source");
-      return buildBboxTuples(data, categories, names, sources, tracks);
+      const tuples = buildBboxTuples(data, categories, names, sources, tracks);
+      // Format 3.0 record metadata, by `/bboxes` row (one tuple per row).
+      if (metadata) {
+        tuples.forEach(([bbox], row) => {
+          bbox.metadata = metadataRecord(metadata, row);
+        });
+      }
+      return tuples;
     }
 
     // Legacy layouts: a flat matrix (+ `field_names`) or compound dataset.
@@ -452,6 +578,9 @@ export async function readSlpStreaming(
   source: StreamingH5Source,
   options?: StreamingSlpOptions,
 ): Promise<Labels> {
+  // A wrong option is the caller's error: refuse it before reading anything.
+  checkFormat3Option(options?.format3);
+  checkLegacyPointsOptions(options);
   if (!isStreamingSupported()) {
     throw new Error(
       "Streaming HDF5 requires Web Worker support (browser environment)",
@@ -488,6 +617,12 @@ export async function readSlpStreaming(
       lazyVideoMetadata,
       options?.userInstancesOnly ?? false,
       options?.repairPointSpans ?? false,
+      options?.format3,
+      options?.failIfIncomplete ?? false,
+      {
+        cleanLegacyPoints: options?.cleanLegacyPoints,
+        legacyHidden: options?.legacyHidden,
+      },
     );
   } catch (e) {
     // A failed read returns no Labels, so no video backend can need the file.
@@ -524,7 +659,12 @@ export async function readFromStreamingFile(
   lazyVideoMetadata: boolean = false,
   userInstancesOnly: boolean = false,
   repairPointSpans: boolean = false,
+  format3Choice?: Format3Option,
+  failIfIncomplete: boolean = false,
+  legacyPoints?: LegacyPointsOptions,
 ): Promise<Labels> {
+  checkFormat3Option(format3Choice);
+  const legacy = checkLegacyPointsOptions(legacyPoints);
   if (lazy && userInstancesOnly) {
     throw new Error(
       "readSlpStreaming: userInstancesOnly can't be combined with lazy",
@@ -586,6 +726,26 @@ export async function readFromStreamingFile(
   ) as Record<string, unknown> | null;
 
   const skeletons = parseSkeletons(metadataJson);
+  if (
+    userInstancesOnly &&
+    format3Choice !== "view" &&
+    format3Choice !== "ask" &&
+    isFormat3(formatId)
+  ) {
+    // The filter drops predicted instances and every recording session, which
+    // a save of an edit load would then lose without the summary saying so.
+    throw new Error(
+      `readSlpStreaming: '${labelsPath}' is in SLP format 3.0; ` +
+        "userInstancesOnly drops its predicted instances and sessions, so it " +
+        'can only be opened with format3: "view" (or without the filter).',
+    );
+  }
+  if (failIfIncomplete && isFormat3(formatId)) {
+    const unread = await unreadByStreaming(file, file.keys());
+    if (unread.length > 0) {
+      throw new StreamingIncompleteError(labelsPath, unread);
+    }
+  }
 
   report(1);
   const tracks = await readTracksStreaming(file);
@@ -612,17 +772,43 @@ export async function readFromStreamingFile(
 
   // Read frame/instance/point data
   report(4);
-  const framesData = await readStructDatasetStreaming(file, "frames");
+  const readTable = (table: PoseTableName) =>
+    readPoseTableStreaming(file, table, formatId, labelsPath);
+  const framesData = await readTable("frames");
   report(5);
-  const instancesData = await readStructDatasetStreaming(file, "instances");
+  const instancesData = await readTable("instances");
   report(6);
-  const pointsData = await readStructDatasetStreaming(file, "points");
+  // Points of a file older than 3.0 are cleaned up as Python sleap-io does
+  // (see legacy-points.ts) before anything is built from them.
+  const pointsData = cleanLegacyPointTable(await readTable("points"), legacy);
   const predPointsData = userInstancesOnly
     ? {}
-    : await readStructDatasetStreaming(file, "pred_points");
-  const negativeFrames = negativeFrameKeys(
-    await readStructDatasetStreaming(file, "negative_frames"),
-  );
+    : cleanLegacyPointTable(await readTable("pred_points"), legacy);
+  // With userInstancesOnly the predicted points are not read, but a 3.0
+  // file's summary must still count their unlabelled points: fetch only the
+  // two flag columns for that.
+  const predPointFlags =
+    userInstancesOnly && formatId >= 3.0
+      ? await readPointFlagsStreaming(file, "pred_points")
+      : null;
+  // Format 3.0 keeps the negative flag as a `/frames` column.
+  const negativeFrames = framesData.is_negative
+    ? negativeFrameKeysFromFrames(framesData)
+    : negativeFrameKeys(
+        await readStructDatasetStreaming(file, "negative_frames"),
+      );
+  // Format 3.0: range checks, record metadata, and the caller's choice
+  // (throws SlpFormat3ChoiceError without one) before frames are built.
+  const format3 = await readFormat3Streaming(file, labelsPath, formatId, {
+    framesData,
+    instancesData,
+    pointsData,
+    predPointsData: userInstancesOnly ? null : predPointsData,
+    predPointFlags,
+    nVideos: videos.length,
+    choice: format3Choice,
+    provenanceInMetadata: !!metadataJson && "provenance" in metadataJson,
+  });
   checkPointSpans({
     framesData,
     instancesData,
@@ -649,12 +835,19 @@ export async function readFromStreamingFile(
         videos,
         formatId,
         negativeFrames,
+        instanceMetadata: format3?.instanceMetadata,
+        frameMetadata: format3?.frameMetadata,
+        sourceFormat: format3?.sourceFormat,
       })
     : undefined;
   // Instances by their row in the `instances` table, which is what identity
   // links and centroid refs point at. Without `userInstancesOnly` that is
   // simply the frames' instances in order.
   const instanceRows = new Map<number, Instance | PredictedInstance>();
+  // Look instances up by `/instances` row through `instanceRows` when the
+  // frames' instances are not every row: predictions dropped, or 3.0 rows of
+  // another instance type skipped.
+  const rowsByMap = userInstancesOnly || hasSkippedInstanceRows(instancesData);
   const labeledFrames = lazyStore
     ? undefined
     : buildLabeledFrames({
@@ -668,6 +861,8 @@ export async function readFromStreamingFile(
         formatId,
         userInstancesOnly,
         instanceRows,
+        instanceMetadata: format3?.instanceMetadata,
+        frameMetadata: format3?.frameMetadata,
       });
   if (labeledFrames) {
     markNegativeFrames(labeledFrames, negativeFrames, framesData, videos);
@@ -676,19 +871,20 @@ export async function readFromStreamingFile(
   // Read identities
   report(8);
   const identities = await readIdentitiesStreaming(file);
+  const categories = await readCategoriesStreaming(file);
 
   // Per-detection identity (SLP 2.5) + category (SLP 2.7), OWNER_INSTANCE. Applied
   // directly to concrete instances (non-lazy) or handed to the lazy store for
   // on-demand attach in materializeFrame.
   if (labeledFrames || lazyStore) {
     const { links, embs, catLinks, catEmbs, categoryCatalog } =
-      await readStreamingInstanceIdentity(file);
+      await readStreamingInstanceIdentity(file, labelsPath);
     if (links.size || embs.size || catLinks.size || catEmbs.size) {
       if (labeledFrames) {
         const allInstances = instanceRowLookup(
           labeledFrames,
           instanceRows,
-          userInstancesOnly,
+          rowsByMap,
         );
         for (const [ownerId, [idx, score]] of links) {
           const inst = allInstances(ownerId);
@@ -707,6 +903,11 @@ export async function readFromStreamingFile(
             inst.category = categoryCatalog[idx];
             inst.categoryScore = score;
           }
+        }
+        // The links as read, for the in-place save's check.
+        for (const ownerId of [...links.keys(), ...catLinks.keys()]) {
+          const inst = allInstances(ownerId);
+          if (inst) recordLinks(inst, ownerId);
         }
         for (const [ownerId, emb] of catEmbs) {
           const inst = allInstances(ownerId);
@@ -732,17 +933,31 @@ export async function readFromStreamingFile(
     lazyStore,
     videos,
     instanceRows,
-    userInstancesOnly,
+    userInstancesOnly: rowsByMap,
   };
-  attachAnnotationTuples<Centroid>(await readCentroidsStreaming(file, tracks), {
-    ...attachCommon,
-    frameList: (lf) => lf.centroids,
-    setLazy: (store, byFrame, undistributed) => {
-      store._centroidByFrame = byFrame;
-      store._undistributedCentroids = undistributed;
+  // Every record carries the open-time choice wherever it goes (frames and
+  // instances are marked below, or by the lazy store as they materialize).
+  const markTuples = <T extends object>(tuples: [T, number, number][]) => {
+    for (const [ann] of tuples) markSource(ann, format3?.sourceFormat);
+    return tuples;
+  };
+  attachAnnotationTuples<Centroid>(
+    markTuples(await readCentroidsStreaming(file, tracks)),
+    {
+      ...attachCommon,
+      frameList: (lf) => lf.centroids,
+      setLazy: (store, byFrame, undistributed) => {
+        store._centroidByFrame = byFrame;
+        store._undistributedCentroids = undistributed;
+      },
     },
-  });
-  attachAnnotationTuples<BoundingBox>(await readBboxesStreaming(file, tracks), {
+  );
+  const bboxTuples = await readBboxesStreaming(
+    file,
+    tracks,
+    format3?.bboxMetadata,
+  );
+  attachAnnotationTuples<BoundingBox>(markTuples(bboxTuples), {
     ...attachCommon,
     frameList: (lf) => lf.bboxes,
     setLazy: (store, byFrame, undistributed) => {
@@ -763,7 +978,11 @@ export async function readFromStreamingFile(
         skeletons,
         identities,
         rawSessions,
+        labelsPath,
+        file.keys().includes("frames") ? columnLength(framesData) : null,
       );
+
+  const previewFrames = await readPreviewStreaming(file, videos);
 
   onProgress?.(total, total, "Finalizing");
   // In lazy mode omit `labeledFrames` entirely (mirrors readSlpLazy): the Labels
@@ -777,8 +996,95 @@ export async function readFromStreamingFile(
     suggestions,
     sessions,
     identities,
+    categories,
     provenance: (metadataJson?.provenance as Record<string, unknown>) ?? {},
+    previewFrames,
   });
+  labels._loadedCategories = categoryCatalogSignature(labels.categories);
+  labels._linkedRows = linkedRowsOf(
+    labels.labeledFrames.flatMap((f) => f.instances),
+  );
+  labels.sourceFormat = format3?.sourceFormat ?? null;
+  labels._rawLegacyPoints = loadedRawLegacyPoints(formatId, legacy);
+  labels._sourceFormatId = formatId;
+  if (format3) {
+    // Unknown columns of the tables this reader reads, kept to write back on
+    // a format 3.0 save (the pose tables', and the links').
+    const carried = [
+      ...POSE_TABLES,
+      "bboxes",
+      "identity/links",
+      "categories/links",
+      "session_data/frame_groups",
+      "session_data/instance_groups",
+      "session_data/instance_group_members",
+    ];
+    const unknown = await readUnknownColumnsStreaming(file, carried);
+    const column = async (p: string): Promise<number[]> =>
+      Array.from(
+        ((await file.getDatasetValue(p)).value ?? []) as ArrayLike<unknown>,
+        Number,
+      );
+    const links = {
+      bboxes: bboxTuples.map((t) => t[0]),
+      identityLinks: await linkKeysStreaming(file, "identity/links"),
+      categoryLinks: await linkKeysStreaming(file, "categories/links"),
+      sessions: (await isGroupStreaming(file, "session_data/frame_groups"))
+        ? sessionCarryOwners(sessions, {
+            nFrameGroups: (await column("session_data/frame_groups/frame_idx"))
+              .length,
+            memberStart: await column(
+              "session_data/instance_groups/member_start",
+            ),
+            memberEnd: await column("session_data/instance_groups/member_end"),
+            camera: await column("session_data/instance_group_members/camera"),
+          })
+        : undefined,
+    };
+    if (lazyStore) {
+      const pose: NonNullable<LazyDataStore["unknownColumns"]> = {};
+      for (const table of POSE_TABLES) {
+        if (unknown[table]) pose[table] = unknown[table];
+      }
+      lazyStore.unknownColumns = Object.keys(pose).length > 0 ? pose : null;
+      lazyStore.annotationCarry = buildColumnCarry(
+        unknown,
+        links,
+        carried.slice(POSE_TABLES.length),
+      );
+    } else if (labeledFrames) {
+      const nFrameRows = columnLength(framesData);
+      const nInstanceRows = (instancesData.instance_type ?? []).length;
+      labels._carriedColumns = buildColumnCarry(
+        unknown,
+        {
+          frames:
+            labeledFrames.length === nFrameRows
+              ? labeledFrames.slice()
+              : undefined,
+          instances: Array.from({ length: nInstanceRows }, (_, row) =>
+            instanceRows.get(row),
+          ),
+          instanceRows: {
+            type: instancesData.instance_type ?? [],
+            start: instancesData.point_id_start ?? [],
+            end: instancesData.point_id_end ?? [],
+          },
+          nPoints: columnLength(pointsData),
+          nPredPoints: columnLength(predPointsData),
+          pointsOf: (inst) => (inst as Instance)._xy,
+          ...links,
+        },
+        carried,
+      );
+    }
+  }
+  markSessionSource(sessions, format3?.sourceFormat);
+  if (labeledFrames) {
+    for (const frame of labeledFrames) {
+      markFrameSource(frame, format3?.sourceFormat);
+    }
+  }
   if (lazyStore) {
     // Attach the lazy proxies BEFORE injectSessionFrameResolver so the resolver's
     // frameAt() resolves against the lazy list (a single frame on demand, never
@@ -787,6 +1093,8 @@ export async function readFromStreamingFile(
     // differs from the eager streaming build for rare sparse/non-contiguous ids.
     labels._lazyFrameList = new LazyFrameList(lazyStore);
     labels._lazyDataStore = lazyStore;
+    lazyStore.sourceSessionCount = sessions.length;
+    lazyStore.rawLegacyPoints = loadedRawLegacyPoints(formatId, legacy);
   }
   // Sessions are read before the frame store exists; wire the lazy frame
   // resolver now so ref-backed grouping resolves against labels.labeledFrames
@@ -1414,13 +1722,45 @@ async function readIdentitiesStreaming(
 }
 
 /**
+ * Read the `/categories` group (SLP 2.7) as `Labels.categories`: the `name`
+ * catalog with its optional `meta_owner`/`meta_key`/`meta_val` metadata, as
+ * the in-memory reader does. Empty when absent.
+ */
+async function readCategoriesStreaming(
+  file: StreamingH5File,
+): Promise<Category[]> {
+  // Errors propagate, as in the in-memory reader: an unreadable catalog must
+  // not read as "no categories".
+  if (!file.keys().includes("categories")) return [];
+  const children = await file.getKeys("categories");
+  if (!children.includes("name")) return [];
+  const text = async (path: string) =>
+    normalizeDatasetArray((await file.getDatasetValue(path)).value).map(
+      // A numeric dataset reads as its values' text, as Python's str().
+      (v) => decodeEntryText(v) ?? String(v ?? ""),
+    );
+  const names = await text("categories/name");
+  if (!children.includes("meta_owner")) return categoriesFromCatalog(names);
+  return categoriesFromCatalog(names, {
+    owners: normalizeDatasetArray(
+      (await file.getDatasetValue("categories/meta_owner")).value,
+    ).map(Number),
+    keys: await text("categories/meta_key"),
+    values: await text("categories/meta_val"),
+  });
+}
+
+/**
  * Read the OWNER_INSTANCE per-detection identity links + embeddings (SLP 2.5) over
  * the streaming API, keyed by global instance_id. Returns empty maps on pre-2.5
  * files. Streaming builds only `Instance`s, so only OWNER_INSTANCE is read; the
  * result is applied either to a concrete instance list (non-lazy) or handed to the
  * `LazyDataStore` for on-demand attach (lazy).
  */
-async function readStreamingInstanceIdentity(file: StreamingH5File): Promise<{
+async function readStreamingInstanceIdentity(
+  file: StreamingH5File,
+  labelsPath: string,
+): Promise<{
   links: Map<number, [number, number | null]>;
   embs: Map<number, Embedding>;
   catLinks: Map<number, [number, number | null]>;
@@ -1431,19 +1771,32 @@ async function readStreamingInstanceIdentity(file: StreamingH5File): Promise<{
 
   // OWNER_INSTANCE rows of a links table (identity or categories).
   const readOwnerInstanceLinks = async (
-    group: string,
+    group: "identity" | "categories",
     idxField: string,
     scoreField: string,
   ): Promise<Map<number, [number, number | null]>> => {
     const out = new Map<number, [number, number | null]>();
     try {
       if (!rootKeys.includes(group)) return out;
-      if (!(await file.getKeys(group)).includes("links")) return out;
-      const cols = await readStructDatasetStreaming(
-        file,
-        `${group}/links`,
-        true,
-      );
+      const children = await file.getKeys(group);
+      if (!children.includes("links")) return out;
+      // Format 3.0: a group of columns, whose catalog indices must name an
+      // entry of the catalog beside it. Before: a compound dataset.
+      const table = `${group}/links` as const;
+      let cols: Record<string, ArrayLike<unknown>> | null =
+        await readColumnTableStreaming(file, table, labelsPath);
+      if (cols) {
+        reportTableProblems(
+          labelsPath,
+          linkProblems(
+            table,
+            cols,
+            await datasetLengthStreaming(file, group, "name"),
+          ),
+        );
+      } else {
+        cols = await readStructDatasetStreaming(file, table, true);
+      }
       const ot = cols.owner_type ?? [];
       const oid = cols.owner_id ?? [];
       const idx = cols[idxField] ?? [];
@@ -1456,8 +1809,9 @@ async function readStreamingInstanceIdentity(file: StreamingH5File): Promise<{
           Number.isNaN(score) ? null : score,
         ]);
       }
-    } catch {
-      /* optional */
+    } catch (err) {
+      // Optional, except that inconsistent 3.0 tables are refused.
+      if (err instanceof SlpFormatError) throw err;
     }
     return out;
   };
@@ -1543,6 +1897,8 @@ export async function readSessionsStreaming(
   skeletons: Skeleton[],
   identities?: Identity[],
   captureRaw: boolean = false,
+  labelsPath: string = "slp-data.slp",
+  nFrames: number | null = null,
 ): Promise<RecordingSession[]> {
   try {
     const keys = file.keys();
@@ -1557,7 +1913,11 @@ export async function readSessionsStreaming(
 
     // SLP 2.8 columnar /session_data (read once for all sessions), or null for
     // legacy ≤2.7 files.
-    const sessionData = await readSessionDataStreaming(file);
+    const sessionData = await readSessionDataStreaming(
+      file,
+      labelsPath,
+      nFrames,
+    );
 
     const sessions: RecordingSession[] = [];
     for (const entry of values) {
@@ -1594,8 +1954,7 @@ export async function readSessionsStreaming(
 
       const session = new RecordingSession({
         cameraGroup,
-        metadata:
-          (parsed.metadata as Record<string, unknown> | undefined) ?? {},
+        metadata: sessionMetadataFromJson(parsed),
       });
       // Optionally retain the verbatim parsed sessions_json dict (deprecated,
       // opt-in via `rawSessions`). Deep-cloned so it is an INDEPENDENT snapshot
@@ -1809,19 +2168,40 @@ export async function readSessionsStreaming(
  */
 async function readSessionDataStreaming(
   file: StreamingH5File,
+  labelsPath: string,
+  nFrames: number | null,
 ): Promise<SessionData | null> {
   if (!file.keys().includes("session_data")) return null;
   const children = new Set(await file.getKeys("session_data"));
+  // Format 3.0 stores the three tables as groups of columns (a missing one is
+  // empty, as in Python sleap-io); before, as compound datasets.
+  const names = [
+    "frame_groups",
+    "instance_groups",
+    "instance_group_members",
+  ] as const;
+  let columnar = false;
+  for (const name of names) {
+    if (
+      children.has(name) &&
+      !(await isDatasetStreaming(file, `session_data/${name}`))
+    ) {
+      columnar = true;
+    }
+  }
 
   const struct = async (
-    name: string,
-  ): Promise<Record<string, unknown[]> | null> => {
+    name: (typeof names)[number],
+  ): Promise<Record<string, ArrayLike<unknown>> | null> => {
+    const table = `session_data/${name}` as const;
+    if (columnar) {
+      return (
+        (await readColumnTableStreaming(file, table, labelsPath)) ??
+        emptyColumnTable(table)
+      );
+    }
     if (!children.has(name)) return null;
-    const cols = await readStructDatasetStreaming(
-      file,
-      `session_data/${name}`,
-      true,
-    );
+    const cols = await readStructDatasetStreaming(file, table, true);
     return Object.keys(cols).length ? cols : null;
   };
   const frameGroups = await struct("frame_groups");
@@ -1844,12 +2224,32 @@ async function readSessionDataStreaming(
     return normalizeDatasetArray(d.value);
   };
 
+  const points3d = await matrix("points_3d", 3);
+  const predPoints3d = await matrix("pred_points_3d", 4);
+  if (columnar) {
+    const rows = (m: SessionPointMatrix | null) =>
+      m && m.ncols > 0 ? Math.floor(m.flat.length / m.ncols) : 0;
+    reportTableProblems(
+      labelsPath,
+      sessionProblems({
+        frameGroups: frameGroups as ColumnTable,
+        instanceGroups: instanceGroups as ColumnTable,
+        members: members as ColumnTable,
+        nPoints3d: rows(points3d),
+        nPredPoints3d: rows(predPoints3d),
+        nIdentities: file.keys().includes("identity")
+          ? ((await datasetLengthStreaming(file, "identity", "name")) ?? 0)
+          : 0,
+        nFrames,
+      }),
+    );
+  }
   return {
     frameGroups,
     instanceGroups,
     members,
-    points3d: await matrix("points_3d", 3),
-    predPoints3d: await matrix("pred_points_3d", 4),
+    points3d,
+    predPoints3d,
     frameGroupMeta: await meta("frame_group_meta"),
     instanceGroupMeta: await meta("instance_group_meta"),
   };
@@ -1858,6 +2258,517 @@ async function readSessionDataStreaming(
 /**
  * Read a structured dataset and normalize to column format.
  */
+/** The children of a group, or none when the path is absent or a dataset. */
+async function childKeys(
+  file: StreamingH5File,
+  path: string,
+): Promise<string[]> {
+  try {
+    return await file.getKeys(path);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Whether `path` is a group, and so is each of its parents (a path under a
+ * dataset is not a group).
+ */
+async function isGroupStreaming(
+  file: StreamingH5File,
+  path: string,
+): Promise<boolean> {
+  const parts = path.split("/");
+  let parent = "";
+  for (const part of parts) {
+    const children = parent ? await childKeys(file, parent) : file.keys();
+    if (!children.includes(part)) return false;
+    parent = parent ? `${parent}/${part}` : part;
+    if (await isDatasetStreaming(file, parent)) return false;
+  }
+  return true;
+}
+
+/**
+ * Read one of the format 3.0 tables other than the pose tables when it is
+ * stored as a group of columns, or `null` when it is not. Mirrors
+ * `readColumnTable` in read.ts: only the columns this version knows are
+ * fetched.
+ *
+ * @throws {SlpTableError} When a required column is missing or the columns
+ *   differ in length.
+ */
+async function readColumnTableStreaming(
+  file: StreamingH5File,
+  table: Format3TableName,
+  labelsPath: string,
+): Promise<ColumnTable | null> {
+  if (!(await isGroupStreaming(file, table))) return null;
+  const columns: Record<string, ArrayLike<unknown>> = {};
+  const unknownLengths: Record<string, number> = {};
+  for (const name of await membersStreaming(file, table, "Dataset")) {
+    if (isKnownTableColumn(table, name)) {
+      columns[name] = normalizeDatasetArray(
+        (await file.getDatasetValue(`${table}/${name}`)).value,
+      );
+    } else if (name !== TABLE_SPECS[table].buffer) {
+      const shape = (await file.getDatasetMeta(`${table}/${name}`)).shape;
+      if (shape?.length) unknownLengths[name] = shape[0];
+    }
+  }
+  return tableFromColumns(table, columns, labelsPath, unknownLengths);
+}
+
+/** An empty table of one of the format 3.0 tables. */
+function emptyColumnTable(table: Format3TableName): ColumnTable {
+  return tableFromColumns(
+    table,
+    Object.fromEntries(TABLE_SPECS[table].numbers.map((c) => [c, []])),
+    "",
+  );
+}
+
+/** The length of a 1-D dataset under `group`, or `null` when it is absent. */
+async function datasetLengthStreaming(
+  file: StreamingH5File,
+  group: string,
+  name: string,
+): Promise<number | null> {
+  if (!(await childKeys(file, group)).includes(name)) return null;
+  const meta = await file.getDatasetMeta(`${group}/${name}`);
+  return meta?.shape?.[0] ?? 0;
+}
+
+/**
+ * Read one pose table in either layout: a compound dataset (formats 1.x and
+ * 2.x) or, from format 3.0 on, a group with one dataset per column (see
+ * columnar.ts). The columns are fetched one by one from the worker.
+ */
+async function readPoseTableStreaming(
+  file: StreamingH5File,
+  table: PoseTableName,
+  formatId: number,
+  labelsPath: string,
+  // biome-ignore lint/suspicious/noExplicitAny: matches the 2.x table type
+): Promise<Record<string, any>> {
+  // The layout is decided per table by node type, as the eager reader and
+  // Python sleap-io do: a group is read as columns, a dataset as 2.x.
+  const present = file.keys().includes(table);
+  const isGroup = present && !(await isDatasetStreaming(file, table));
+  if (!isGroup) {
+    if (formatId >= 3.0 && !present) return {};
+    return readStructDatasetStreaming(file, table);
+  }
+  const columns: Record<string, ArrayLike<unknown>> = {};
+  for (const name of await childKeys(file, table)) {
+    // Only the columns this version knows are fetched; the others are listed
+    // as unknown (see readFormat3Streaming) and would be dropped by a save.
+    if (!isKnownPoseColumn(table, name)) continue;
+    const data = await file.getDatasetValue(`${table}/${name}`);
+    columns[name] = data.value as ArrayLike<unknown>;
+  }
+  return poseTableFromColumns(table, columns, labelsPath);
+}
+
+/**
+ * The `labeled` and `visible` columns of a 3.0 point table, without the rest
+ * of it, or `null` when it has no `labeled` column (every point labelled).
+ */
+async function readPointFlagsStreaming(
+  file: StreamingH5File,
+  table: "points" | "pred_points",
+): Promise<Record<string, ArrayLike<unknown>> | null> {
+  if (!file.keys().includes(table)) return null;
+  const names = await childKeys(file, table);
+  if (!names.includes("labeled")) return null;
+  const flags: Record<string, ArrayLike<unknown>> = {};
+  for (const name of ["labeled", "visible"]) {
+    if (names.includes(name)) {
+      flags[name] = normalizeDatasetArray(
+        (await file.getDatasetValue(`${table}/${name}`)).value,
+      );
+    }
+  }
+  return flags;
+}
+
+/** Whether `path` is a dataset (a group has no shape). */
+async function isDatasetStreaming(
+  file: StreamingH5File,
+  path: string,
+): Promise<boolean> {
+  try {
+    const meta = await file.getDatasetMeta(path);
+    return Array.isArray(meta?.shape);
+  } catch {
+    return false;
+  }
+}
+
+/** The members of a group of the given type, or none when it is absent. */
+/**
+ * The unknown columns of a format 3.0 file's tables `tables` (see
+ * carry-read.ts), read through the worker, to write them back on a format 3.0
+ * save.
+ */
+async function readUnknownColumnsStreaming(
+  file: StreamingH5File,
+  tables: readonly string[],
+): Promise<UnknownColumns> {
+  const out: UnknownColumns = {};
+  for (const table of tables) {
+    if (!(await isGroupStreaming(file, table))) continue;
+    for (const name of await membersStreaming(file, table, "Dataset")) {
+      if (!isUnknownColumn(table, name)) continue;
+      const path = `${table}/${name}`;
+      const meta = await file.getDatasetMeta(path);
+      const info = {
+        ...((meta.metadata ?? {}) as object),
+        shape: meta.shape ?? null,
+      };
+      if (!isCarriable(info)) continue;
+      const column = carriedColumn(
+        info,
+        (await file.getDatasetValue(path)).value,
+      );
+      if (column) {
+        out[table] ??= {};
+        out[table][name] = column;
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * What a format 3.0 save of the streaming reader's labels would not write
+ * back from the tables it reads, as paths for the summary's `unreadTables`:
+ * groups inside the pose tables and `/bboxes`, unknown columns that cannot be
+ * carried, and members of `metadata/` groups it does not read. Mirrors
+ * `uncarriedMembersH5` in read.ts.
+ */
+async function uncarriedMembersStreaming(
+  file: StreamingH5File,
+  metadata: Record<string, MetadataColumns | null>,
+): Promise<string[]> {
+  const out: string[] = [];
+  for (const table of [
+    ...POSE_TABLES,
+    "bboxes",
+    "identity/links",
+    "categories/links",
+    "session_data/frame_groups",
+    "session_data/instance_groups",
+    "session_data/instance_group_members",
+  ]) {
+    if (!(await isGroupStreaming(file, table))) continue;
+    const members: TableMember[] = [];
+    for (const name of await childKeys(file, table)) {
+      const path = `${table}/${name}`;
+      if (!(await isDatasetStreaming(file, path))) {
+        members.push({ name, group: true });
+        continue;
+      }
+      const meta = await file.getDatasetMeta(path);
+      members.push({
+        name,
+        group: false,
+        info: {
+          ...((meta.metadata ?? {}) as object),
+          shape: meta.shape ?? null,
+        },
+      });
+    }
+    out.push(...unreadTableMembers(table, members));
+  }
+  for (const table of METADATA_TABLES) {
+    const base = `${table}/${METADATA_SUBGROUP}`;
+    if (!(await isGroupStreaming(file, base))) continue;
+    out.push(
+      ...unreadMetadataMembers(
+        table,
+        await childKeys(file, base),
+        metadataKeys(metadata[table]),
+      ),
+    );
+  }
+  return out;
+}
+
+/** The `(owner_type, owner_id, catalog index)` of each 3.0 link row. */
+async function linkKeysStreaming(
+  file: StreamingH5File,
+  table: "identity/links" | "categories/links",
+): Promise<number[][] | undefined> {
+  if (!(await isGroupStreaming(file, table))) return undefined;
+  const index = table === "identity/links" ? "identity_idx" : "category_idx";
+  const read = async (name: string): Promise<ArrayLike<unknown>> =>
+    ((await file.getDatasetValue(`${table}/${name}`))
+      .value as ArrayLike<unknown>) ?? [];
+  const type = await read("owner_type");
+  const owner = await read("owner_id");
+  const idx = await read(index);
+  return Array.from({ length: type.length }, (_, i) => [
+    Number(type[i]),
+    Number(owner[i]),
+    Number(idx[i]),
+  ]);
+}
+
+async function membersStreaming(
+  file: StreamingH5File,
+  path: string,
+  type: "Group" | "Dataset",
+): Promise<string[]> {
+  const out: string[] = [];
+  for (const name of await childKeys(file, path)) {
+    if (
+      (await isDatasetStreaming(file, `${path}/${name}`)) ===
+      (type === "Dataset")
+    ) {
+      out.push(name);
+    }
+  }
+  return out;
+}
+
+/**
+ * Read the record metadata of a format 3.0 table through the worker. Mirrors
+ * `readMetadataColumns` in read.ts: members that are not a group with a 1-D
+ * `values` dataset of a supported kind are ignored.
+ *
+ * @throws {Error} When a key does not have one row per record.
+ */
+async function readMetadataColumnsStreaming(
+  file: StreamingH5File,
+  table: string,
+  rows: number,
+  labelsPath: string,
+): Promise<MetadataColumns | null> {
+  const base = `${table}/${METADATA_SUBGROUP}`;
+  const columns: MetadataColumns = {};
+  for (const key of await membersStreaming(file, base, "Group")) {
+    const datasets = await membersStreaming(file, `${base}/${key}`, "Dataset");
+    if (!datasets.includes("values")) continue;
+    const meta = await file.getDatasetMeta(`${base}/${key}/values`);
+    const md = meta.metadata as Parameters<typeof metadataKindFromH5>[0];
+    // A uint8 column written by this library may be marked boolean.
+    const kindAttr =
+      md?.type === 0
+        ? await file
+            .getAttrs(`${base}/${key}/values`)
+            .then((attrs) => attrs.kind ?? null)
+            .catch(() => null)
+        : undefined;
+    const kind = metadataKindFromH5(md, kindAttr);
+    if (kind === null) continue;
+    const values = (await file.getDatasetValue(`${base}/${key}/values`)).value;
+    const present = datasets.includes("present")
+      ? (await file.getDatasetValue(`${base}/${key}/present`)).value
+      : null;
+    const column = metadataColumn(kind, values, present);
+    if (column) columns[key] = column;
+  }
+  checkMetadataColumns(table, columns, rows, labelsPath);
+  return Object.keys(columns).length > 0 ? columns : null;
+}
+
+/** What the streaming reader keeps from the format 3.0 parts of a file. */
+interface Format3ReadStreaming {
+  sourceFormat: SlpSourceFormat;
+  instanceMetadata: MetadataColumns | null;
+  frameMetadata: MetadataColumns | null;
+  bboxMetadata: MetadataColumns | null;
+}
+
+/**
+ * For a file in format 3.0: run the range checks over its pose tables, read
+ * its record metadata and unknown column names, and apply the caller's
+ * `format3` choice. Mirrors `readFormat3` in read.ts. Returns `null` for files
+ * before 3.0. `predPointsData` is `null` when `/pred_points` was not read
+ * (`userInstancesOnly`): its range and unlabelled points are then not checked.
+ *
+ * @throws {SlpFormat3ChoiceError} When the caller gave no choice.
+ * @throws {Error} When the 3.0 pose tables are inconsistent.
+ */
+async function readFormat3Streaming(
+  file: StreamingH5File,
+  labelsPath: string,
+  formatId: number,
+  tables: {
+    // biome-ignore lint/suspicious/noExplicitAny: matches readPoseTableStreaming
+    framesData: Record<string, any>;
+    // biome-ignore lint/suspicious/noExplicitAny: matches readPoseTableStreaming
+    instancesData: Record<string, any>;
+    // biome-ignore lint/suspicious/noExplicitAny: matches readPoseTableStreaming
+    pointsData: Record<string, any>;
+    // biome-ignore lint/suspicious/noExplicitAny: matches readPoseTableStreaming
+    predPointsData: Record<string, any> | null;
+    /** `labeled`/`visible` of `/pred_points` when the table itself was not read. */
+    predPointFlags?: Record<string, ArrayLike<unknown>> | null;
+    nVideos: number;
+    choice: Format3Option | undefined;
+    /** Whether `/metadata`'s `json` attribute holds the provenance. */
+    provenanceInMetadata?: boolean;
+  },
+): Promise<Format3ReadStreaming | null> {
+  if (!isFormat3(formatId)) return null;
+  const { framesData, instancesData, pointsData, predPointsData } = tables;
+  if (isColumnarTable(framesData) && isColumnarTable(instancesData)) {
+    checkPoseTables({
+      frames: framesData,
+      instances: instancesData,
+      nPoints: columnLength(pointsData),
+      nPredPoints: predPointsData ? columnLength(predPointsData) : null,
+      nVideos: tables.nVideos,
+      labelsPath,
+    });
+  }
+  const instanceMetadata = await readMetadataColumnsStreaming(
+    file,
+    "instances",
+    (instancesData.instance_type ?? []).length,
+    labelsPath,
+  );
+  const frameMetadata = await readMetadataColumnsStreaming(
+    file,
+    "frames",
+    (framesData.frame_idx ?? []).length,
+    labelsPath,
+  );
+  const root = file.keys();
+  const bboxColumns = root.includes("bboxes")
+    ? await membersStreaming(file, "bboxes", "Dataset")
+    : [];
+  const bboxMetadata = bboxColumns.includes("x1")
+    ? await readMetadataColumnsStreaming(
+        file,
+        "bboxes",
+        (await file.getDatasetMeta("bboxes/x1")).shape?.[0] ?? 0,
+        labelsPath,
+      )
+    : null;
+  const unknown: string[] = [];
+  for (const table of [
+    "frames",
+    "instances",
+    "points",
+    "pred_points",
+  ] as const) {
+    if (!root.includes(table)) continue;
+    unknown.push(
+      ...unknownColumns(table, await membersStreaming(file, table, "Dataset")),
+    );
+  }
+  unknown.push(...unknownColumns("bboxes", bboxColumns));
+  const unreadGroups: string[] = [];
+  for (const table of FORMAT3_TABLES) {
+    if (!(await isGroupStreaming(file, table))) continue;
+    unknown.push(
+      ...unknownTableColumns(
+        table,
+        await membersStreaming(file, table, "Dataset"),
+      ),
+    );
+    unreadGroups.push(
+      ...unknownTableGroups(
+        table,
+        await membersStreaming(file, table, "Group"),
+      ),
+    );
+  }
+  const groups: Record<string, string[]> = {};
+  for (const group of PARTLY_READ_GROUPS) {
+    if (root.includes(group)) groups[group] = await childKeys(file, group);
+  }
+  const summary = buildFormat3Summary({
+    formatId,
+    unreadTables: [
+      ...unreadMembers({
+        root,
+        groups,
+        provenanceInMetadata: tables.provenanceInMetadata ?? false,
+      }),
+      ...(await unreadByStreaming(file, root)),
+      ...unreadGroups,
+      ...(await uncarriedMembersStreaming(file, {
+        instances: instanceMetadata,
+        frames: frameMetadata,
+        bboxes: bboxMetadata,
+      })),
+    ],
+    unlabeledUserPoints: countUnlabeledPoints(pointsData),
+    unlabeledPredictedPoints: countUnlabeledPoints(
+      predPointsData ?? tables.predPointFlags ?? undefined,
+    ),
+    metadataKeys: {
+      instances: metadataKeys(instanceMetadata),
+      frames: metadataKeys(frameMetadata),
+      bboxes: metadataKeys(bboxMetadata),
+    },
+    unknownColumns: unknown,
+  });
+  return {
+    sourceFormat: chooseFormat3Access(labelsPath, summary, tables.choice, {
+      instances: metadataKindsOf(instanceMetadata),
+      frames: metadataKindsOf(frameMetadata),
+      bboxes: metadataKindsOf(bboxMetadata),
+    }),
+    instanceMetadata,
+    frameMetadata,
+    bboxMetadata,
+  };
+}
+
+/** The owner types of a links table or embeddings join column, as numbers. */
+async function ownerTypesStreaming(
+  file: StreamingH5File,
+  path: string,
+  column: string,
+): Promise<number[]> {
+  const group = await isGroupStreaming(file, path);
+  if (group) {
+    if (!(await childKeys(file, path)).includes(column)) return [];
+    const value = (await file.getDatasetValue(`${path}/${column}`)).value;
+    return normalizeDatasetArray(value).map(Number);
+  }
+  const cols = await readStructDatasetStreaming(file, path, true);
+  return Array.from(cols[column] ?? [], Number);
+}
+
+/**
+ * What a file holds that the streaming reader, unlike the others, does not
+ * read: ROIs, masks and label images (in any layout), and the identity and
+ * category links and embeddings of detections other than instances. Listed
+ * in the format 3.0 summary so that an edit says it drops them.
+ */
+async function unreadByStreaming(
+  file: StreamingH5File,
+  root: readonly string[],
+): Promise<string[]> {
+  const owners: Record<string, number[]> = {};
+  for (const group of ["identity", "categories"]) {
+    if (!root.includes(group)) continue;
+    if (!(await childKeys(file, group)).includes("links")) continue;
+    owners[`${group}/links`] = await ownerTypesStreaming(
+      file,
+      `${group}/links`,
+      "owner_type",
+    );
+  }
+  if (root.includes("embeddings")) {
+    const children = await childKeys(file, "embeddings");
+    const types: number[] = [];
+    for (const column of ["owner_type", "category_owner_type"]) {
+      if (!children.includes(column)) continue;
+      const value = (await file.getDatasetValue(`embeddings/${column}`)).value;
+      types.push(...normalizeDatasetArray(value).map(Number));
+    }
+    owners.embeddings = types;
+  }
+  return streamingUnreadMembers({ root, owners });
+}
+
 async function readStructDatasetStreaming(
   file: StreamingH5File,
   path: string,
@@ -2064,6 +2975,9 @@ function buildLabeledFrames(options: {
   userInstancesOnly?: boolean;
   /** Filled with each built instance, keyed by its `instances` table row. */
   instanceRows?: Map<number, Instance | PredictedInstance>;
+  /** Format 3.0 record metadata, by `/instances` and `/frames` row. */
+  instanceMetadata?: MetadataColumns | null;
+  frameMetadata?: MetadataColumns | null;
 }): LabeledFrame[] {
   const frames: LabeledFrame[] = [];
   const {
@@ -2076,6 +2990,8 @@ function buildLabeledFrames(options: {
     videos,
     formatId,
     userInstancesOnly = false,
+    instanceMetadata,
+    frameMetadata,
   } = options;
   const frameIds = (framesData.frame_id ?? []) as number[];
   const videoIdToIndex = buildVideoIdMap(framesData, videos);
@@ -2104,6 +3020,8 @@ function buildLabeledFrames(options: {
         (instancesData.instance_type as number[])?.[instIdx] ?? 0,
       );
       if (userInstancesOnly && instanceType !== 0) continue;
+      // A 3.0 row of another instance type is skipped, as in Python.
+      if (skipsInstanceRow(instancesData, instIdx)) continue;
       const skeletonId = Number(
         (instancesData.skeleton as number[])?.[instIdx] ?? 0,
       );
@@ -2121,15 +3039,18 @@ function buildLabeledFrames(options: {
         formatId < 1.2
           ? 0
           : Number((instancesData.tracking_score as number[])?.[instIdx] ?? 0);
-      const trackingScore = Number.isNaN(rawTrackingScore)
-        ? 0
-        : rawTrackingScore;
+      // NaN means "no score". Files before 3.0 have always read it as 0;
+      // from 3.0 it stays NaN, as Python sleap-io's None, so a save writes it
+      // back as NaN.
+      const trackingScore =
+        Number.isNaN(rawTrackingScore) && formatId < 3 ? 0 : rawTrackingScore;
       const fromPredicted = Number(
         (instancesData.from_predicted as number[])?.[instIdx] ?? -1,
       );
       const skeleton =
         skeletons[skeletonId] ?? skeletons[0] ?? new Skeleton({ nodes: [] });
       const track = trackId >= 0 ? tracks[trackId] : null;
+      const metadata = metadataRecord(instanceMetadata, instIdx);
 
       let instance: Instance | PredictedInstance;
       if (instanceType === 0) {
@@ -2141,6 +3062,7 @@ function buildLabeledFrames(options: {
           skeleton,
           track,
           trackingScore,
+          metadata,
         });
         if (formatId < 1.1) {
           instance.points.forEach((point) => {
@@ -2159,6 +3081,7 @@ function buildLabeledFrames(options: {
           track,
           score,
           trackingScore,
+          metadata,
         });
         if (formatId < 1.1) {
           instance.points.forEach((point) => {
@@ -2168,13 +3091,23 @@ function buildLabeledFrames(options: {
       }
 
       instanceById.set(instIdx, instance);
+      if (Number.isNaN(rawTrackingScore) && formatId < 3) {
+        markNanTrackingScore(instance);
+      }
       instances.push(instance);
     }
 
     // A frame that only held predictions has nothing left to keep.
     if (userInstancesOnly && instEnd > instStart && instances.length === 0)
       continue;
-    frames.push(new LabeledFrame({ video, frameIdx: frameIndex, instances }));
+    frames.push(
+      new LabeledFrame({
+        video,
+        frameIdx: frameIndex,
+        instances,
+        metadata: metadataRecord(frameMetadata, frameIdx),
+      }),
+    );
   }
 
   for (const [instanceId, fromPredictedId] of fromPredictedPairs) {

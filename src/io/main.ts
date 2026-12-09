@@ -2,21 +2,49 @@ import type { Labels } from "../model/labels.js";
 import { LabelsSet } from "../model/labels-set.js";
 import { Video } from "../model/video.js";
 import { readSlp, readSlpLazy } from "../codecs/slp/read.js";
-import { SlpFormatError } from "../codecs/slp/format-check.js";
-import { SlpPointSpanError } from "../codecs/slp/point-spans.js";
 import { readSlpStreaming } from "../codecs/slp/read-streaming.js";
-import { writeSlp, saveSlpToBytes } from "../codecs/slp/write.js";
-import { createVideoBackend, type VideoBackendType } from "../video/factory.js";
+import {
+  writeSlp,
+  saveSlpToBytes,
+  checkSlpSavable,
+  resolveSlpVersion,
+  refuseViewOnlyLabels,
+  type EmbedOption,
+  type SlpWriteOptions,
+  type UnlabeledAs,
+} from "../codecs/slp/write.js";
+import type { PreviewOption } from "../codecs/slp/preview.js";
+import { checkSlpVersion, type SlpVersion } from "../codecs/slp/slp-version.js";
+import { checkEmbedImageFormat } from "../codecs/slp/embed-format.js";
+import {
+  checkFormat3Option,
+  type Format3Option,
+} from "../codecs/slp/format3.js";
+import {
+  createVideoBackend,
+  type VideoBackendType,
+  type VideoSource,
+} from "../video/factory.js";
+import { isRangeSource } from "../video/backend.js";
+import type { TiffLayout } from "../video/tiff/series.js";
+import type { DisplayRange } from "../video/raw-frame.js";
+import type { ImageFileOrder } from "../video/image-video.js";
 import {
   type OpenH5Options,
   type SlpSource,
   isStreamingSupported,
 } from "../codecs/slp/h5.js";
-import { redactedCauseSummary } from "./remote.js";
+import { readStreamingOrNull } from "./load-route.js";
+import {
+  checkLegacyPointsOptions,
+  type LegacyPointsOptions,
+} from "../codecs/slp/legacy-points.js";
 import {
   readLabels as readAnalysisH5,
   writeLabels as writeAnalysisH5,
   writeLabelsToBytes as writeAnalysisH5ToBytes,
+  type ReadLabelsOptions as AnalysisH5ReadOptions,
+  type WriteLabelsOptions as AnalysisH5WriteOptions,
 } from "./analysis-h5.js";
 import { readNwb } from "./nwb.js";
 
@@ -42,7 +70,17 @@ function isBrowserWithWorkerSupport(): boolean {
  * Load a SLEAP labels file (.slp).
  *
  * Automatically selects the best loading strategy:
- * - Browser with Worker support: uses streaming reader via Web Worker
+ * - Browser with Worker support: uses streaming reader via Web Worker. The
+ *   streaming reader does not read ROIs, masks, label images, or links and
+ *   embeddings of detections other than instances. In the default `"auto"`
+ *   stream mode, a file in SLP format 3.0 that holds any of those is read with
+ *   the standard reader on the main thread instead, so nothing is lost: the
+ *   whole file is read into memory (a URL is downloaded whole, a `File` read
+ *   whole), which blocks the page while it reads. Pass `h5: { stream: "range" }`
+ *   to keep streaming; the file's `format3` summary then lists what is not
+ *   read. Files before 3.0 always take the streaming route, which skips that
+ *   content in them without a summary (the lite `loadSlpMetadata`'s
+ *   `streamingUnreadTables` says whether a file holds any).
  * - Node.js or fallback: uses standard HDF5 reader
  *
  * @param source - Path to .slp file, ArrayBuffer, Uint8Array, File, or FileSystemFileHandle
@@ -55,6 +93,28 @@ function isBrowserWithWorkerSupport(): boolean {
  *   stages and message labels the stage about to run. Emitted by all reader
  *   paths (streaming, eager, and lazy); the final call is (total, total,
  *   "Finalizing"). Stage counts differ by path (streaming is finer-grained).
+ * @param options.format3 - What a later save may do with a file in SLP format
+ *   3.0. `"keep"` (the default): load it editable, and saves keep format
+ *   3.0; without the option, a file holding what this version does not read
+ *   throws as `"ask"` does, since a save would drop it.
+ *   `"view"` loads it read-only (every writer refuses the labels), `"edit"`
+ *   lets a save write the 2.x layout and drop what it cannot store, and
+ *   `"ask"` throws `SlpFormat3ChoiceError`, whose `summary` lists what an
+ *   edit would drop. That error comes after the pose tables have been read; to
+ *   avoid reading a large or remote file twice, ask with the lite
+ *   `loadSlpMetadata` first.
+ * @param options.cleanLegacyPoints - Whether to clean up the points of a file
+ *   older than SLP format 3.0, as Python sleap-io does (default `true`): hidden
+ *   points lose their stale coordinates and stay labelled (absent), and
+ *   visible points without coordinates become hidden. `false` keeps the
+ *   stored points as they are. Files in format 3.0 are never changed.
+ * @param options.legacyHidden - How hidden points in a file older than 3.0
+ *   are read: `"absent"` (default: labelled, NaN coordinates) or
+ *   `"unlabeled"` (not labelled, NaN coordinates). Can't be combined with
+ *   `cleanLegacyPoints: false`.
+ * @throws {TypeError} For an invalid `format3`, `cleanLegacyPoints` or
+ *   `legacyHidden`, or `cleanLegacyPoints: false` with
+ *   `legacyHidden: "unlabeled"`, before anything is read.
  * @returns Loaded Labels object
  */
 export async function loadSlp(
@@ -71,8 +131,16 @@ export async function loadSlp(
      */
     repairPointSpans?: boolean;
     onProgress?: (current: number, total: number, message?: string) => void;
-  },
+    format3?: Format3Option;
+  } & LegacyPointsOptions,
 ): Promise<Labels> {
+  // A wrong option is the caller's error: refuse it before reading anything.
+  checkFormat3Option(options?.format3);
+  checkLegacyPointsOptions(options);
+  const legacyPoints: LegacyPointsOptions = {
+    cleanLegacyPoints: options?.cleanLegacyPoints,
+    legacyHidden: options?.legacyHidden,
+  };
   const streamMode = options?.h5?.stream ?? "auto";
   const openVideos = options?.openVideos ?? true;
   const lazy = options?.lazy ?? false;
@@ -96,8 +164,12 @@ export async function loadSlp(
     }
 
     if (streamingSource !== null) {
-      try {
-        return await readSlpStreaming(streamingSource, {
+      // In "auto" mode, a 3.0 file holding content the streaming reader does
+      // not read (ROIs, masks, label images, links of other detections) is
+      // read on the main thread instead, so nothing is lost.
+      const labels = await readStreamingOrNull(
+        streamingSource,
+        {
           filenameHint: options?.h5?.filenameHint,
           headers: options?.h5?.headers,
           h5wasmUrl: options?.h5?.h5wasmUrl,
@@ -105,22 +177,13 @@ export async function loadSlp(
           onProgress: options?.onProgress,
           lazy,
           repairPointSpans: options?.repairPointSpans,
-        });
-      } catch (e) {
-        // A bad file is not a worker failure: the main-thread reader would
-        // reject it the same way, so don't read it twice.
-        if (e instanceof SlpPointSpanError || e instanceof SlpFormatError)
-          throw e;
-        if (streamMode === "auto") {
-          // Redact: the raw error can embed ?token= / userinfo (a remote URL).
-          console.warn(
-            "[sleap-io] Worker-based loading failed, falling back to main thread:",
-            redactedCauseSummary(e),
-          );
-        } else {
-          throw e;
-        }
-      }
+          format3: options?.format3,
+          ...legacyPoints,
+        },
+        streamMode,
+        readSlpStreaming,
+      );
+      if (labels) return labels;
     }
   }
 
@@ -131,6 +194,8 @@ export async function loadSlp(
       h5: options?.h5,
       onProgress: options?.onProgress,
       repairPointSpans: options?.repairPointSpans,
+      format3: options?.format3,
+      ...legacyPoints,
     });
   }
   return readSlp(source, {
@@ -138,6 +203,8 @@ export async function loadSlp(
     h5: options?.h5,
     onProgress: options?.onProgress,
     repairPointSpans: options?.repairPointSpans,
+    format3: options?.format3,
+    ...legacyPoints,
   });
 }
 
@@ -147,26 +214,78 @@ export async function loadSlp(
  * @param labels - Labels object to save
  * @param filename - Output file path
  * @param options - Save options
- * @param options.embed - Embed video frames: true/"all", "user", "suggestions", "user+suggestions", "all+suggestions"
+ * @param options.embed - Embed video frames: true/"all", "user", "suggestions", "user+suggestions", "all+suggestions", "source", or a list of `[video, frameIdx]` pairs
  * @param options.restoreOriginalVideos - Restore source video paths on save (default: true)
+ * @param options.embedAllVideos - When embedding, also turn videos with no
+ *   frames to embed into empty embedded videos (default: true); see
+ *   `SlpWriteOptions.embedAllVideos`.
+ * @param options.onProgress - Progress callback while embedding; return
+ *   `false` to cancel (throws `ExportCancelled`); see
+ *   `SlpWriteOptions.onProgress`.
+ * @param options.imageFormat - Image format for embedded frames: "png" or
+ *   "jpg" ("jpeg" is stored as "jpg"); see `SlpWriteOptions.imageFormat`.
+ * @param options.imageQuality - JPEG quality (0-100) or PNG compression level
+ *   (0-9), with an explicit `imageFormat`.
+ * @param options.unlabeledAs - How the 2.x layout saves unlabelled points,
+ *   which it cannot store (see `SlpWriteOptions.unlabeledAs`).
+ * @param options.slpVersion - The layout: `"auto"` (default) writes the 2.x
+ *   layout unless the labels need format 3.0, `"v2"` always the 2.x layout,
+ *   `"v3"` always format 3.0 (see `resolveSlpVersion`).
+ * @throws {SlpViewOnlyError} For labels loaded with `format3: "view"`.
+ * @throws {TypeError} For an invalid `slpVersion`, before anything is written.
  */
 export async function saveSlp(
   labels: Labels,
   filename: string,
   options?: {
-    embed?: boolean | string;
+    embed?: EmbedOption;
     restoreOriginalVideos?: boolean;
+    embedAllVideos?: boolean;
+    onProgress?: SlpWriteOptions["onProgress"];
+    imageFormat?: SlpWriteOptions["imageFormat"];
+    imageQuality?: number | null;
+    unlabeledAs?: UnlabeledAs;
+    slpVersion?: SlpVersion;
+    preview?: PreviewOption;
+    /**
+     * `filename` is the file the labels were read from: record the written
+     * layout (`sourceFormatId`, remembered layout) and the catalog and links
+     * written, for later `"auto"` and in-place saves (see
+     * `SlpWriteOptions.savedToSource`). Leave unset for copies.
+     */
+    savedToSource?: boolean;
   },
 ): Promise<void> {
   await writeSlp(filename, labels, {
+    savedToSource: options?.savedToSource,
     embed: options?.embed ?? false,
     restoreOriginalVideos: options?.restoreOriginalVideos ?? true,
+    embedAllVideos: options?.embedAllVideos,
+    onProgress: options?.onProgress,
+    imageFormat: options?.imageFormat,
+    imageQuality: options?.imageQuality,
+    unlabeledAs: options?.unlabeledAs,
+    slpVersion: options?.slpVersion,
+    preview: options?.preview,
   });
 }
 
-export { saveSlpToBytes } from "../codecs/slp/write.js";
+export { saveSlpToBytes, resolveSlpVersion } from "../codecs/slp/write.js";
+export {
+  setV3Defaults,
+  getV3Defaults,
+  V3_DEFAULTS_ENV,
+  type SlpVersion,
+  type SlpLayout,
+} from "../codecs/slp/slp-version.js";
 export { ExportCancelled } from "../codecs/slp/write.js";
 export type { EmbedOption, SlpWriteOptions } from "../codecs/slp/write.js";
+export type { PreviewOption } from "../codecs/slp/preview.js";
+export {
+  checkEmbedImageFormat,
+  EMBED_IMAGE_FORMATS,
+  type EmbedImageFormat,
+} from "../codecs/slp/embed-format.js";
 // Main-thread half of the streaming pkg.slp writer (Phase 2 / Task 2.1):
 // write the small label/metadata structure only, skipping the big
 // `video{i}/video` embedded-image datasets — a Web Worker adds those later by
@@ -198,7 +317,7 @@ export type {
   SerializableEmbedPlan,
 } from "../codecs/slp/write.js";
 // Streaming new-embed: read each frame of a continuous video and let the
-// writer's worker PNG-encode and append it straight to disk.
+// writer's worker encode (PNG or JPEG) and append it straight to disk.
 export { appendEncodedVideos } from "../codecs/slp/stream-embed.js";
 export type {
   AppendEncodedVideosOptions,
@@ -218,13 +337,17 @@ export {
   buildVideoSignatures,
   buildExpectedSidecars,
   checkInPlaceWritable,
+  markSavedToSource,
   onDiskTableFromMeta,
+  onDiskColumnTableFromMeta,
+  onDiskTablesFromFile,
   writeLabelTablesInPlace,
 } from "../codecs/slp/write.js";
 export type {
   LabelTable,
   LabelTableRows,
   LabelTableUpdate,
+  MarkSavedToSourceOptions,
   OnDiskMember,
   OnDiskTable,
   OnDiskTables,
@@ -240,15 +363,15 @@ export type {
  * stored `dims` attributes, and extended metadata (skeleton symmetries, video
  * backend metadata) is used to reconstruct the full Labels context when present.
  *
- * @param filename - Path to the Analysis HDF5 file
+ * @param filename - Path or bytes accepted by `openH5File`
  * @param options - Loading options
  * @param options.video - Video to associate with the data. If omitted, uses the
  *   `video_path` stored in the file. Can be a Video object or path string.
  * @returns Loaded Labels object
  */
 export async function loadAnalysisH5(
-  filename: string,
-  options?: { video?: Video | string },
+  filename: string | ArrayBuffer | Uint8Array,
+  options?: AnalysisH5ReadOptions,
 ): Promise<Labels> {
   return readAnalysisH5(filename, { video: options?.video });
 }
@@ -272,35 +395,18 @@ export async function loadAnalysisH5(
  * @param options.nodeDim - Explicit position of the node dimension (0-3)
  * @param options.xyDim - Explicit position of the xy dimension (0-3)
  * @param options.saveMetadata - Store extended metadata for full round-trip (default: true)
+ * @param options.includeOccluded - Keep estimated (x, y) coords of OCCLUDED points in `tracks` (default: false)
+ * @param options.saveEmbeddingVectors - Opt-in `/embeddings` group export (default: false)
+ * @param options.startFrame - Inclusive start frame index
+ * @param options.endFrame - Exclusive end frame index
+ * @param options.includeScores - Include score arrays (`point_scores`, `instance_scores`, `tracking_scores`, 3D scores) (default: true)
  */
 export async function saveAnalysisH5(
   labels: Labels,
   filename: string,
-  options?: {
-    video?: Video | number;
-    labelsPath?: string;
-    allFrames?: boolean;
-    minOccupancy?: number;
-    preset?: string;
-    frameDim?: number;
-    trackDim?: number;
-    nodeDim?: number;
-    xyDim?: number;
-    saveMetadata?: boolean;
-  },
+  options?: AnalysisH5WriteOptions,
 ): Promise<void> {
-  await writeAnalysisH5(labels, filename, {
-    video: options?.video,
-    labelsPath: options?.labelsPath,
-    allFrames: options?.allFrames,
-    minOccupancy: options?.minOccupancy,
-    preset: options?.preset,
-    frameDim: options?.frameDim,
-    trackDim: options?.trackDim,
-    nodeDim: options?.nodeDim,
-    xyDim: options?.xyDim,
-    saveMetadata: options?.saveMetadata,
-  });
+  await writeAnalysisH5(labels, filename, options);
 }
 
 /**
@@ -317,35 +423,14 @@ export async function saveAnalysisH5(
  */
 export async function saveAnalysisH5ToBytes(
   labels: Labels,
-  options?: {
-    video?: Video | number;
-    labelsPath?: string;
-    allFrames?: boolean;
-    minOccupancy?: number;
-    preset?: string;
-    frameDim?: number;
-    trackDim?: number;
-    nodeDim?: number;
-    xyDim?: number;
-    saveMetadata?: boolean;
-  },
+  options?: AnalysisH5WriteOptions,
 ): Promise<Uint8Array> {
-  return writeAnalysisH5ToBytes(labels, {
-    video: options?.video,
-    labelsPath: options?.labelsPath,
-    allFrames: options?.allFrames,
-    minOccupancy: options?.minOccupancy,
-    preset: options?.preset,
-    frameDim: options?.frameDim,
-    trackDim: options?.trackDim,
-    nodeDim: options?.nodeDim,
-    xyDim: options?.xyDim,
-    saveMetadata: options?.saveMetadata,
-  });
+  return writeAnalysisH5ToBytes(labels, options);
 }
 
-/** Re-export the Analysis HDF5 format detector for public use. */
+/** Re-export the Analysis HDF5 format detector and option types for public use. */
 export { isAnalysisH5File } from "./analysis-h5.js";
+export type { AnalysisH5ReadOptions, AnalysisH5WriteOptions };
 
 /** NWB (ndx-pose) predictions reader + format detector. */
 export { readNwb, isNwbFile } from "./nwb.js";
@@ -390,8 +475,15 @@ export {
  */
 export async function loadSlpSet(
   sources: string[] | Record<string, string>,
-  options?: { openVideos?: boolean; h5?: OpenH5Options },
+  options?: {
+    openVideos?: boolean;
+    h5?: OpenH5Options;
+    format3?: Format3Option;
+  } & LegacyPointsOptions,
 ): Promise<LabelsSet> {
+  // Refuse a wrong option before any file is read.
+  checkFormat3Option(options?.format3);
+  checkLegacyPointsOptions(options);
   const set = new LabelsSet();
 
   if (Array.isArray(sources)) {
@@ -420,46 +512,127 @@ export async function loadSlpSet(
  * Each key in the set is used as the output filename, so keys should be
  * valid file paths.
  *
+ * The files share one layout, decided once before any is written: with
+ * `slpVersion: "auto"` (the default), format 3.0 if any of them needs it, with
+ * one warning (see `resolveSlpVersion`).
+ *
  * @param labelsSet - LabelsSet to save
  * @param options - Save options (forwarded to saveSlp)
+ * @throws {SlpViewOnlyError} If any of the labels were loaded with
+ *   `format3: "view"`; checked before any file is written.
+ * @throws Error If `imageFormat` / `imageQuality` are invalid; checked before
+ *   any file is written.
+ * @throws {TypeError} For an invalid `slpVersion`, before any file is written.
  */
 export async function saveSlpSet(
   labelsSet: LabelsSet,
   options?: {
     embed?: boolean | string;
     restoreOriginalVideos?: boolean;
+    imageFormat?: SlpWriteOptions["imageFormat"];
+    imageQuality?: number | null;
+    unlabeledAs?: UnlabeledAs;
+    slpVersion?: SlpVersion;
+    /**
+     * Each file is the one its labels were read from (see `saveSlp`'s
+     * `savedToSource`). Leave unset for copies.
+     */
+    savedToSource?: boolean;
   },
 ): Promise<void> {
+  // Refuse the whole set before writing any file: bad image options, an
+  // invalid `slpVersion`, view-only labels, unlabelled points the
+  // `unlabeledAs` mode refuses (2.x layout), metadata of mixed kinds (3.0).
+  checkEmbedImageFormat(options?.imageFormat, options?.imageQuality);
+  const version = checkSlpVersion(options?.slpVersion);
+  const all = [...labelsSet].map(([, labels]) => labels);
+  // Refuse view-only labels first, then decide one layout for every file.
+  for (const labels of all) refuseViewOnlyLabels(labels);
+  const layout = resolveSlpVersion(all, version);
+  for (const labels of all) {
+    checkSlpSavable(labels, {
+      unlabeledAs: options?.unlabeledAs,
+      slpVersion: layout,
+    });
+  }
   const promises: Promise<void>[] = [];
   for (const [filename, labels] of labelsSet) {
-    promises.push(saveSlp(labels, filename, options));
+    promises.push(
+      saveSlp(labels, filename, { ...options, slpVersion: layout }),
+    );
   }
   await Promise.all(promises);
+}
+
+/** Options for {@link loadVideo}. */
+export interface LoadVideoOptions {
+  /** HDF5 dataset path for embedded videos. */
+  dataset?: string;
+  /** Whether to open the backend (default: true). */
+  openBackend?: boolean;
+  /** Explicit backend selection (MP4/WebM/AVI sources). */
+  backend?: VideoBackendType;
+  /**
+   * Name of a source that carries none (a {@link RangeSource}, or a nameless
+   * `Blob`); its extension picks the backend and it becomes the
+   * `Video.filename`.
+   */
+  filename?: string;
+  /** TIFF frame layout to use instead of detecting it. */
+  tiffFormat?: TiffLayout;
+  /** `[frames, height, width, channels]` from saved metadata, if known. */
+  shape?: [number, number, number, number];
+  /** Frames per second, when the file does not record it. */
+  fps?: number;
+  /** Initial display range for sources deeper than 8 bits (TIFF). */
+  displayRange?: DisplayRange;
+  /**
+   * Frame order of a `File[]` image sequence: by file name as Python sleap-io
+   * orders a folder (`"name"`, the default), by file name with numbers compared
+   * as numbers (`"natural"`), or as given (`"given"`).
+   */
+  fileOrder?: ImageFileOrder;
+  /** Force (`true`/`false`) or autodetect (`null`) grayscale. */
+  grayscale?: boolean | null;
+  /** Extra HTTP headers for URL sources. */
+  headers?: Record<string, string>;
 }
 
 /**
  * Load a video file and create a Video object with an active backend.
  *
- * @param source - Path to video file, or a browser File object
- * @param options - Video loading options
- * @param options.dataset - HDF5 dataset path for embedded videos
- * @param options.openBackend - Whether to open the backend (default: true)
- * @param options.backend - Explicit backend selection
+ * @param source - A path or URL, a browser `File`/`Blob`, a list of image
+ *   paths or image `File`s (an image sequence; files that are not images are
+ *   left out and the rest sorted by name, see `options.fileOrder`), or a
+ *   `RangeSource` (set `options.filename`). A `.tif`/`.tiff` opens as a `TiffVideoBackend`.
+ * @param options - Video loading options ({@link LoadVideoOptions}).
  * @returns Video object with backend
  */
 export async function loadVideo(
-  source: string | File,
-  options?: {
-    dataset?: string;
-    openBackend?: boolean;
-    backend?: VideoBackendType;
-  },
+  source: VideoSource,
+  options?: LoadVideoOptions,
 ): Promise<Video> {
-  const filename = typeof source === "string" ? source : source.name;
+  let filename: string | string[];
+  if (typeof source === "string") filename = source;
+  else if (Array.isArray(source)) filename = source as string[];
+  else if (isRangeSource(source)) filename = options?.filename ?? "";
+  else filename = options?.filename ?? (source as File).name ?? "";
   const backend = await createVideoBackend(source, {
     dataset: options?.dataset,
     backend: options?.backend,
+    filename: options?.filename,
+    tiffFormat: options?.tiffFormat,
+    shape: options?.shape,
+    fps: options?.fps,
+    displayRange: options?.displayRange,
+    fileOrder: options?.fileOrder,
+    grayscale: options?.grayscale,
+    headers: options?.headers,
   });
+  // The frames of a File[] are not the files as given (see `fileOrder`).
+  if (Array.isArray(source) && source.some((s) => typeof s !== "string")) {
+    filename = backend.filename;
+  }
   return new Video({
     filename,
     backend,

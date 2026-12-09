@@ -10,13 +10,25 @@ import type {
 } from "../../model/camera.js";
 import type { Skeleton } from "../../model/skeleton.js";
 import { SuggestionFrame } from "../../model/suggestions.js";
+import { PreviewFrame } from "../../model/preview.js";
+import {
+  checkPreviewOption,
+  resolvePreviewFrames,
+  writePreviewH5,
+  type PreviewOption,
+} from "./preview.js";
 import type { Video } from "../../model/video.js";
 import { CropVideoBackend } from "../../video/crop-backend.js";
+import { TiffVideoBackend } from "../../video/tiff-video.js";
+import type { VideoBackend } from "../../video/backend.js";
+import { GrayscaleVideoBackend } from "../../video/grayscale-backend.js";
 import {
+  decodeEncoded,
   encodeBitmapToPng,
   encodeImageDataToPng,
   isImageBitmapLike,
   isImageDataLike,
+  needsRedBlueSwap,
 } from "../../video/image-decode.js";
 import { getH5Module, getH5FileSystem, ensureH5StagingDir } from "./h5.js";
 import { type ROI, type PredictedROI, encodeWkb } from "../../model/roi.js";
@@ -34,9 +46,79 @@ import type {
 } from "../../model/label-image.js";
 import { deflate } from "pako";
 import type { Identity } from "../../model/identity.js";
+import type { Category } from "../../model/category.js";
+import {
+  categoryCatalogForWrite,
+  categoryCatalogSignature,
+} from "./category-catalog.js";
+import {
+  applyLinks,
+  type LinkSnapshot,
+  linkedRowMoved,
+  linkedRowsOf,
+  linksChanged,
+  snapshotLinks,
+} from "../../model/loaded-links.js";
 import { PredictedInstance3D } from "../../model/instance3d.js";
 import type { LazyDataStore } from "../../model/lazy.js";
 import { buildVideoIdMap } from "../../model/video-id-map.js";
+import {
+  type MetadataColumn,
+  type MetadataKind,
+  type RecordMetadata,
+  metadataKeys,
+  metadataKeysOf,
+  metadataRecord,
+} from "../../model/record-metadata.js";
+import {
+  type SlpSourceFormat,
+  SlpViewOnlyError,
+  metadataKindFromH5,
+} from "./format3.js";
+import {
+  type SlpLayout,
+  type SlpVersion,
+  checkSlpLayout,
+  checkSlpVersion,
+  getV3Defaults,
+  SLP_FORMAT3_ID,
+} from "./slp-version.js";
+import {
+  type Column,
+  type ColumnType,
+  metadataColumnsOf,
+  writeByteBuffer,
+  writeColumnTable,
+  writeMetadataColumns,
+  ensureGroup,
+  withBoolMetadataNotice,
+} from "./write-columns.js";
+import {
+  type ColumnCarry,
+  CarrySession,
+  warnDropped,
+  warnDroppedCarry,
+} from "./column-carry.js";
+import {
+  countUnlabeledPoints,
+  hasSkippedInstanceRows,
+  skipsInstanceRow,
+} from "./columnar.js";
+import {
+  keepSourceMark,
+  sessionRecords,
+  sourceMarkOf,
+} from "../../model/source-mark.js";
+import { hadNanTrackingScore } from "../../model/stored-nan.js";
+import {
+  checkEmbedImageFormat,
+  assertByteFrame,
+  embedQuality,
+  encodeFrameAs,
+  imageFileBytes,
+  type EmbedEncoding,
+  type EmbedImageFormat,
+} from "./embed-format.js";
 
 // File writer hook — registered by h5-node.ts (imported as side-effect from Node entry point).
 let _writeToFile:
@@ -66,20 +148,6 @@ function setStringAttr(target: any, name: string, value: string): void {
   target.create_attribute(name, value, null, `S${byteLength}`);
 }
 
-/** Write a string array as a JSON-encoded string attribute dataset at root level. */
-function writeStringDataset(file: any, name: string, values: string[]): void {
-  const json = JSON.stringify(values);
-  const bytes = textEncoder.encode(json);
-  file.create_dataset({
-    name,
-    data: bytes,
-    shape: [bytes.length],
-    dtype: "<B",
-  });
-  const ds = file.get(name);
-  setStringAttr(ds, "json", json);
-}
-
 const SPAWNED_ON = 0;
 
 /**
@@ -104,6 +172,21 @@ export class ExportCancelled extends Error {
 }
 
 export type SlpWriteOptions = {
+  /**
+   * Set when these bytes become the file the labels were read from (the file
+   * a later in-place save patches): the save then records both the written
+   * SLP layout (remembered for future `"auto"` saves, `Labels.sourceFormatId`,
+   * and ending the raw-legacy exemption on format 3.0) and the category
+   * catalog and instances' links it wrote, which the in-place check compares
+   * with. Leave it unset for copies (drafts, exports, packages): they mutate
+   * nothing on `labels`, so background autosaves or 2.x copies cannot alter
+   * layout state or bypass in-place refusals until a full save to the source
+   * is marked. `writeSlp`/`saveSlp` record it only after the file is written
+   * (a failed write records nothing); the bytes functions record it when the
+   * bytes are built, before the caller writes them, so with those prefer
+   * calling {@link markSavedToSource} once the bytes are on disk.
+   */
+  savedToSource?: boolean;
   embed?: EmbedOption;
   restoreOriginalVideos?: boolean;
   /**
@@ -122,7 +205,1108 @@ export type SlpWriteOptions = {
    * {@link ExportCancelled}, as Python's `progress_callback`.
    */
   onProgress?: (current: number, total: number, message?: string) => unknown;
+  /**
+   * Image format to store embedded frames in: `"png"` (lossless) or
+   * `"jpg"` (lossy, smaller and faster to decode; `"jpeg"` is accepted and
+   * stored as `"jpg"`), as Python sleap-io's `image_format`. With a format,
+   * frames already encoded in it (image files, encoded bytes a backend
+   * returns that need no red/blue swap, or an already-embedded video's
+   * stored images) are stored verbatim and every other frame is decoded and encoded
+   * in it, so an already-embedded video stored in another format is
+   * converted; a grayscale video's frames are stored with one channel.
+   * Unlike Python, a conversion keeps all of the video's stored images
+   * (Python keeps only the frames `embed` selects), and a save without
+   * `embed` converts too (Python's `embed=False` writes no images). When
+   * omitted, frames are stored as before: new frames as PNG, except encoded
+   * bytes a backend returns, which are kept as they are (color bytes stored
+   * BGR are re-encoded as RGB PNGs), and already-embedded images copied as
+   * they are.
+   */
+  imageFormat?: EmbedImageFormat | "jpeg";
+  /**
+   * Encoder setting for frames encoded with {@link imageFormat}: JPEG quality
+   * (0-100, default 95) for `"jpg"`, or PNG compression level (0-9) for
+   * `"png"`. Needs an explicit `imageFormat`. Frames stored verbatim keep
+   * their bytes. (The streaming writer's worker compresses PNGs with the
+   * platform's zlib, whose level can't be set: there 0 stores them
+   * uncompressed and any other level uses its default.)
+   */
+  imageQuality?: number | null;
+  /**
+   * How the 2.x layout saves unlabelled points (`labeled` and `visible` both
+   * false), which it cannot store; see {@link UnlabeledAs}. Ignored when
+   * format 3.0 is written, which stores them.
+   * Decided record by record: points of instances loaded from a format 3.0
+   * file with `format3: "edit"` (wherever they have been merged or copied
+   * since) are written as absent unless this is `"error"`; points of any other
+   * instance are refused unless this is `"absent"`. Records loaded with
+   * `format3: "view"` are never written.
+   */
+  unlabeledAs?: UnlabeledAs;
+  /**
+   * The layout to write: `"auto"` (the default) writes the SLP 2.x layout that
+   * SLEAP and sleap-io < 0.10 open, unless the labels need format 3.0 (see
+   * {@link resolveSlpVersion}); `"v2"` always writes the 2.x layout, with
+   * `unlabeledAs` and dropping metadata with a warning; `"v3"` always writes
+   * format 3.0, which stores everything (`unlabeledAs` is ignored).
+   */
+  slpVersion?: SlpVersion;
+  /**
+   * Whether to embed lightweight downscaled JPEG preview frame(s) in the
+   * optional `/preview` HDF5 group for fast out-of-band previews when videos
+   * are external/linked. One of `"auto"` (default: preserve attached previews,
+   * skip embedded `.pkg.slp` saves, or capture 1 frame from an already-open
+   * non-embedded backend), `true` (capture 1 frame), `false` / `0` (omit
+   * `/preview`), or a positive integer frame count.
+   */
+  preview?: PreviewOption;
 };
+
+/**
+ * How a writer of the 2.x layout handles unlabelled points, as Python
+ * sleap-io's `unlabeled_as`: `"error"` throws before anything is written,
+ * naming the count; `"absent"` writes them as hidden points with no location
+ * (labelled, not visible, NaN coordinates), which is how a 2.x reader will
+ * read them back.
+ */
+export type UnlabeledAs = "error" | "absent";
+
+/**
+ * Throw {@link SlpViewOnlyError} for labels (or a lazy store, or a table
+ * update) loaded from a format 3.0 file with `format3: "view"`. Every SLP writer
+ * calls this before it touches its target.
+ */
+export function refuseViewOnly(
+  source:
+    | { sourceFormat?: SlpSourceFormat | null; sessions?: RecordingSession[] }
+    | null
+    | undefined,
+): void {
+  const sourceFormat = source?.sourceFormat;
+  if (sourceFormat?.access === "view") throw new SlpViewOnlyError(sourceFormat);
+  // The frame groups and instance groups of recording sessions, which no
+  // frame holds.
+  for (const record of sessionRecords(source?.sessions ?? [])) {
+    const mark = sourceMarkOf(record);
+    if (mark?.access === "view") throw new SlpViewOnlyError(mark);
+  }
+}
+
+/**
+ * Whether a centroid, box, mask or ROI holds what the streaming writer does
+ * not write: an identity, a category score or an embedding. Its category
+ * itself is kept, in the table's own `category` column.
+ */
+function annotationLinkLoss(d: IdentityBearing): boolean {
+  return (
+    d.identity != null ||
+    d.identityEmbedding != null ||
+    d.categoryScore != null ||
+    d.categoryEmbedding != null
+  );
+}
+
+/**
+ * Whether an instance holds what the streaming writer does not write: an
+ * identity, a category (instances have no category column) or an embedding.
+ */
+function instanceLinkLoss(d: IdentityBearing): boolean {
+  return (
+    d.identity != null ||
+    d.identityEmbedding != null ||
+    (d.category != null && d.category !== "") ||
+    d.categoryEmbedding != null
+  );
+}
+
+/**
+ * `SlpStreamWriter.appendFrames` writes frames' poses and annotations but no
+ * per-detection identity or category links or embeddings. Frames whose
+ * instances or annotations were loaded from a format 3.0 file for editing,
+ * and hold any of those, are refused before anything is written, as
+ * {@link refuseFormat3StoreLosses} refuses stores.
+ *
+ * @throws {Error} Naming what would be lost and the writers that keep it.
+ */
+function refuseFormat3FrameLosses(frames: Iterable<LabeledFrame>): void {
+  const fromFormat3 = (record: object) => !!sourceMarkOf(record);
+  let instances = false;
+  let annotations = false;
+  let source: SlpSourceFormat | undefined;
+  for (const frame of frames) {
+    for (const inst of frame.instances) {
+      if (fromFormat3(inst) && instanceLinkLoss(inst as IdentityBearing)) {
+        instances = true;
+        source ??= sourceMarkOf(inst);
+      }
+    }
+    for (const list of [
+      frame.centroids,
+      frame.bboxes,
+      frame.masks,
+      frame.rois,
+    ] as IdentityBearing[][]) {
+      for (const d of list) {
+        if (fromFormat3(d as object) && annotationLinkLoss(d)) {
+          annotations = true;
+          source ??= sourceMarkOf(d as object);
+        }
+      }
+    }
+  }
+  if (!source) return;
+  const lost = [
+    ...(instances
+      ? ["the identities, categories or embeddings of their instances"]
+      : []),
+    ...(annotations
+      ? [
+          "the identities, category scores or embeddings of their " +
+            "centroids, boxes, masks or ROIs",
+        ]
+      : []),
+  ];
+  throw new Error(
+    `Frames loaded from '${source.labelsPath}' (SLP format ` +
+      `${Number.isInteger(source.formatId) ? source.formatId.toFixed(1) : source.formatId}) hold ` +
+      `${lost.join(", and ")}, which SlpStreamWriter.appendFrames does not ` +
+      "write. Save them with saveSlp or saveSlpToBytes, which keep them.",
+  );
+}
+
+/**
+ * A format 3.0 streaming writer writes the links of appended frames, but only
+ * to the identities in its header. Frames whose instances or annotations were
+ * loaded from a 3.0 file and hold an identity are refused, before anything is
+ * written, when the header has none, as {@link refuseFormat3StoreLosses}
+ * refuses stores.
+ *
+ * @throws {Error} Naming what would be lost.
+ */
+function refuseFormat3FrameIdentities(
+  frames: Iterable<LabeledFrame>,
+  headerHasIdentities: boolean,
+): void {
+  if (headerHasIdentities) return;
+  for (const frame of frames) {
+    for (const record of [
+      ...frame.instances,
+      ...frame.centroids,
+      ...frame.bboxes,
+      ...frame.masks,
+      ...frame.rois,
+    ] as Array<IdentityBearing & object>) {
+      const source = sourceMarkOf(record);
+      if (!source || record.identity == null) continue;
+      throw new Error(
+        `Frames loaded from '${source.labelsPath}' (SLP format ` +
+          `${Number.isInteger(source.formatId) ? source.formatId.toFixed(1) : source.formatId}) hold ` +
+          "identities, which SlpStreamWriter.appendFrames writes only when " +
+          "the writer's header holds them. Pass the identities in the " +
+          "header, or save the labels with saveSlp or saveSlpToBytes.",
+      );
+    }
+  }
+}
+
+/**
+ * The streaming writer (`SlpStreamWriter.appendStore`, and so
+ * `saveSlpMergedFromStores` and `saveSlpMergedToSink`) writes a store's
+ * poses and annotations, but no per-detection identity or category links or
+ * embeddings, and only the identities and sessions given in its header. A
+ * store loaded from a format 3.0 file for editing promised that a save drops
+ * only what its summary lists, so such a store holding any of those is refused
+ * before it is written, naming what would be lost. Stores from files before 3.0
+ * are written as before. A writer of format 3.0 (`writesLinks`) writes the
+ * links and embeddings of the store's instances and annotations, so only
+ * identities and sessions missing from its header are refused there.
+ *
+ * @throws {Error} Naming what would be lost and the writers that keep it.
+ */
+export function refuseFormat3StoreLosses(
+  store: LazyDataStore,
+  header: { identities: boolean; sessions: boolean },
+  writesLinks = false,
+): void {
+  const source = store.sourceFormat;
+  if (!source) return;
+  const lost: string[] = [];
+  if ((store.identities ?? []).length > 0 && !header.identities) {
+    lost.push("its identities");
+  }
+  if (
+    !writesLinks &&
+    (store._instanceIdentityLinks?.size ||
+      store._instanceCategoryLinks?.size ||
+      store._instanceEmbeddings?.size ||
+      store._instanceCategoryEmbeddings?.size)
+  ) {
+    lost.push("the identities, categories or embeddings of its instances");
+  }
+  const annotations: IdentityBearing[] = [];
+  for (const [byFrame, undistributed] of [
+    [store._centroidByFrame, store._undistributedCentroids],
+    [store._bboxByFrame, store._undistributedBboxes],
+    [store._maskByFrame, store._undistributedMasks],
+    [store._roiByFrame, store._undistributedRois],
+  ] as Array<[Map<string, IdentityBearing[]>, IdentityBearing[]]>) {
+    annotations.push(...undistributed, ...[...byFrame.values()].flat());
+  }
+  if (!writesLinks && annotations.some(annotationLinkLoss)) {
+    lost.push(
+      "the identities, category scores or embeddings of its centroids, " +
+        "boxes, masks or ROIs",
+    );
+  }
+  if (store.sourceSessionCount > 0 && !header.sessions) {
+    lost.push("its recording sessions");
+  }
+  if (lost.length > 0) {
+    throw new Error(
+      // (A format 3.0 writer writes the links and embeddings itself.)
+      `The labels loaded from '${source.labelsPath}' (SLP format ` +
+        `${Number.isInteger(source.formatId) ? source.formatId.toFixed(1) : source.formatId}) hold ${lost.join(", ")}, which the streaming ` +
+        "writer (appendStore, saveSlpMergedFromStores, saveSlpMergedToSink) " +
+        "does not write. Save them with saveSlp or saveSlpToBytes, which " +
+        "keep them, or pass the identities and sessions in the writer's " +
+        "header.",
+    );
+  }
+}
+
+/**
+ * What records about to be written hold that the 2.x layout cannot store,
+ * split by where the records came from (see `model/source-mark.ts`).
+ */
+interface LegacyLosses {
+  /** The source of a record loaded with `format3: "view"`, if any. */
+  viewOnly: SlpSourceFormat | null;
+  /** Unlabelled points of records loaded with `format3: "edit"`. */
+  unlabeledEdit: number;
+  /**
+   * Unlabelled points of other records: not loaded from a 3.0 file, or loaded
+   * to be kept in format 3.0 (`"keep"`).
+   */
+  unlabeledOwn: number;
+  /** Metadata keys of those other records, per table. */
+  metadataKeys: Array<[table: string, keys: string[]]>;
+  /** Whether some record was loaded from a 3.0 file to be kept in 3.0. */
+  keep: boolean;
+  /**
+   * Occluded estimates (hidden points with coordinates) that only format 3.0
+   * keeps; 0 for labels loaded raw from a file older than 3.0 (see
+   * {@link countsOccludedPoints}). Counted on first call, only when the
+   * layout decision or a 2.x write needs it.
+   */
+  occluded: () => number;
+}
+
+// ---- Occluded estimates (sleap-io #628) ------------------------------------
+// A labelled point that is not visible but has finite coordinates is an
+// occluded estimate (Python's `PointState.OCCLUDED`). The 2.x layout stores
+// its bytes, but readers clear the hidden coordinates of 2.x files by default
+// (`cleanLegacyPoints`), so only format 3.0 keeps it: `slpVersion: "auto"`
+// writes format 3.0 for labels holding one, and a 2.x save warns
+// ({@link warnOccludedInLegacyLayout}). The two rules are kept in the two
+// functions below so they can follow Python's if it changes.
+
+/** A function's value, computed on its first call. */
+function once<T>(compute: () => T): () => T {
+  let done = false;
+  let value: T;
+  return () => {
+    if (!done) {
+      value = compute();
+      done = true;
+    }
+    return value;
+  };
+}
+
+/**
+ * Whether the occluded estimates of a set of labels count as content only
+ * format 3.0 keeps: not for labels loaded from a file older than 3.0 with
+ * `cleanLegacyPoints: false`, whose hidden coordinates are the file's stale
+ * positions (`Labels._rawLegacyPoints`), so a save keeps the 2.x layout, as
+ * in Python sleap-io's `_count_occluded_points`.
+ */
+function countsOccludedPoints(rawLegacyPoints: boolean): boolean {
+  return !rawLegacyPoints;
+}
+
+/**
+ * A save in the 2.x layout of labels holding occluded estimates: it writes
+ * the coordinates and warns that a default load clears them (Python's
+ * `_warn_occluded_points`); it doesn't refuse.
+ */
+function warnOccludedInLegacyLayout(occluded: number): void {
+  if (occluded <= 0) return;
+  console.warn(
+    `Saving ${occluded} occluded point(s) (hidden, with estimated ` +
+      "coordinates) in the SLP 2.x layout: the coordinates are written, but " +
+      "loading the file clears them by default (cleanLegacyPoints: true), " +
+      'reading the points as absent. Save in format 3.0 (slpVersion: "v3") ' +
+      "to keep them, or load the file with cleanLegacyPoints: false.",
+  );
+}
+
+/** Occluded estimates in point columns (`labeled` defaults to true). */
+function countOccludedColumns(columns: Record<string, unknown>): number {
+  const x = (columns.x ?? []) as ArrayLike<unknown>;
+  const y = (columns.y ?? []) as ArrayLike<unknown>;
+  const visible = (columns.visible ?? []) as ArrayLike<unknown>;
+  const labeled = columns.labeled as ArrayLike<unknown> | undefined;
+  let count = 0;
+  for (let i = 0; i < x.length; i += 1) {
+    if (Number(visible[i])) continue;
+    if (labeled && labeled[i] != null && !Number(labeled[i])) continue;
+    if (Number.isFinite(Number(x[i])) && Number.isFinite(Number(y[i]))) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+/** Occluded estimates of an instance. */
+function countOccludedInstance(inst: Instance | PredictedInstance): number {
+  const xy = inst._xy;
+  const visible = inst._visible;
+  const labeled = inst._labeled;
+  let count = 0;
+  for (let i = 0; i < inst._n; i += 1) {
+    if (visible[i]) continue;
+    if (labeled && !labeled[i]) continue;
+    if (Number.isFinite(xy[2 * i]) && Number.isFinite(xy[2 * i + 1])) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+/** Keep the tables that have keys. */
+function tablesWithKeys(
+  tables: Array<[string, string[]]>,
+): Array<[string, string[]]> {
+  return tables.filter(([, keys]) => keys.length > 0);
+}
+
+/**
+ * Whether a record's mark leaves its content to the caller's 2.x rules: no
+ * mark, or one of a file loaded to be kept in format 3.0 (when such a record
+ * is written in the 2.x layout, which only an explicit choice or a remembered
+ * layout does, it follows the strict rules of the caller's own records).
+ */
+function ownContent(mark: SlpSourceFormat | undefined): boolean {
+  return !mark || mark.access === "keep";
+}
+
+/** The {@link LegacyLosses} of materialized frames, record by record. */
+function framesLegacyLosses(
+  frames: Iterable<LabeledFrame>,
+  staticRois: Iterable<object> = [],
+  rawLegacyPoints = false,
+): LegacyLosses {
+  const instances: Array<Instance | PredictedInstance> = [];
+  let viewOnly: SlpSourceFormat | null = null;
+  let keep = false;
+  let unlabeledEdit = 0;
+  let unlabeledOwn = 0;
+  const ownInstances: Instance[] = [];
+  const ownFrames: LabeledFrame[] = [];
+  const ownBoxes: BoundingBox[] = [];
+  const markOf = (record: object): SlpSourceFormat | undefined => {
+    const mark = sourceMarkOf(record);
+    if (mark?.access === "view") viewOnly ??= mark;
+    else if (mark?.access === "keep") keep = true;
+    return mark;
+  };
+  // Static ROIs (not on any frame) are written too.
+  for (const roi of staticRois) markOf(roi);
+  for (const frame of frames) {
+    if (ownContent(markOf(frame))) ownFrames.push(frame);
+    for (const inst of frame.instances) {
+      const mark = markOf(inst);
+      instances.push(inst);
+      if (mark?.access === "edit") unlabeledEdit += inst.nUnlabeled;
+      else if (ownContent(mark)) {
+        unlabeledOwn += inst.nUnlabeled;
+        ownInstances.push(inst);
+      }
+    }
+    for (const box of frame.bboxes) {
+      if (ownContent(markOf(box))) ownBoxes.push(box);
+    }
+    for (const list of [
+      frame.centroids,
+      frame.masks,
+      frame.labelImages,
+      frame.rois,
+    ] as object[][]) {
+      for (const record of list) markOf(record);
+    }
+  }
+  return {
+    viewOnly,
+    unlabeledEdit,
+    unlabeledOwn,
+    metadataKeys: tablesWithKeys([
+      ["instances", metadataKeysOf(ownInstances)],
+      ["frames", metadataKeysOf(ownFrames)],
+      ["bboxes", metadataKeysOf(ownBoxes)],
+    ]),
+    keep,
+    occluded: once(() =>
+      countsOccludedPoints(rawLegacyPoints)
+        ? instances.reduce((n, inst) => n + countOccludedInstance(inst), 0)
+        : 0,
+    ),
+  };
+}
+
+/**
+ * Throw {@link SlpViewOnlyError} if any frame, instance or annotation in
+ * `frames` was loaded with `format3: "view"`.
+ */
+function refuseViewOnlyRecords(
+  frames: Iterable<LabeledFrame>,
+  staticRois: Iterable<object> = [],
+): void {
+  const check = (record: object): void => {
+    const mark = sourceMarkOf(record);
+    if (mark?.access === "view") throw new SlpViewOnlyError(mark);
+  };
+  for (const roi of staticRois) check(roi);
+  for (const frame of frames) {
+    check(frame);
+    for (const list of [
+      frame.instances,
+      frame.centroids,
+      frame.bboxes,
+      frame.masks,
+      frame.labelImages,
+      frame.rois,
+    ] as object[][]) {
+      for (const record of list) check(record);
+    }
+  }
+}
+
+/**
+ * The {@link LegacyLosses} of a lazy store, read from its raw columns. The
+ * store's source covers its pose rows; boxes are checked one by one.
+ */
+function storeLegacyLosses(store: LazyDataStore): LegacyLosses {
+  let viewOnly: SlpSourceFormat | null =
+    store.sourceFormat?.access === "view" ? store.sourceFormat : null;
+  let keep = store.sourceFormat?.access === "keep";
+  const ownBoxes: BoundingBox[] = [];
+  const boxes: BoundingBox[] = [...store._undistributedBboxes];
+  for (const list of store._bboxByFrame.values()) boxes.push(...list);
+  for (const box of boxes) {
+    const mark = sourceMarkOf(box);
+    if (mark?.access === "view") viewOnly ??= mark;
+    if (mark?.access === "keep") keep = true;
+    if (ownContent(mark)) ownBoxes.push(box);
+  }
+  // The other annotations the lazy writers write from the store's maps.
+  for (const [byFrame, undistributed] of [
+    [store._centroidByFrame, store._undistributedCentroids],
+    [store._maskByFrame, store._undistributedMasks],
+    [store._roiByFrame, store._undistributedRois],
+    [store._labelImageByFrame, store._undistributedLabelImages],
+  ] as Array<[Map<string, object[]>, object[]]>) {
+    for (const record of [...undistributed, ...[...byFrame.values()].flat()]) {
+      const mark = sourceMarkOf(record);
+      if (mark?.access === "view") viewOnly ??= mark;
+      if (mark?.access === "keep") keep = true;
+    }
+  }
+  const unlabeled =
+    countUnlabeledPoints(store.pointsData) +
+    countUnlabeledPoints(store.predPointsData);
+  const edit = store.sourceFormat?.access === "edit";
+  return {
+    viewOnly,
+    unlabeledEdit: edit ? unlabeled : 0,
+    unlabeledOwn: edit ? 0 : unlabeled,
+    metadataKeys: tablesWithKeys([
+      ["instances", edit ? [] : metadataKeys(store.instanceMetadata)],
+      ["frames", edit ? [] : metadataKeys(store.frameMetadata)],
+      ["bboxes", metadataKeysOf(ownBoxes)],
+    ]),
+    keep,
+    occluded: once(() =>
+      countsOccludedPoints(store.rawLegacyPoints)
+        ? countOccludedColumns(store.pointsData) +
+          countOccludedColumns(store.predPointsData)
+        : 0,
+    ),
+  };
+}
+
+/**
+ * Apply the 2.x layout's limits before a write, record by record:
+ *
+ * - a record loaded with `format3: "view"` throws {@link SlpViewOnlyError};
+ * - records loaded with `format3: "edit"` have their unlabelled points written
+ *   as absent and their metadata dropped without a word (the caller chose);
+ * - other records follow Python sleap-io's `legacy_format=True`: unlabelled
+ *   points throw unless `unlabeledAs` is `"absent"` (then a warning), and
+ *   metadata is dropped with one warning naming the keys.
+ *
+ * An explicit `unlabeledAs: "error"` refuses unlabelled points of every
+ * record. `warn: false` checks without warning (a dry run).
+ *
+ * @throws {SlpViewOnlyError} For a view-only record.
+ * @throws {Error} For unlabelled points the mode refuses.
+ */
+function enforceLegacyLayout(
+  losses: LegacyLosses,
+  unlabeledAs: UnlabeledAs | undefined,
+  options?: { warn?: boolean },
+): void {
+  if (losses.viewOnly) throw new SlpViewOnlyError(losses.viewOnly);
+  checkUnlabeledAs(unlabeledAs);
+  const own = losses.unlabeledOwn;
+  const refused =
+    unlabeledAs === "error"
+      ? own + losses.unlabeledEdit
+      : unlabeledAs === undefined
+        ? own
+        : 0;
+  if (refused > 0) {
+    throw new Error(
+      `${refused} point(s) are unlabelled, but the SLP 2.x layout cannot ` +
+        "store unlabelled points: they would read back as labelled hidden " +
+        'points. Pass unlabeledAs: "absent" to save them as hidden points ' +
+        'with no location, or slpVersion: "v3" to save them in format 3.0.',
+    );
+  }
+  if (options?.warn === false) return;
+  if (own > 0) {
+    console.warn(
+      `Saving ${own} unlabelled point(s) as hidden points with no location ` +
+        "(labelled, not visible), since the SLP 2.x layout cannot store " +
+        "unlabelled points.",
+    );
+  }
+  if (losses.metadataKeys.length > 0) {
+    const named = losses.metadataKeys
+      .map(([table, keys]) => `${table}: ${keys.join(", ")}`)
+      .join("; ");
+    console.warn(
+      "Instance, frame and bounding box metadata can't be stored in the SLP " +
+        `2.x layout and was not saved (${named}).`,
+    );
+  }
+  warnOccludedInLegacyLayout(losses.occluded());
+}
+
+/**
+ * Throw {@link SlpViewOnlyError} for labels, or any record they hold, loaded
+ * with `format3: "view"`.
+ */
+export function refuseViewOnlyLabels(labels: Labels): void {
+  refuseViewOnly(labels);
+  const store = labels._lazyDataStore;
+  const losses =
+    labels.isLazy && store
+      ? storeLegacyLosses(store)
+      : framesLegacyLosses(
+          labels.labeledFrames,
+          labels._staticRois,
+          labels._rawLegacyPoints,
+        );
+  if (losses.viewOnly) throw new SlpViewOnlyError(losses.viewOnly);
+}
+
+/**
+ * Check, without writing or warning, that `labels` can be saved with
+ * `options`: not view-only (labels or any record); and, for the 2.x layout,
+ * no unlabelled points the `unlabeledAs` mode refuses; for format 3.0, one
+ * kind per metadata key. Lets a caller saving several files refuse them all
+ * before writing any. `slpVersion` defaults to `"auto"`, decided without a
+ * warning.
+ *
+ * @throws {SlpViewOnlyError} For view-only labels or records.
+ * @throws {Error} For unlabelled points the mode refuses.
+ * @throws {TypeError} For an invalid `slpVersion`, or (format 3.0) a metadata
+ *   key that mixes kinds.
+ */
+export function checkSlpSavable(
+  labels: Labels,
+  options?: { unlabeledAs?: UnlabeledAs; slpVersion?: SlpVersion },
+): void {
+  refuseViewOnly(labels);
+  const layout = resolveSlpVersion(
+    labels,
+    checkSlpVersion(options?.slpVersion),
+    {
+      warn: false,
+    },
+  );
+  const store = labels._lazyDataStore;
+  const losses =
+    labels.isLazy && store
+      ? storeLegacyLosses(store)
+      : framesLegacyLosses(
+          labels.labeledFrames,
+          labels._staticRois,
+          labels._rawLegacyPoints,
+        );
+  if (layout === "v3") {
+    enforceV3Layout(losses, options?.unlabeledAs);
+    if (!labels.isLazy) checkV3Metadata(labels.labeledFrames);
+    return;
+  }
+  enforceLegacyLayout(losses, options?.unlabeledAs, { warn: false });
+}
+
+// ===========================================================================
+// Which layout a save writes (`slpVersion`)
+//
+// "auto" writes the 2.x layout unless the labels need format 3.0, as Python
+// sleap-io's `resolve_slp_version` (see `resolveSlpVersion`). The decision is
+// made once, before anything is written, from the eager labels or the lazy
+// store's raw tables; every table writer then follows it.
+// ===========================================================================
+
+/** What the "auto" rule looks at in one set of labels (or a lazy store). */
+interface LayoutFacts {
+  /** The layout the labels were last saved in, if remembered. */
+  remembered: SlpLayout | null;
+  /** The labels were loaded from a 3.0 file with `format3: "edit"`. */
+  editChoice: boolean;
+  /** Some content was loaded from a 3.0 file to be kept in format 3.0. */
+  keep: boolean;
+  /** What only format 3.0 can store, outside content loaded for editing. */
+  reasons: () => string[];
+}
+
+/** Describe what in `losses` only format 3.0 can store. */
+function contentReasons(
+  losses: LegacyLosses,
+  carriedTables: readonly string[],
+): string[] {
+  const reasons: string[] = [];
+  if (losses.unlabeledOwn > 0) {
+    reasons.push(`${losses.unlabeledOwn} point(s) marked as not labelled`);
+  }
+  const occludedAt = reasons.length;
+  if (losses.metadataKeys.length > 0) {
+    const named = losses.metadataKeys
+      .map(([table, keys]) => `${table}: ${keys.join(", ")}`)
+      .join("; ");
+    reasons.push(`metadata on instances, frames or bounding boxes (${named})`);
+  }
+  if (carriedTables.length > 0) {
+    reasons.push(
+      `unknown columns kept from a newer file (${carriedTables.join(", ")})`,
+    );
+  }
+  // Occluded estimates are counted only when nothing else already needs
+  // format 3.0 (the scan visits every point).
+  if (reasons.length === 0) {
+    const occluded = losses.occluded();
+    if (occluded > 0) {
+      reasons.splice(
+        occludedAt,
+        0,
+        `${occluded} occluded point(s) (hidden, with estimated coordinates)`,
+      );
+    }
+  }
+  return reasons;
+}
+
+/** Whether a recording session's frame or instance group is kept in 3.0. */
+function sessionsKeep(sessions: Iterable<RecordingSession>): boolean {
+  for (const record of sessionRecords(sessions)) {
+    if (sourceMarkOf(record)?.access === "keep") return true;
+  }
+  return false;
+}
+
+/** The {@link LayoutFacts} of eager or lazy labels. */
+function labelsLayoutFacts(labels: Labels): LayoutFacts {
+  const store = labels.isLazy ? labels._lazyDataStore : null;
+  const losses = store
+    ? storeLegacyLosses(store)
+    : framesLegacyLosses(
+        labels.labeledFrames,
+        labels._staticRois,
+        labels._rawLegacyPoints,
+      );
+  const carried = [
+    ...carriedNotEdited(labels._carriedColumns),
+    ...(store && store.sourceFormat?.access !== "edit"
+      ? storeCarriedTables(store)
+      : []),
+  ];
+  const access = labels.sourceFormat?.access ?? store?.sourceFormat?.access;
+  return {
+    remembered: labels._slpLayout ?? null,
+    editChoice: access === "edit",
+    keep: access === "keep" || losses.keep || sessionsKeep(labels.sessions),
+    reasons: () => contentReasons(losses, carried),
+  };
+}
+
+/**
+ * The tables of a carry with unknown columns, as paths, except those whose
+ * records were loaded with `format3: "edit"` (which chose to drop them).
+ */
+function carriedNotEdited(carry: ColumnCarry | null | undefined): string[] {
+  if (!carry) return [];
+  const out: string[] = [];
+  for (const [table, carried] of carry.tables) {
+    const owner = carried.owners
+      ?.flat()
+      .find((o): o is object => typeof o === "object" && o !== null);
+    if (owner && sourceMarkOf(owner)?.access === "edit") continue;
+    out.push(`/${table}`);
+  }
+  return out;
+}
+
+/** The tables of a lazy store with unknown columns, as paths. */
+function storeCarriedTables(store: LazyDataStore): string[] {
+  return [
+    ...Object.entries(store.unknownColumns ?? {})
+      .filter(([, columns]) => Object.keys(columns ?? {}).length > 0)
+      .map(([table]) => `/${table}`),
+    ...(store.annotationCarry?.tablePaths() ?? []),
+  ];
+}
+
+/** The {@link LayoutFacts} of a lazy store given to a streaming writer. */
+function storeLayoutFacts(store: LazyDataStore): LayoutFacts {
+  const losses = storeLegacyLosses(store);
+  return {
+    remembered: null,
+    editChoice: store.sourceFormat?.access === "edit",
+    keep: losses.keep,
+    reasons: () => contentReasons(losses, storeCarriedTables(store)),
+  };
+}
+
+/** The {@link LayoutFacts} of frames given to a streaming writer. */
+function framesLayoutFacts(frames: Iterable<LabeledFrame>): LayoutFacts {
+  const losses = framesLegacyLosses(frames);
+  return {
+    remembered: null,
+    editChoice: false,
+    keep: losses.keep,
+    reasons: () => contentReasons(losses, []),
+  };
+}
+
+/**
+ * Decide the layout of a save from the facts of every set of labels written
+ * together (see {@link resolveSlpVersion}), warning once when "auto" picks
+ * format 3.0 because of content.
+ */
+function decideLayout(
+  facts: readonly LayoutFacts[],
+  slpVersion: unknown,
+  warn = true,
+): SlpLayout {
+  const version = checkSlpVersion(slpVersion);
+  if (version !== "auto") return version;
+  // Per set of labels: "v3" (a format 3.0 file, which keeps its layout),
+  // "edit" (the caller chose the 2.x layout for it) or "content".
+  const kinds = facts.map((f) =>
+    f.remembered === "v3"
+      ? "v3"
+      : f.editChoice
+        ? "edit"
+        : f.keep && f.remembered !== "v2"
+          ? "v3"
+          : "content",
+  );
+  if (kinds.length > 0 && kinds.every((k) => k === "v3")) return "v3";
+  if (
+    getV3Defaults() &&
+    !(kinds.length > 0 && kinds.every((k) => k === "edit"))
+  ) {
+    return "v3";
+  }
+  if (kinds.some((k) => k === "v3")) {
+    // Files written together share a layout, so the others change layout.
+    if (warn) {
+      console.warn(
+        "Saving these files in SLP format 3.0, which SLEAP and sleap-io < 0.10 " +
+          "cannot open, because some of them come from format 3.0 files and " +
+          'files written together share one layout. Pass slpVersion: "v2" ' +
+          "to write the 2.x layout instead.",
+      );
+    }
+    return "v3";
+  }
+  const reasons: string[] = [];
+  facts.forEach((f, i) => {
+    if (kinds[i] === "edit") return;
+    for (const reason of f.reasons()) {
+      if (!reasons.includes(reason)) reasons.push(reason);
+    }
+  });
+  if (reasons.length === 0) return "v2";
+  if (warn) {
+    console.warn(
+      "Saving in SLP format 3.0, which SLEAP and sleap-io < 0.10 cannot open, " +
+        `because the 2.x layout cannot store: ${reasons.join("; ")}. Pass ` +
+        'slpVersion: "v3" to choose format 3.0 without this warning, or ' +
+        'slpVersion: "v2" to write the 2.x layout, which drops, refuses or ' +
+        "warns about that content.",
+    );
+  }
+  return "v3";
+}
+
+/**
+ * Decide the SLP layout of a save: `"v2"` (the 2.x layout) or `"v3"` (format
+ * 3.0), as every SLP writer does before it writes anything.
+ *
+ * With `slpVersion: "auto"` (the default of every writer), the layout is:
+ *
+ * 1. the layout the labels were last saved to their source in
+ *    (`savedToSource: true` or {@link markSavedToSource}), when that was
+ *    format 3.0;
+ * 2. the 2.x layout for labels loaded from a 3.0 file with `format3: "edit"`
+ *    (the caller chose to save that layout and drop what it cannot store);
+ * 3. format 3.0 when the format 3.0 defaults are on ({@link setV3Defaults});
+ * 4. format 3.0 when the labels, or any of their records, were loaded from a
+ *    3.0 file without `"edit"`, so a file never changes layout silently
+ *    (copies, extracts and materialized labels keep this) — unless the labels
+ *    were since saved to their source in the 2.x layout;
+ * 5. format 3.0 when the labels hold what only format 3.0 can store: points
+ *    marked as not labelled, occluded estimates (hidden points with
+ *    coordinates), metadata on instances, frames or bounding boxes, or unknown
+ *    columns kept from a newer file. This warns once (`console.warn`), naming
+ *    the content;
+ * 6. the 2.x layout otherwise.
+ *
+ * Several files written together share one layout: format 3.0 if any of them
+ * needs it. Pass all their labels to decide them together.
+ *
+ * @param labels The labels of one file, or of every file written together.
+ * @param slpVersion `"auto"`, `"v2"` or `"v3"`; `"v2"` and `"v3"` are
+ *   returned as they are.
+ * @param options.warn Warn when `"auto"` picks format 3.0 because of content
+ *   (default `true`).
+ * @throws {TypeError} If `slpVersion` is not one of the three values.
+ */
+export function resolveSlpVersion(
+  labels: Labels | Iterable<Labels>,
+  slpVersion: SlpVersion = "auto",
+  options?: { warn?: boolean },
+): SlpLayout {
+  const list = labels instanceof Labels ? [labels] : [...labels];
+  return decideLayout(
+    list.map(labelsLayoutFacts),
+    slpVersion,
+    options?.warn ?? true,
+  );
+}
+
+/** The instances of labels that a caller can have changed (lazy: those read). */
+function editableInstances(
+  labels: Labels,
+): Iterable<Instance | PredictedInstance> {
+  const frames = labels._lazyFrameList
+    ? [
+        ...labels._lazyFrameList._cachedFrames(),
+        ...labels._lazyFrameList._supplementary,
+      ]
+    : labels.labeledFrames;
+  return frames.flatMap((f) => f.instances);
+}
+
+/**
+ * Take, now, what a full save of `labels` writes to their source file: the
+ * category catalog and (when the save writes them, `wroteLinks`) the
+ * instances' identity and category links with their rows. Returns the
+ * function that records it as the source file's state, which a later
+ * in-place save compares with (see {@link buildExpectedSidecars}): called
+ * only once the save became the source file (`savedToSource` on a save,
+ * after a path-writing save has written its file; or
+ * {@link markSavedToSource}).
+ *
+ * Lazy labels with links: the lazy writer copies the store's links, not
+ * edits of frames already read, so what the file holds is recorded as
+ * unknown and the in-place check refuses (see `Labels._sourceLinksUnknown`).
+ */
+function captureSourceState(labels: Labels, wroteLinks: boolean): () => void {
+  const catalog = categoryCatalogSignature(labels.categories);
+  if (labels._lazyFrameList) {
+    const store = labels._lazyDataStore;
+    let linked = !!(
+      store?._instanceIdentityLinks?.size || store?._instanceCategoryLinks?.size
+    );
+    for (const inst of editableInstances(labels)) {
+      if (inst.category || inst.identity) linked = true;
+    }
+    return () => {
+      labels._loadedCategories = catalog;
+      labels._sourceLinksUnknown = linked;
+    };
+  }
+  // Eager labels are written frame by frame, instance by instance: the
+  // running index is each instance's /instances row.
+  const snapshots: Array<[Instance | PredictedInstance, LinkSnapshot]> = [];
+  let row = 0;
+  for (const frame of labels.labeledFrames) {
+    for (const inst of frame.instances) {
+      snapshots.push([inst, wroteLinks ? snapshotLinks(inst, row) : null]);
+      row += 1;
+    }
+  }
+  return () => {
+    labels._loadedCategories = catalog;
+    labels._sourceLinksUnknown = false;
+    for (const [inst, snapshot] of snapshots) applyLinks(inst, snapshot);
+    labels._linkedRows = linkedRowsOf(snapshots.map(([inst]) => inst));
+  };
+}
+
+/** Options for {@link markSavedToSource}. */
+export type MarkSavedToSourceOptions = {
+  /**
+   * The SLP layout the save wrote (`"v2"` or `"v3"`). When omitted, resolved
+   * from `labels` with `slpVersion: "auto"` (matching a default save, without
+   * warning). Pass this when the save used an explicit `slpVersion` (`"v2"` or
+   * `"v3"`) that may differ from `"auto"`.
+   */
+  layout?: SlpLayout;
+};
+
+/**
+ * Mark a full save of `labels` as written to the file they were read from (the
+ * file a later in-place save patches): records both the written SLP layout
+ * (remembered for future `"auto"` saves, updating `Labels.sourceFormatId`, and
+ * ending the raw-legacy exemption on format 3.0) and the category catalog and
+ * instances' links as they are now, which the in-place check
+ * (`checkInPlaceWritable` with {@link buildExpectedSidecars}) compares with.
+ *
+ * Call it after the bytes of a full save (`saveSlpToBytes`,
+ * `saveSlpStructureToBytes` plus the embedded frames, ...) are written to the
+ * source path, before any further edit; `saveSlp` with `savedToSource: true`
+ * does it after writing the file. Saving copies elsewhere needs nothing and
+ * leaves `labels`'s layout and source state untouched. When the save used an
+ * explicit `slpVersion` (`"v2"` or `"v3"`) that may differ from `"auto"`, pass
+ * `{ layout }`. For a 2.x streaming writer, which writes no links, pass
+ * `savedToSource: true` to `openSlpWriter` instead. Lazy labels with links:
+ * what the file's links hold is recorded as unknown (a lazy save copies the
+ * store's links, not edits of frames read), so in-place saves stay refused
+ * until the file is read again or a save of materialized labels is marked.
+ *
+ * @throws {TypeError} If `options.layout` is set and is not `"v2"` or `"v3"`.
+ */
+export function markSavedToSource(
+  labels: Labels,
+  options?: MarkSavedToSourceOptions,
+): void {
+  const layout =
+    options?.layout !== undefined
+      ? checkSlpLayout(options.layout)
+      : resolveSlpVersion(labels, "auto", { warn: false });
+  rememberSavedLayout(labels, layout);
+  captureSourceState(labels, true)();
+}
+
+/**
+ * Remember the layout labels were saved to their source file in (called only
+ * when a save becomes the labels' source via `savedToSource: true` or
+ * {@link markSavedToSource}): the next `"auto"` save keeps it, and
+ * `Labels.sourceFormatId` reports it. A save in format 3.0 also ends the mark
+ * of labels loaded raw from a file older than 3.0 (`Labels._rawLegacyPoints`):
+ * their hidden coordinates are occluded estimates from then on, as in Python
+ * sleap-io.
+ */
+function rememberSavedLayout(labels: Labels, layout: SlpLayout): void {
+  labels._slpLayout = layout;
+  if (layout === "v3") {
+    labels._sourceFormatId = SLP_FORMAT3_ID;
+    labels._rawLegacyPoints = false;
+    if (labels._lazyDataStore) labels._lazyDataStore.rawLegacyPoints = false;
+    return;
+  }
+  // A 2.x save keeps a value below 3.0 and otherwise leaves none: hidden
+  // coordinates this save wrote are what the labels held, not an old file's
+  // stale positions (Python's `_remember_saved_layout`).
+  const source = labels._sourceFormatId;
+  labels._sourceFormatId = source !== null && source < 3.0 ? source : null;
+}
+
+/**
+ * Refuse records loaded with `format3: "view"` before a format 3.0 write, and
+ * check the `unlabeledAs` value (ignored by format 3.0, which stores
+ * unlabelled points).
+ */
+function enforceV3Layout(
+  losses: LegacyLosses,
+  unlabeledAs: UnlabeledAs | undefined,
+): void {
+  if (losses.viewOnly) throw new SlpViewOnlyError(losses.viewOnly);
+  checkUnlabeledAs(unlabeledAs);
+}
+
+/**
+ * Warn that a 2.x save of a lazy store drops its unknown columns (unless it
+ * was loaded with `format3: "edit"`, which chose to drop them).
+ */
+function dropCarryForV2(store: LazyDataStore): void {
+  if (store.sourceFormat?.access === "edit") return;
+  const tables: Array<[string, Record<string, unknown>]> = Object.entries(
+    store.unknownColumns ?? {},
+  ).filter(([, columns]) => Object.keys(columns ?? {}).length > 0) as Array<
+    [string, Record<string, unknown>]
+  >;
+  for (const [table, columns] of tables) {
+    console.warn(
+      `Unknown column(s) ${Object.keys(columns).join(", ")} of /${table} ` +
+        "were not saved: the SLP 2.x layout cannot store them.",
+    );
+  }
+  warnDroppedCarry(store.annotationCarry);
+}
+
+/** Refuse an `unlabeledAs` value that is not `"error"` or `"absent"`. */
+function checkUnlabeledAs(unlabeledAs: unknown): void {
+  if (
+    unlabeledAs !== undefined &&
+    unlabeledAs !== "error" &&
+    unlabeledAs !== "absent"
+  ) {
+    throw new Error(
+      `unlabeledAs must be "error" or "absent", got ${JSON.stringify(unlabeledAs)}.`,
+    );
+  }
+}
+
+/**
+ * A point table's columns with unlabelled points (`labeled` and `visible` both
+ * false) given NaN coordinates, as the 2.x layout stores them. Returns the
+ * table itself when it has none.
+ */
+function absentPointColumns(
+  // biome-ignore lint/suspicious/noExplicitAny: lazy store column type
+  columns: Record<string, any>,
+  // biome-ignore lint/suspicious/noExplicitAny: lazy store column type
+): Record<string, any> {
+  if (countUnlabeledPoints(columns) === 0) return columns;
+  const labeled = columns.labeled as ArrayLike<number>;
+  const visible = (columns.visible ?? []) as ArrayLike<number>;
+  const x = Array.from(columns.x as ArrayLike<number>, Number);
+  const y = Array.from(columns.y as ArrayLike<number>, Number);
+  for (let i = 0; i < labeled.length; i += 1) {
+    if (!Number(labeled[i]) && !Number(visible[i])) {
+      x[i] = Number.NaN;
+      y[i] = Number.NaN;
+    }
+  }
+  return { ...columns, x, y };
+}
 
 /** Report progress; throw {@link ExportCancelled} if the callback says stop. */
 function reportProgress(
@@ -143,8 +1327,9 @@ function reportProgress(
  * of a continuous video: read each selected frame via `getFrame`, then store its
  * bytes directly (`frameToBytes`) when the backend already returns encoded bytes,
  * or PNG-encode it when the backend returns raw pixels (an `ImageBitmap` /
- * `ImageData` — the MediaBunny / Mp4Box mp4 case). Works in both browser and
- * Node.
+ * `ImageData` — the MediaBunny / Mp4Box mp4 case). With an explicit
+ * `imageFormat`, "encode" follows that format's rules instead (see
+ * `encodeFrameAs` in embed-format.ts). Works in both browser and Node.
  */
 type EmbedPlanEntry = {
   kind: "raw" | "encode";
@@ -153,6 +1338,8 @@ type EmbedPlanEntry = {
   frameNumbers: number[]; // source frame numbers to write, in order
   format: string;
   channelOrder: string;
+  /** For "encode" with an explicit `imageFormat`: the encoder settings. */
+  encoding?: EmbedEncoding;
   /** For "encode": pre-collected bytes keyed by frame number. */
   frameData?: Map<number, Uint8Array>;
 };
@@ -167,8 +1354,14 @@ function writeSlpToFile(
   file: any,
   labels: Labels,
   plan?: EmbedPlan | null,
+  layout: SlpLayout = "v2",
+  previewFrames: PreviewFrame[] = [],
 ): void {
-  writeMetadata(file, labels);
+  const v3: V3Write | null =
+    layout === "v3"
+      ? { carry: new CarrySession(labels._carriedColumns) }
+      : null;
+  writeMetadata(file, labels, layout);
 
   if (plan && plan.size > 0) {
     writeEmbeddedVideosJson(file, labels, plan);
@@ -186,9 +1379,14 @@ function writeSlpToFile(
     labels.videos,
     labels.labeledFrames,
     labels.identities,
+    v3,
   );
-  writeLabeledFrames(file, labels);
-  writeNegativeFrames(file, labels);
+  if (v3) {
+    writePoseTablesV3(file, labels, v3.carry);
+  } else {
+    writeLabeledFrames(file, labels);
+    writeNegativeFrames(file, labels);
+  }
   const allInstances = labels.labeledFrames.flatMap((f) => f.instances);
 
   // Build flat annotation lists with routing contexts from parent LabeledFrames
@@ -232,7 +1430,15 @@ function writeSlpToFile(
     roiCtx.push([r.video ? labels.videos.indexOf(r.video) : -1, -1]);
   }
 
-  writeRois(file, allRois, labels.videos, labels.tracks, allInstances, roiCtx);
+  writeRois(
+    file,
+    allRois,
+    labels.videos,
+    labels.tracks,
+    allInstances,
+    roiCtx,
+    v3,
+  );
   writeMasks(
     file,
     allMasks,
@@ -240,6 +1446,7 @@ function writeSlpToFile(
     labels.tracks,
     allInstances,
     maskCtx,
+    v3,
   );
   writeBboxes(
     file,
@@ -248,6 +1455,7 @@ function writeSlpToFile(
     labels.tracks,
     allInstances,
     bboxCtx,
+    v3,
   );
   writeCentroids(
     file,
@@ -264,6 +1472,7 @@ function writeSlpToFile(
     labels.tracks,
     allInstances,
     liCtx,
+    v3,
   );
 
   // Per-detection re-ID identity (SLP 2.5): /identity/links + /embeddings. The flat
@@ -276,9 +1485,11 @@ function writeSlpToFile(
     bbox: allBboxes,
     roi: allRois,
   };
-  writeIdentityLinks(file, labels.identities, detections);
-  writeCategoryLinks(file, detections);
+  writeIdentityLinks(file, labels.identities, detections, v3);
+  writeCategoryLinks(file, detections, v3, labels.categories);
   writeEmbeddings(file, detections);
+  writePreviewH5(file, previewFrames, labels.videos);
+  v3?.carry.finish();
 }
 
 /**
@@ -342,6 +1553,20 @@ function makeLazySourceLabels(labels: Labels): Labels {
     });
   });
 
+  const remappedPreviews = labels.previewFrames.map((pf) => {
+    const newVideo = videoMap.get(pf.video);
+    if (!newVideo) return pf;
+    return new PreviewFrame({
+      video: newVideo,
+      frameIdx: pf.frameIdx,
+      origWidth: pf.origWidth,
+      origHeight: pf.origHeight,
+      width: pf.width,
+      height: pf.height,
+      data: pf.data,
+    });
+  });
+
   const out = new Labels({
     videos: restoredVideos,
     skeletons: labels.skeletons,
@@ -349,8 +1574,10 @@ function makeLazySourceLabels(labels: Labels): Labels {
     suggestions: remappedSuggestions,
     sessions: labels.sessions, // safe: verified no swapped refs
     identities: labels.identities,
+    categories: labels.categories,
     provenance: labels.provenance,
     rois: labels._staticRois,
+    previewFrames: remappedPreviews,
   });
   out._lazyFrameList = labels._lazyFrameList;
   out._lazyDataStore = labels._lazyDataStore;
@@ -434,16 +1661,18 @@ function writeLazyFramesAndInstances(file: any, store: LazyDataStore): void {
     store.instancesData,
     INSTANCE_COMPOUND_FIELDS,
   );
+  // Unlabelled points (format 3.0) are written as absent: the caller has
+  // already been through enforceLegacyLayout.
   writeLazyCompoundDataset(
     file,
     "points",
-    store.pointsData,
+    absentPointColumns(store.pointsData),
     POINT_COMPOUND_FIELDS,
   );
   writeLazyCompoundDataset(
     file,
     "pred_points",
-    store.predPointsData,
+    absentPointColumns(store.predPointsData),
     PRED_POINT_COMPOUND_FIELDS,
   );
 }
@@ -482,15 +1711,24 @@ function writeLazyNegativeFrames(file: any, store: LazyDataStore): void {
  *
  * @throws Error if `labels.isLazy` is false or the lazy store is missing.
  */
-function writeSlpToFileLazy(file: any, labels: Labels): void {
+function writeSlpToFileLazy(
+  file: any,
+  labels: Labels,
+  layout: SlpLayout = "v2",
+  previewFrames: PreviewFrame[] = [],
+): void {
   const store = labels._lazyDataStore;
   if (!labels.isLazy || !store) {
     throw new Error(
       "writeSlpToFileLazy requires lazy Labels with a data store",
     );
   }
+  // The pose tables' unknown columns are written from the store; the other
+  // tables' while the store's annotations are the ones loaded.
+  const v3: V3Write | null =
+    layout === "v3" ? { carry: new CarrySession(store.annotationCarry) } : null;
 
-  writeMetadata(file, labels);
+  writeMetadata(file, labels, layout);
   writeVideos(file, labels.videos);
   writeVideoCrops(file, labels.videos);
   writeTracks(file, labels.tracks);
@@ -498,10 +1736,21 @@ function writeSlpToFileLazy(file: any, labels: Labels): void {
   writeIdentities(file, labels.identities);
   // Sessions: pass empty labeledFrames since they aren't materialized.
   // Frame-group refs resolved by lf index will be lost — matches Python.
-  writeSessions(file, labels.sessions, labels.videos, [], labels.identities);
+  writeSessions(
+    file,
+    labels.sessions,
+    labels.videos,
+    [],
+    labels.identities,
+    v3,
+  );
 
-  writeLazyFramesAndInstances(file, store);
-  writeLazyNegativeFrames(file, store);
+  if (v3) {
+    writeLazyPoseTablesV3(file, store);
+  } else {
+    writeLazyFramesAndInstances(file, store);
+    writeLazyNegativeFrames(file, store);
+  }
 
   // Build per-type (annotation, context) pairs from the lazy store maps.
   // Per-frame Map keys are "vidIdx:frameIdx" strings (see read.ts).
@@ -569,9 +1818,9 @@ function writeSlpToFileLazy(file: any, labels: Labels): void {
 
   // Pass undefined for `instances` so each writer uses the _instanceIdx
   // fallback (Side fix A) for any annotations with deferred instance links.
-  writeRois(file, allRois, labels.videos, labels.tracks, undefined, roiCtx);
-  writeMasks(file, allMasks, labels.videos, labels.tracks, [], maskCtx);
-  writeBboxes(file, allBboxes, labels.videos, labels.tracks, [], bboxCtx);
+  writeRois(file, allRois, labels.videos, labels.tracks, undefined, roiCtx, v3);
+  writeMasks(file, allMasks, labels.videos, labels.tracks, [], maskCtx, v3);
+  writeBboxes(file, allBboxes, labels.videos, labels.tracks, [], bboxCtx, v3);
   writeCentroids(
     file,
     allCentroids,
@@ -587,7 +1836,60 @@ function writeSlpToFileLazy(file: any, labels: Labels): void {
     labels.tracks,
     [],
     liCtx,
+    v3,
   );
+
+  // Per-detection identity and category links (and embeddings), as the eager
+  // writer writes them. The instances are the store's rows, written in order
+  // above, so their links come from the store by row; the other detections
+  // are objects, in the order their tables were just written.
+  const detections: DetectionCollections = {
+    instance: lazyInstanceDetections(store, labels.identities),
+    centroid: allCentroids,
+    mask: allMasks,
+    bbox: allBboxes,
+    roi: allRois,
+  };
+  writeIdentityLinks(file, labels.identities, detections, v3);
+  writeCategoryLinks(file, detections, v3, labels.categories);
+  writeEmbeddings(file, detections);
+  writePreviewH5(file, previewFrames, labels.videos);
+  v3?.carry.finish();
+}
+
+/**
+ * The identity and category of each `/instances` row of a lazy store, as the
+ * readers attach them when a frame materializes: one entry per row (empty for
+ * rows without links), from the store's link and embedding maps.
+ */
+function lazyInstanceDetections(
+  store: LazyDataStore,
+  identities: Identity[],
+): IdentityBearing[] {
+  const rows = (store.instancesData.instance_type ?? []).length;
+  const out: IdentityBearing[] = Array.from({ length: rows }, () => ({}));
+  const catalog = store.identities ?? identities;
+  for (const [row, [idx, score]] of store._instanceIdentityLinks ?? []) {
+    const identity = catalog[idx];
+    if (out[row] && identity) {
+      out[row].identity = identity;
+      out[row].identityScore = score;
+    }
+  }
+  for (const [row, embedding] of store._instanceEmbeddings ?? []) {
+    if (out[row]) out[row].identityEmbedding = embedding;
+  }
+  const categories = store.categoryCatalog ?? [];
+  for (const [row, [idx, score]] of store._instanceCategoryLinks ?? []) {
+    if (out[row] && idx >= 0 && idx < categories.length) {
+      out[row].category = categories[idx];
+      out[row].categoryScore = score;
+    }
+  }
+  for (const [row, embedding] of store._instanceCategoryEmbeddings ?? []) {
+    if (out[row]) out[row].categoryEmbedding = embedding;
+  }
+  return out;
 }
 
 /**
@@ -738,6 +2040,72 @@ function appendMatrixRows(
   );
 }
 
+/** The 3.0 column types of the pose tables, by table and column. */
+function v3PoseColumnTypes(table: string): Array<[string, ColumnType]> {
+  return table === "frames"
+    ? V3_FRAME_COLUMNS
+    : table === "instances"
+      ? V3_INSTANCE_COLUMNS
+      : table === "points"
+        ? V3_POINT_COLUMNS
+        : V3_PRED_POINT_COLUMNS;
+}
+
+/** Create a 3.0 pose table as empty, appendable (chunked) columns. */
+function createAppendableColumnTable(file: any, table: string): void {
+  ensureGroup(file, table);
+  for (const [name, type] of v3PoseColumnTypes(table)) {
+    const dtype = type === "f8" ? "<d" : type === "i8" ? "<q" : "<B";
+    file.create_dataset({
+      name: `${table}/${name}`,
+      data: type === "i8" ? new BigInt64Array(0) : new Float64Array(0),
+      shape: [0],
+      maxshape: [null],
+      chunks: [WRITE_CHUNK_ROWS],
+      dtype,
+    });
+  }
+}
+
+/** Append `n` rows to the columns of a 3.0 pose table holding `current`. */
+function appendColumnRows(
+  file: any,
+  table: string,
+  current: number,
+  n: number,
+  columns: Record<string, ArrayLike<number>>,
+): void {
+  if (n === 0) return;
+  for (const [name, type] of v3PoseColumnTypes(table)) {
+    const ds = file.get(`${table}/${name}`);
+    ds.resize([current + n]);
+    const values = columns[name];
+    const data =
+      type === "i8"
+        ? BigInt64Array.from(Array.from(values, (v) => BigInt(Math.trunc(v))))
+        : type === "f8"
+          ? Float64Array.from(values)
+          : Uint8Array.from(values, (v) => (v ? 1 : 0));
+    ds.write_slice([[current, current + n]], data);
+  }
+}
+
+/** Push the `labeled` flag of each of `instance`'s node rows (format 3.0). */
+function pushLabeled(
+  target: number[],
+  instance: Instance | PredictedInstance,
+): void {
+  const nNodes = instance.skeleton.nodeNames.length;
+  const labeled = instance._labeled;
+  for (let i = 0; i < nNodes; i++) {
+    target.push(
+      i < instance._n && labeled && !labeled[i] && !instance._visible[i]
+        ? 0
+        : 1,
+    );
+  }
+}
+
 /** Static header (everything except the pose frames) for {@link openSlpWriter}. */
 export interface SlpWriteHeader {
   skeletons: Skeleton[];
@@ -745,6 +2113,13 @@ export interface SlpWriteHeader {
   tracks?: Track[];
   suggestions?: SuggestionFrame[];
   identities?: Identity[];
+  /**
+   * The category catalog with its metadata (see `Labels.categories`). A 2.x
+   * writer writes it when it opens (with no per-detection links); a format
+   * 3.0 writer writes it when it finishes, before any other category a
+   * detection names.
+   */
+  categories?: Category[];
   sessions?: RecordingSession[];
   provenance?: Record<string, unknown>;
 }
@@ -759,6 +2134,22 @@ export interface AppendStoreOptions {
   skeletonOffset?: number;
   /** Frames per append window (defaults to {@link DEFAULT_WRITE_WINDOW_FRAMES}). */
   windowFrames?: number;
+  /**
+   * How to write unlabelled points (see {@link UnlabeledAs}). Points of a
+   * store loaded with `format3: "edit"` are written as absent unless this is
+   * `"error"`; any other store's are refused unless this is `"absent"`.
+   */
+  unlabeledAs?: UnlabeledAs;
+  /**
+   * The layout this append may write, which must be the writer's (see
+   * {@link openSlpWriter}): `"auto"` (the default) writes the writer's layout,
+   * but a writer of the 2.x layout refuses a store loaded from a format 3.0
+   * file to be kept in 3.0, so its layout never changes silently; `"v2"`
+   * writes such a store in the 2.x layout anyway (unlabelled points follow
+   * `unlabeledAs`, metadata is dropped with a warning); `"v3"` requires a
+   * format 3.0 writer.
+   */
+  slpVersion?: SlpVersion;
 }
 
 /**
@@ -799,6 +2190,9 @@ function newAnnBucket<T>(): AnnBucket<T> {
   return { anns: [], ctx: [], inst: [] };
 }
 
+/** Streaming writers opened with `savedToSource` (see `openSlpWriter`). */
+const savedToSourceWriters = new WeakSet<object>();
+
 /**
  * Incremental SLP writer. Open with {@link openSlpWriter} (which writes the
  * header and creates the resizable pose datasets), append one or more
@@ -819,12 +2213,41 @@ export class SlpStreamWriter {
   private predPointRows = 0;
   private negativeFrames = new Set<string>();
   private closed = false;
+  /** The layout of the file, decided at open. */
+  readonly layout: SlpLayout;
+  /** Format 3.0: metadata of frame and instance rows, by output row. */
+  private frameMeta = new Map<number, RecordMetadata>();
+  private instanceMeta = new Map<number, RecordMetadata>();
+  private metaKinds = {
+    instances: new Map<string, MetadataKind>(),
+    frames: new Map<string, MetadataKind>(),
+    bboxes: new Map<string, MetadataKind>(),
+  };
+  /**
+   * The header labels, which record layout and source state when the writer
+   * was opened with `savedToSource: true` and finishes.
+   */
+  private headerLabels: Labels | null = null;
+  /** What a finished source save of the header labels records. */
+  private rememberSave(labels: Labels): void {
+    if (!savedToSourceWriters.has(this)) return;
+    rememberSavedLayout(labels, this.layout);
+    // The 2.x streaming writer writes no per-detection links.
+    captureSourceState(labels, this.layout === "v3")();
+  }
+  /** The identity catalog written in the header. */
+  private identities: Identity[] = [];
+  private categories: Category[] = [];
+  /**
+   * Format 3.0: the identity and category of each output instance row that
+   * has any (links and embeddings are written at finalize).
+   */
+  private instanceDetections = new Map<number, IdentityBearing>();
   // Combined `${videoIndex}:${frameIdx}` keys already written, for dedup across
   // appendStore/appendFrames. First write wins: a later append that repeats a
   // key skips that frame entirely. Append overlays (appendFrames) BEFORE bulk
   // stores so the overlay's frame is the one kept. See #208 follow-up.
   private writtenFrames = new Set<string>();
-
   // Per-frame annotations (masks/rois/bboxes/centroids/label-images) accumulated
   // across appends and written once at finalize — they're far fewer than pose
   // points, so they are not windowed. `ctx` is `[videoIndex, frameIdx]`; `inst`
@@ -847,7 +2270,16 @@ export class SlpStreamWriter {
     module: any,
     file: any,
     memPath: string,
-    header: { videos: Video[]; skeletons: Skeleton[]; tracks: Track[] },
+    header: {
+      videos: Video[];
+      skeletons: Skeleton[];
+      tracks: Track[];
+      identities?: Identity[];
+      categories?: Category[];
+      sessions?: RecordingSession[];
+    },
+    layout: SlpLayout = "v2",
+    headerLabels: Labels | null = null,
   ) {
     this.module = module;
     this.file = file;
@@ -855,7 +2287,147 @@ export class SlpStreamWriter {
     this.videos = header.videos;
     this.skeletons = header.skeletons;
     this.tracks = header.tracks;
+    this.headerHas = {
+      identities: (header.identities ?? []).length > 0,
+      sessions: (header.sessions ?? []).length > 0,
+    };
+    this.identities = header.identities ?? [];
+    this.categories = header.categories ?? [];
+    this.layout = layout;
+    this.headerLabels = headerLabels;
   }
+
+  /**
+   * Check, before anything of an append is written, that its content may go
+   * into this writer's layout (see {@link AppendStoreOptions.slpVersion}).
+   */
+  private checkAppendLayout(
+    slpVersion: unknown,
+    facts: LayoutFacts,
+  ): "v2" | "v3" {
+    const version = checkSlpVersion(slpVersion);
+    if (version !== "auto" && version !== this.layout) {
+      throw new Error(
+        `This writer writes ${this.layout === "v3" ? "SLP format 3.0" : "the SLP 2.x layout"}, ` +
+          `so it cannot append with slpVersion: "${version}". Open it with ` +
+          `slpVersion: "${version}" instead.`,
+      );
+    }
+    if (
+      version === "auto" &&
+      this.layout === "v2" &&
+      facts.keep &&
+      !facts.editChoice
+    ) {
+      throw new Error(
+        "This content was loaded from an SLP format 3.0 file, but this writer " +
+          "writes the SLP 2.x layout, which would change its layout. Open the " +
+          'writer with slpVersion: "v3" to keep format 3.0, or append with ' +
+          'slpVersion: "v2" to write the 2.x layout.',
+      );
+    }
+    return this.layout;
+  }
+
+  /** Format 3.0: remember metadata kinds read from a source. */
+  private noteKinds(mark: SlpSourceFormat | null | undefined): void {
+    const kinds = mark?.metadataKinds;
+    if (!kinds) return;
+    for (const table of ["instances", "frames", "bboxes"] as const) {
+      for (const [key, kind] of Object.entries(kinds[table])) {
+        if (this.metaKinds[table].get(key) !== "float") {
+          this.metaKinds[table].set(key, kind);
+        }
+      }
+    }
+  }
+
+  /**
+   * Append rows to the pose tables, from row-major buffers in the 2.x column
+   * order (frames: id, video, frame_idx, start, end; instances: the 10
+   * columns of `INSTANCES_FIELDS`; points: x, y, visible, complete[, score]).
+   * Format 3.0 drops the id columns and takes `is_negative` per frame and
+   * `labeled` per point.
+   */
+  private appendPoseRows(
+    frames: Float64Array,
+    instances: Float64Array,
+    userPoints: Float64Array,
+    predPoints: Float64Array,
+    v3?: { isNegative: number[]; userLabeled: number[]; predLabeled: number[] },
+  ): void {
+    const nF = frames.length / 5;
+    const nI = instances.length / 10;
+    const nU = userPoints.length / 4;
+    const nP = predPoints.length / 5;
+    if (this.layout === "v2" || !v3) {
+      appendMatrixRows(this.file, "frames", frames, nF, 5, this.frameRows);
+      appendMatrixRows(
+        this.file,
+        "instances",
+        instances,
+        nI,
+        10,
+        this.instRows,
+      );
+      appendMatrixRows(this.file, "points", userPoints, nU, 4, this.pointRows);
+      appendMatrixRows(
+        this.file,
+        "pred_points",
+        predPoints,
+        nP,
+        5,
+        this.predPointRows,
+      );
+    } else {
+      const pick = (flat: Float64Array, width: number, j: number) => {
+        const n = flat.length / width;
+        const out = new Float64Array(n);
+        for (let i = 0; i < n; i++) out[i] = flat[i * width + j];
+        return out;
+      };
+      appendColumnRows(this.file, "frames", this.frameRows, nF, {
+        video: pick(frames, 5, 1),
+        frame_idx: pick(frames, 5, 2),
+        instance_id_start: pick(frames, 5, 3),
+        instance_id_end: pick(frames, 5, 4),
+        is_negative: v3.isNegative,
+      });
+      appendColumnRows(this.file, "instances", this.instRows, nI, {
+        instance_type: pick(instances, 10, 1),
+        frame_id: pick(instances, 10, 2),
+        skeleton: pick(instances, 10, 3),
+        track: pick(instances, 10, 4),
+        from_predicted: pick(instances, 10, 5),
+        score: pick(instances, 10, 6),
+        point_id_start: pick(instances, 10, 7),
+        point_id_end: pick(instances, 10, 8),
+        tracking_score: pick(instances, 10, 9),
+      });
+      appendColumnRows(this.file, "points", this.pointRows, nU, {
+        x: pick(userPoints, 4, 0),
+        y: pick(userPoints, 4, 1),
+        visible: pick(userPoints, 4, 2),
+        verified: pick(userPoints, 4, 3),
+        labeled: v3.userLabeled,
+      });
+      appendColumnRows(this.file, "pred_points", this.predPointRows, nP, {
+        x: pick(predPoints, 5, 0),
+        y: pick(predPoints, 5, 1),
+        visible: pick(predPoints, 5, 2),
+        verified: pick(predPoints, 5, 3),
+        labeled: v3.predLabeled,
+        score: pick(predPoints, 5, 4),
+      });
+    }
+    this.frameRows += nF;
+    this.instRows += nI;
+    this.pointRows += nU;
+    this.predPointRows += nP;
+  }
+
+  /** Whether the header written at open holds identities and sessions. */
+  private headerHas: { identities: boolean; sessions: boolean };
 
   /**
    * Append every frame of `store` (in windows), rebasing its ids onto the
@@ -874,6 +2446,34 @@ export class SlpStreamWriter {
    */
   appendStore(store: LazyDataStore, opts?: AppendStoreOptions): void {
     if (this.closed) throw new Error("SlpStreamWriter is closed");
+    // Before any row is written: a view-only store is refused, the layout is
+    // checked, and (2.x layout) unlabelled points are refused or written as
+    // absent.
+    refuseViewOnly(store);
+    const v3 =
+      this.checkAppendLayout(opts?.slpVersion, storeLayoutFacts(store)) ===
+      "v3";
+    // A format 3.0 file writes the links and embeddings of the store's
+    // instances and annotations; either layout writes only the identities
+    // and sessions of the header.
+    refuseFormat3StoreLosses(store, this.headerHas, v3);
+    // Format 3.0: the identities and categories of the store's instances, by
+    // store row, kept by output row as the rows are written.
+    const storeDetections = v3
+      ? lazyInstanceDetections(store, this.identities)
+      : null;
+    if (v3) {
+      enforceV3Layout(storeLegacyLosses(store), opts?.unlabeledAs);
+      this.noteKinds(store.sourceFormat);
+    } else {
+      enforceLegacyLayout(storeLegacyLosses(store), opts?.unlabeledAs);
+    }
+    if (storeCarriedTables(store).length > 0) {
+      console.warn(
+        `Unknown columns (${storeCarriedTables(store).join(", ")}) were not ` +
+          "saved: the streaming writer rebuilds the tables they belong to.",
+      );
+    }
     const windowFrames = opts?.windowFrames ?? DEFAULT_WRITE_WINDOW_FRAMES;
     const vOff = opts?.videoIndexOffset ?? 0;
     const tOff = opts?.trackOffset ?? 0;
@@ -897,15 +2497,23 @@ export class SlpStreamWriter {
     const pointBase = this.pointRows;
     const predBase = this.predPointRows;
 
-    const px = store.pointsData.x,
-      py = store.pointsData.y,
-      pv = store.pointsData.visible,
-      pc = store.pointsData.complete;
-    const qx = store.predPointsData.x,
-      qy = store.predPointsData.y,
-      qv = store.predPointsData.visible,
-      qc = store.predPointsData.complete,
-      qs = store.predPointsData.score;
+    // Unlabelled points (format 3.0) get NaN coordinates: written as absent.
+    const userPoints = absentPointColumns(store.pointsData);
+    const predPoints = absentPointColumns(store.predPointsData);
+    const px = userPoints.x,
+      py = userPoints.y,
+      pv = userPoints.visible,
+      pc = userPoints.complete;
+    const qx = predPoints.x,
+      qy = predPoints.y,
+      qv = predPoints.visible,
+      qc = predPoints.complete,
+      qs = predPoints.score;
+    // Format 3.0: `labeled` (default true) per point.
+    const pl = store.pointsData.labeled;
+    const ql = store.predPointsData.labeled;
+    const labeledAt = (col: any, vis: any, p: number) =>
+      !col || Number(col[p]) || numAt(vis, p) ? 1 : 0;
 
     // Pre-pass: the instance ranges of frames that will be SKIPPED (their
     // `(video, frameIdx)` was already written). Sorted by construction (frames
@@ -914,14 +2522,19 @@ export class SlpStreamWriter {
     // unchanged — or `null` when that instance falls in a skipped frame.
     const skippedRanges: Array<[number, number]> = [];
     const skippedKeys = new Set<string>();
+    const skipRows = hasSkippedInstanceRows(idn);
     for (let r = 0; r < nFrames; r++) {
       const key = `${remapVideo(numAt(fd.video, r))}:${numAt(fd.frame_idx, r)}`;
+      const iStart = numAt(fd.instance_id_start, r);
+      const iEnd = numAt(fd.instance_id_end, r);
       if (this.writtenFrames.has(key)) {
-        skippedRanges.push([
-          numAt(fd.instance_id_start, r),
-          numAt(fd.instance_id_end, r),
-        ]);
+        skippedRanges.push([iStart, iEnd]);
         skippedKeys.add(key);
+      } else if (skipRows) {
+        // 3.0 rows of another instance type, which the readers skip too.
+        for (let j = iStart; j < iEnd; j++) {
+          if (skipsInstanceRow(idn, j)) skippedRanges.push([j, j + 1]);
+        }
       }
     }
     const outIdxOf = (idx: number): number | null => {
@@ -972,6 +2585,13 @@ export class SlpStreamWriter {
         let ii = 0;
         let upi = 0;
         let ppi = 0;
+        const extra = v3
+          ? {
+              isNegative: [] as number[],
+              userLabeled: [] as number[],
+              predLabeled: [] as number[],
+            }
+          : undefined;
 
         // Pass 2: emit rows for non-skipped frames, assigning ids from the
         // running output counters.
@@ -989,14 +2609,32 @@ export class SlpStreamWriter {
           framesFlat[fi++] = newFrameId;
           framesFlat[fi++] = combinedVideo;
           framesFlat[fi++] = frameIdx;
+          let kept = iEnd - iStart;
+          if (skipRows) {
+            for (let j = iStart; j < iEnd; j++) {
+              if (skipsInstanceRow(idn, j)) kept--;
+            }
+          }
           framesFlat[fi++] = instBase + outInsts; // instance range start
-          framesFlat[fi++] = instBase + outInsts + (iEnd - iStart); // end
+          framesFlat[fi++] = instBase + outInsts + kept; // end
 
-          if (store.negativeFrames.has(`${numAt(fd.video, r)}:${frameIdx}`)) {
+          const negative = store.negativeFrames.has(
+            `${numAt(fd.video, r)}:${frameIdx}`,
+          );
+          if (negative && !v3) {
             this.negativeFrames.add(`${combinedVideo}:${frameIdx}`);
+          }
+          if (extra) {
+            extra.isNegative.push(negative ? 1 : 0);
+            if (store.frameMetadata) {
+              const md = metadataRecord(store.frameMetadata, r);
+              if (Object.keys(md).length > 0)
+                this.frameMeta.set(newFrameId, md);
+            }
           }
 
           for (let j = iStart; j < iEnd; j++) {
+            if (skipRows && skipsInstanceRow(idn, j)) continue;
             const type = numAt(idn.instance_type, j);
             const ptStart = numAt(idn.point_id_start, j);
             const ptEnd = numAt(idn.point_id_end, j);
@@ -1004,6 +2642,16 @@ export class SlpStreamWriter {
             const fp = numAt(idn.from_predicted, j, -1);
             const fpOut = fp >= 0 ? outIdxOf(fp) : null;
 
+            const det = storeDetections?.[j];
+            if (det && Object.keys(det).length > 0) {
+              this.instanceDetections.set(instBase + outInsts, det);
+            }
+            if (extra && store.instanceMetadata) {
+              const md = metadataRecord(store.instanceMetadata, j);
+              if (Object.keys(md).length > 0) {
+                this.instanceMeta.set(instBase + outInsts, md);
+              }
+            }
             instFlat[ii++] = instBase + outInsts; // instance_id
             instFlat[ii++] = type; // instance_type
             instFlat[ii++] = newFrameId; // frame_id
@@ -1021,6 +2669,7 @@ export class SlpStreamWriter {
                 predPtsFlat[ppi++] = numAt(qv, p);
                 predPtsFlat[ppi++] = numAt(qc, p);
                 predPtsFlat[ppi++] = numAt(qs, p);
+                extra?.predLabeled.push(labeledAt(ql, qv, p));
               }
               predWritten += ptEnd - ptStart;
             } else {
@@ -1031,56 +2680,26 @@ export class SlpStreamWriter {
                 userPtsFlat[upi++] = numAt(py, p);
                 userPtsFlat[upi++] = numAt(pv, p);
                 userPtsFlat[upi++] = numAt(pc, p);
+                extra?.userLabeled.push(labeledAt(pl, pv, p));
               }
               userWritten += ptEnd - ptStart;
             }
-            instFlat[ii++] = numAt(idn.tracking_score, j); // tracking_score
+            const ts = numAt(idn.tracking_score, j);
+            // Format 3.0 stores a user instance's "none" (0) as NaN.
+            instFlat[ii++] = v3 && type === 0 && !ts ? Number.NaN : ts; // tracking_score
             outInsts++;
           }
           this.writtenFrames.add(key);
         }
 
         // Write only the actually-filled slice of each (max-sized) buffer.
-        const emFrames = fi / 5;
-        const emInsts = ii / 10;
-        const emUserPts = upi / 4;
-        const emPredPts = ppi / 5;
-        appendMatrixRows(
-          this.file,
-          "frames",
+        this.appendPoseRows(
           framesFlat.subarray(0, fi),
-          emFrames,
-          5,
-          this.frameRows,
-        );
-        this.frameRows += emFrames;
-        appendMatrixRows(
-          this.file,
-          "instances",
           instFlat.subarray(0, ii),
-          emInsts,
-          10,
-          this.instRows,
-        );
-        this.instRows += emInsts;
-        appendMatrixRows(
-          this.file,
-          "points",
           userPtsFlat.subarray(0, upi),
-          emUserPts,
-          4,
-          this.pointRows,
-        );
-        this.pointRows += emUserPts;
-        appendMatrixRows(
-          this.file,
-          "pred_points",
           predPtsFlat.subarray(0, ppi),
-          emPredPts,
-          5,
-          this.predPointRows,
+          extra,
         );
-        this.predPointRows += emPredPts;
       }
       // Per-frame + undistributed annotations (masks/rois/…), video + instance
       // remapped, skipping any that belong to a skipped (overlaid) frame.
@@ -1105,10 +2724,45 @@ export class SlpStreamWriter {
    * writer's header (by identity); `from_predicted` links are resolved among the
    * batch. Intended for a bounded batch (the corrected subset), so it is not
    * windowed. Interleave freely with {@link appendStore}.
+   *
+   * Before anything is written, each frame, instance and annotation is
+   * checked against the format 3.0 file it was loaded from, if any: a record
+   * loaded with `format3: "view"` throws {@link SlpViewOnlyError}; unlabelled
+   * points of records loaded with `"edit"` are written as absent; those of
+   * other records follow `options.unlabeledAs` (see {@link UnlabeledAs},
+   * default `"error"`).
    */
-  appendFrames(frames: LabeledFrame[]): void {
+  appendFrames(
+    frames: LabeledFrame[],
+    options?: { unlabeledAs?: UnlabeledAs; slpVersion?: SlpVersion },
+  ): void {
     if (this.closed) throw new Error("SlpStreamWriter is closed");
     if (frames.length === 0) return;
+    const v3 =
+      this.checkAppendLayout(options?.slpVersion, framesLayoutFacts(frames)) ===
+      "v3";
+    if (v3) {
+      enforceV3Layout(framesLegacyLosses(frames), options?.unlabeledAs);
+      checkV3Metadata(frames);
+      refuseFormat3FrameIdentities(frames, this.headerHas.identities);
+      for (const frame of frames) {
+        this.noteKinds(sourceMarkOf(frame));
+        for (const inst of frame.instances) this.noteKinds(sourceMarkOf(inst));
+        for (const box of frame.bboxes) this.noteKinds(sourceMarkOf(box));
+      }
+    } else {
+      enforceLegacyLayout(framesLegacyLosses(frames), options?.unlabeledAs);
+      // A format 3.0 writer writes the links and embeddings of the frames'
+      // instances and annotations; the 2.x layout does not.
+      refuseFormat3FrameLosses(frames);
+    }
+    const extra = v3
+      ? {
+          isNegative: [] as number[],
+          userLabeled: [] as number[],
+          predLabeled: [] as number[],
+        }
+      : undefined;
     try {
       const frameBase = this.frameRows;
       const instBase = this.instRows;
@@ -1135,7 +2789,11 @@ export class SlpStreamWriter {
           localId.set(inst as Instance, localInstId);
           const skeletonId = skeletonIdForWrite(this.skeletons, inst, frame);
           const trackId = inst.track ? this.tracks.indexOf(inst.track) : -1;
-          const trackingScore = inst.trackingScore ?? 0;
+          // Format 3.0 stores a user instance's "none" (0 here) as NaN.
+          const trackingScore =
+            v3 && !(inst instanceof PredictedInstance) && !inst.trackingScore
+              ? Number.NaN
+              : (inst.trackingScore ?? 0);
           let type = 0;
           let score = 0;
           let ptStart = 0;
@@ -1146,12 +2804,23 @@ export class SlpStreamWriter {
             ptStart = predPts.length;
             emitInstancePoints(predPts, inst, true);
             ptEnd = predPts.length;
+            if (extra) pushLabeled(extra.predLabeled, inst);
           } else {
             ptStart = userPts.length;
             emitInstancePoints(userPts, inst as Instance, false);
             ptEnd = userPts.length;
+            if (extra) pushLabeled(extra.userLabeled, inst);
             if (inst.fromPredicted)
               links.push([localInstId, inst.fromPredicted]);
+          }
+          if (extra && Object.keys(inst.metadata ?? {}).length > 0) {
+            this.instanceMeta.set(instBase + localInstId, inst.metadata);
+          }
+          if (extra) {
+            this.instanceDetections.set(
+              instBase + localInstId,
+              inst as IdentityBearing,
+            );
           }
           instRows.push([
             localInstId,
@@ -1173,7 +2842,12 @@ export class SlpStreamWriter {
           instanceStart,
           instRows.length,
         ]);
-        if (frame.isNegative) {
+        if (extra) {
+          extra.isNegative.push(frame.isNegative ? 1 : 0);
+          if (Object.keys(frame.metadata ?? {}).length > 0) {
+            this.frameMeta.set(frameBase + localFrameId, frame.metadata);
+          }
+        } else if (frame.isNegative) {
           this.negativeFrames.add(`${videoIndex}:${frame.frameIdx}`);
         }
         this.collectFrameAnnotations(frame, videoIndex, instBase, localId);
@@ -1237,21 +2911,7 @@ export class SlpStreamWriter {
         predFlat[o + 4] = r[4];
       }
 
-      appendMatrixRows(this.file, "frames", framesFlat, nF, 5, this.frameRows);
-      this.frameRows += nF;
-      appendMatrixRows(this.file, "instances", instFlat, nI, 10, this.instRows);
-      this.instRows += nI;
-      appendMatrixRows(this.file, "points", userFlat, nU, 4, this.pointRows);
-      this.pointRows += nU;
-      appendMatrixRows(
-        this.file,
-        "pred_points",
-        predFlat,
-        nP,
-        5,
-        this.predPointRows,
-      );
-      this.predPointRows += nP;
+      this.appendPoseRows(framesFlat, instFlat, userFlat, predFlat, extra);
     } catch (e) {
       this.dispose();
       throw e;
@@ -1374,6 +3034,10 @@ export class SlpStreamWriter {
    * contained mutate→write→restore (source annotations are left unchanged).
    */
   private writePendingAnnotations(): void {
+    // Format 3.0: the streaming writer rebuilds these tables, so it carries
+    // no unknown columns (appendStore warned about any).
+    const v3: V3Write | null =
+      this.layout === "v3" ? { carry: new CarrySession(null) } : null;
     const writeBucket = <T extends AnnLinked>(
       bucket: AnnBucket<T>,
       fn: (
@@ -1383,6 +3047,7 @@ export class SlpStreamWriter {
         tracks: Track[],
         instances: never[],
         ctx: [number, number][],
+        v3?: V3Write | null,
       ) => void,
     ): void => {
       if (bucket.anns.length === 0) return;
@@ -1395,7 +3060,15 @@ export class SlpStreamWriter {
           bucket.anns[i]._instanceIdx =
             bucket.inst[i] >= 0 ? bucket.inst[i] : null;
         }
-        fn(this.file, bucket.anns, this.videos, this.tracks, [], bucket.ctx);
+        fn(
+          this.file,
+          bucket.anns,
+          this.videos,
+          this.tracks,
+          [],
+          bucket.ctx,
+          v3,
+        );
       } finally {
         for (let i = 0; i < bucket.anns.length; i++) {
           bucket.anns[i].instance = saved[i][0];
@@ -1415,13 +3088,54 @@ export class SlpStreamWriter {
         this.tracks,
         [],
         this.pendingLabelImages.ctx,
+        v3,
       );
     }
   }
 
   /** Write pending `negative_frames` and close the HDF5 file (shared finalize). */
   private finalizeFile(): void {
+    withBoolMetadataNotice(() => this.finalizeTables());
+    this.file.close();
+  }
+
+  /** Write the pending annotations, links, metadata and negative frames. */
+  private finalizeTables(): void {
     this.writePendingAnnotations();
+    if (this.layout === "v3") {
+      // Per-detection identity and category links and embeddings: instances
+      // by output row, annotations in the order their tables were written.
+      const detections: DetectionCollections = {
+        instance: Array.from(
+          { length: this.instRows },
+          (_, i) => this.instanceDetections.get(i) ?? {},
+        ),
+        centroid: this.pendingCentroids.anns,
+        mask: this.pendingMasks.anns,
+        bbox: this.pendingBboxes.anns,
+        roi: this.pendingRois.anns,
+      };
+      const v3: V3Write = { carry: new CarrySession(null) };
+      writeIdentityLinks(this.file, this.identities, detections, v3);
+      writeCategoryLinks(this.file, detections, v3, this.categories);
+      writeEmbeddings(this.file, detections);
+      // Record metadata of the rows appended, by output row.
+      for (const [table, map, rows] of [
+        ["frames", this.frameMeta, this.frameRows],
+        ["instances", this.instanceMeta, this.instRows],
+      ] as const) {
+        if (map.size === 0) continue;
+        const records = Array.from({ length: rows }, (_, i) => ({
+          metadata: map.get(i),
+        }));
+        const kinds = this.metaKinds[table];
+        writeMetadataColumns(
+          this.file,
+          table,
+          metadataColumnsOf(records, table, (key) => kinds.get(key)),
+        );
+      }
+    }
     if (this.negativeFrames.size > 0) {
       const rows: number[][] = [];
       for (const key of this.negativeFrames) {
@@ -1437,7 +3151,6 @@ export class SlpStreamWriter {
         "<i8",
       );
     }
-    this.file.close();
   }
 
   /** Finalize the file (writes `negative_frames` if any) and return its bytes. */
@@ -1448,6 +3161,7 @@ export class SlpStreamWriter {
     const fs = getH5FileSystem(this.module);
     const bytes = fs.readFile!(this.memPath);
     fs.unlink!(this.memPath);
+    if (this.headerLabels) this.rememberSave(this.headerLabels);
     return bytes;
   }
 
@@ -1501,6 +3215,7 @@ export class SlpStreamWriter {
         }
       }
       if (sink.close) await sink.close();
+      if (this.headerLabels) this.rememberSave(this.headerLabels);
     } finally {
       fs.unlink!(this.memPath);
     }
@@ -1532,10 +3247,54 @@ export class SlpStreamWriter {
  * (skeletons/videos/tracks/suggestions/identities/sessions/provenance), and
  * create the resizable `frames`/`instances`/`points`/`pred_points` datasets.
  * Frame data is appended later via {@link SlpStreamWriter.appendStore}.
+ *
+ * `header` may be a `Labels`; labels loaded with `format3: "view"` are refused
+ * with {@link SlpViewOnlyError} before anything is created.
+ *
+ * The layout (`slpVersion: "auto"`) is decided from the header's own fields
+ * (a layout remembered from a save, the `format3` choice, the v3 defaults),
+ * not from what the labels hold, unlike `saveSlp` and
+ * `saveSlpMergedFromStores`. So labels whose content needs format 3.0 (for
+ * example points read as unlabelled with `legacyHidden: "unlabeled"` from a
+ * 2.x file, or occluded estimates) open a 2.x writer: `appendStore` and
+ * `appendFrames` then refuse unlabelled points (unless
+ * `unlabeledAs: "absent"`) and warn about occluded estimates. Pass
+ * `slpVersion: "v3"` to keep such content.
  */
 export async function openSlpWriter(
   header: SlpWriteHeader,
+  options?: {
+    slpVersion?: SlpVersion;
+    /**
+     * With `Labels` as the header: the file this writer produces becomes the
+     * file the labels were read from (see `SlpWriteOptions.savedToSource`),
+     * recorded on `close()` or after `writeToSink`. The frames must be
+     * appended in the order the labels hold them, or the recorded rows are
+     * wrong.
+     */
+    savedToSource?: boolean;
+  },
 ): Promise<SlpStreamWriter> {
+  const sourceFormat = (header as { sourceFormat?: SlpSourceFormat | null })
+    .sourceFormat;
+  refuseViewOnly({ sourceFormat, sessions: header.sessions });
+  // The layout is decided now, from what the header says: the frames come
+  // later. "auto" writes format 3.0 when the format 3.0 defaults are on, or
+  // when the header is labels loaded from (or last saved in) format 3.0.
+  const headerLabels = header instanceof Labels ? header : null;
+  const layout = decideLayout(
+    [
+      {
+        remembered: headerLabels?._slpLayout ?? null,
+        editChoice: sourceFormat?.access === "edit",
+        keep:
+          sourceFormat?.access === "keep" ||
+          sessionsKeep(header.sessions ?? []),
+        reasons: () => [],
+      },
+    ],
+    options?.slpVersion,
+  );
   const module = await getH5Module();
   ensureH5StagingDir(module);
   const memPath = `/tmp/sleap_stream_${Date.now()}_${Math.random().toString(16).slice(2)}.slp`;
@@ -1546,7 +3305,7 @@ export async function openSlpWriter(
     // only header fields). Sessions are written with an empty labeled-frame list,
     // so frame-group refs that resolve by labeled-frame index are dropped — matches
     // the lazy fast-path (`writeSlpToFileLazy`).
-    const headerLabels = new Labels({
+    const frameless = new Labels({
       labeledFrames: [],
       videos: header.videos,
       skeletons: header.skeletons,
@@ -1554,22 +3313,58 @@ export async function openSlpWriter(
       suggestions: header.suggestions ?? [],
       sessions: header.sessions ?? [],
       identities: header.identities ?? [],
+      categories: header.categories ?? [],
       provenance: header.provenance ?? {},
     });
 
-    writeMetadata(file, headerLabels);
-    writeVideos(file, headerLabels.videos);
-    writeVideoCrops(file, headerLabels.videos);
-    writeTracks(file, headerLabels.tracks);
-    writeSuggestions(file, headerLabels.suggestions, headerLabels.videos);
-    writeIdentities(file, headerLabels.identities);
+    writeMetadata(file, frameless, layout);
+    writeVideos(file, frameless.videos);
+    writeVideoCrops(file, frameless.videos);
+    writeTracks(file, frameless.tracks);
+    writeSuggestions(file, frameless.suggestions, frameless.videos);
+    writeIdentities(file, frameless.identities);
     writeSessions(
       file,
-      headerLabels.sessions,
-      headerLabels.videos,
+      frameless.sessions,
+      frameless.videos,
       [],
-      headerLabels.identities,
+      frameless.identities,
+      layout === "v3" ? { carry: new CarrySession(null) } : null,
     );
+    // The 2.x layout writes the header's category catalog now, as the
+    // identities above (its writer writes no category links); a format 3.0
+    // writer writes it when it finishes, with the links of what it appended.
+    if (layout !== "v3") {
+      writeCategoryLinks(
+        file,
+        { instance: [], centroid: [], mask: [], bbox: [], roi: [] },
+        null,
+        frameless.categories,
+      );
+    }
+
+    if (layout === "v3") {
+      for (const table of ["frames", "instances", "points", "pred_points"]) {
+        createAppendableColumnTable(file, table);
+      }
+      const writer = new SlpStreamWriter(
+        module,
+        file,
+        memPath,
+        {
+          videos: header.videos,
+          skeletons: header.skeletons,
+          tracks: header.tracks ?? [],
+          identities: header.identities ?? [],
+          categories: header.categories ?? [],
+          sessions: header.sessions ?? [],
+        },
+        layout,
+        headerLabels,
+      );
+      if (options?.savedToSource) savedToSourceWriters.add(writer);
+      return writer;
+    }
 
     // dtype chars matter: h5wasm keys off the type CHAR and IGNORES the trailing
     // digit, so "<f8" resolves to float32 (char 'f'=4 bytes) and "<i8" to int32
@@ -1615,11 +3410,22 @@ export async function openSlpWriter(
     throw e;
   }
 
-  return new SlpStreamWriter(module, file, memPath, {
-    videos: header.videos,
-    skeletons: header.skeletons,
-    tracks: header.tracks ?? [],
-  });
+  const writer = new SlpStreamWriter(
+    module,
+    file,
+    memPath,
+    {
+      videos: header.videos,
+      skeletons: header.skeletons,
+      tracks: header.tracks ?? [],
+      identities: header.identities ?? [],
+      sessions: header.sessions ?? [],
+    },
+    layout,
+    headerLabels,
+  );
+  if (options?.savedToSource) savedToSourceWriters.add(writer);
+  return writer;
 }
 
 /**
@@ -1649,8 +3455,17 @@ function skeletonSignature(skeletons: Skeleton[]): string {
  * @returns the SLP file bytes (round-trips via `readSlpStreaming` / `readSlp`).
  */
 export interface MergeStoresOptions {
+  /**
+   * The layout of the merged file: `"auto"` (the default) writes the 2.x
+   * layout unless a store needs format 3.0 (loaded from a 3.0 file without
+   * `format3: "edit"`, or holding content only 3.0 can store), `"v2"` or
+   * `"v3"`. See {@link resolveSlpVersion}.
+   */
+  slpVersion?: SlpVersion;
   sessions?: RecordingSession[];
   identities?: Identity[];
+  /** The category catalog with its metadata (see `Labels.categories`). */
+  categories?: Category[];
   suggestions?: SuggestionFrame[];
   provenance?: Record<string, unknown>;
   windowFrames?: number;
@@ -1669,6 +3484,24 @@ async function buildMergedWriter(
   if (stores.length === 0) {
     throw new Error("merging SLP stores requires at least one store");
   }
+  // Refuse a view-only store before the writer is opened, decide the file's
+  // layout once for every store, and refuse a store from a 3.0 file holding
+  // what this writer would drop in that layout.
+  for (const store of stores) refuseViewOnly(store);
+  const layout = decideLayout(
+    stores.map(storeLayoutFacts),
+    options?.slpVersion,
+  );
+  for (const store of stores) {
+    refuseFormat3StoreLosses(
+      store,
+      {
+        identities: (options?.identities ?? []).length > 0,
+        sessions: (options?.sessions ?? []).length > 0,
+      },
+      layout === "v3",
+    );
+  }
   const sig = skeletonSignature(stores[0].skeletons);
   for (let i = 1; i < stores.length; i++) {
     if (skeletonSignature(stores[i].skeletons) !== sig) {
@@ -1682,15 +3515,19 @@ async function buildMergedWriter(
   const videos: Video[] = stores.flatMap((s) => s.videos);
   const tracks: Track[] = stores.flatMap((s) => s.tracks);
 
-  const writer = await openSlpWriter({
-    skeletons: stores[0].skeletons,
-    videos,
-    tracks,
-    suggestions: options?.suggestions,
-    identities: options?.identities,
-    sessions: options?.sessions,
-    provenance: options?.provenance,
-  });
+  const writer = await openSlpWriter(
+    {
+      skeletons: stores[0].skeletons,
+      videos,
+      tracks,
+      suggestions: options?.suggestions,
+      identities: options?.identities,
+      categories: options?.categories,
+      sessions: options?.sessions,
+      provenance: options?.provenance,
+    },
+    { slpVersion: layout },
+  );
 
   try {
     let videoOffset = 0;
@@ -1701,6 +3538,7 @@ async function buildMergedWriter(
         trackOffset,
         skeletonOffset: 0, // shared skeletons (validated)
         windowFrames: options?.windowFrames,
+        slpVersion: layout,
       });
       videoOffset += store.videos.length;
       trackOffset += store.tracks.length;
@@ -1751,7 +3589,14 @@ export async function saveSlpToBytes(
   labels: Labels,
   options?: SlpWriteOptions,
 ): Promise<Uint8Array> {
-  return writeSlpBytes(labels, options, { includeEmbeddedData: true });
+  // Bytes for the caller: `savedToSource` records now (the caller says the
+  // bytes become the source file; `markSavedToSource` after writing them is
+  // the safer route).
+  const { bytes, commit } = await writeSlpBytes(labels, options, {
+    includeEmbeddedData: true,
+  });
+  commit();
+  return bytes;
 }
 
 /**
@@ -1783,13 +3628,61 @@ export async function saveSlpStructureToBytes(
   labels: Labels,
   options?: SlpWriteOptions,
 ): Promise<Uint8Array> {
-  return writeSlpBytes(labels, options, { includeEmbeddedData: false });
+  const { bytes, commit } = await writeSlpBytes(labels, options, {
+    includeEmbeddedData: false,
+  });
+  commit();
+  return bytes;
 }
 
 async function writeSlpBytes(
   labels: Labels,
   options: SlpWriteOptions | undefined,
   { includeEmbeddedData }: { includeEmbeddedData: boolean },
+): Promise<{ bytes: Uint8Array; commit: () => void }> {
+  // Labels loaded with `format3: "view"` are never written.
+  refuseViewOnly(labels);
+  // Checked before anything else, as Python, so a bad option writes nothing.
+  const imageFormat = checkEmbedImageFormat(
+    options?.imageFormat,
+    options?.imageQuality,
+  );
+  checkPreviewOption(options?.preview);
+  // Decide the layout once, before anything is written (or materialized):
+  // every table writer below follows it.
+  const layout = resolveSlpVersion(
+    labels,
+    checkSlpVersion(options?.slpVersion),
+  );
+  const bytes = await writeSlpBytesIn(labels, options, layout, {
+    includeEmbeddedData,
+    imageFormat,
+  });
+  // Only a save marked as becoming the labels' source file records the written
+  // layout (`rememberSavedLayout`) and the catalog/links snapshot
+  // (`captureSourceState`); copies, drafts and exports mutate nothing on
+  // `labels`. The caller of the bytes says when (see `writeSlp`, which waits
+  // for the file).
+  const commit = options?.savedToSource
+    ? (() => {
+        const applySource = captureSourceState(labels, true);
+        return () => {
+          rememberSavedLayout(labels, layout);
+          applySource();
+        };
+      })()
+    : () => {};
+  return { bytes, commit };
+}
+
+async function writeSlpBytesIn(
+  labels: Labels,
+  options: SlpWriteOptions | undefined,
+  layout: SlpLayout,
+  {
+    includeEmbeddedData,
+    imageFormat,
+  }: { includeEmbeddedData: boolean; imageFormat: EmbedImageFormat | null },
 ): Promise<Uint8Array> {
   const embedMode = options?.embed ?? false;
 
@@ -1806,7 +3699,15 @@ async function writeSlpBytes(
   // Any real embed OR a preserve of already-embedded images needs frame bytes,
   // so materialize and continue with the eager path. Mirrors Python's dispatch.
   if (labels.isLazy) {
-    if (doEmbed) {
+    // The fast path copies the raw tables. A 3.0 table with rows the readers
+    // skip (another instance type) is written from its frames instead, so the
+    // saved file holds what was read.
+    const store = labels._lazyDataStore;
+    if (
+      doEmbed ||
+      (store && hasSkippedInstanceRows(store.instancesData)) ||
+      (layout === "v3" && store && !lazyStoreWritableAsV3(store))
+    ) {
       labels.materialize();
     } else {
       let lazyWriteLabels: Labels = labels;
@@ -1828,12 +3729,38 @@ async function writeSlpBytes(
       }
 
       if (proceedWithFastPath) {
+        const lazyStore = lazyWriteLabels._lazyDataStore;
+        if (lazyStore && layout === "v3") {
+          const losses = storeLegacyLosses(lazyStore);
+          enforceV3Layout(losses, options?.unlabeledAs);
+          metadataColumnsOf(
+            [
+              ...lazyStore._undistributedBboxes,
+              ...[...lazyStore._bboxByFrame.values()].flat(),
+            ],
+            "bboxes",
+          );
+        } else if (lazyStore) {
+          enforceLegacyLayout(
+            storeLegacyLosses(lazyStore),
+            options?.unlabeledAs,
+          );
+          dropCarryForV2(lazyStore);
+        }
+        const lazyPreviews = await resolvePreviewFrames(labels, {
+          preview: options?.preview,
+          doEmbed,
+          targetVideos: lazyWriteLabels.videos,
+          readVideos: labels.videos,
+        });
         const module = await getH5Module();
         ensureH5StagingDir(module);
         const memPath = `/tmp/sleap_output_${Date.now()}_${Math.random().toString(16).slice(2)}.slp`;
         const file = new module.File(memPath, "w");
         try {
-          writeSlpToFileLazy(file, lazyWriteLabels);
+          withBoolMetadataNotice(() =>
+            writeSlpToFileLazy(file, lazyWriteLabels, layout, lazyPreviews),
+          );
         } finally {
           file.close();
         }
@@ -1842,6 +3769,31 @@ async function writeSlpBytes(
         fs.unlink!(memPath);
         return bytes;
       }
+    }
+  }
+
+  if (layout === "v3") {
+    enforceV3Layout(
+      framesLegacyLosses(
+        labels.labeledFrames,
+        labels._staticRois,
+        labels._rawLegacyPoints,
+      ),
+      options?.unlabeledAs,
+    );
+    checkV3Metadata(labels.labeledFrames);
+  } else {
+    enforceLegacyLayout(
+      framesLegacyLosses(
+        labels.labeledFrames,
+        labels._staticRois,
+        labels._rawLegacyPoints,
+      ),
+      options?.unlabeledAs,
+    );
+    for (const table of carriedNotEdited(labels._carriedColumns)) {
+      const carried = labels._carriedColumns?.tables.get(table.slice(1));
+      if (carried) warnDropped(table.slice(1), carried, "legacy");
     }
   }
 
@@ -1857,16 +3809,21 @@ async function writeSlpBytes(
         const videoIdx = labels.videos.indexOf(frame.video);
         const restoredVideo =
           videoIdx >= 0 ? restoredVideos[videoIdx] : frame.video;
-        return new LabeledFrame({
-          video: restoredVideo,
-          frameIdx: frame.frameIdx,
-          instances: frame.instances,
-          centroids: frame.centroids,
-          bboxes: frame.bboxes,
-          masks: frame.masks,
-          labelImages: frame.labelImages,
-          rois: frame.rois,
-        });
+        return keepSourceMark(
+          frame,
+          new LabeledFrame({
+            video: restoredVideo,
+            frameIdx: frame.frameIdx,
+            instances: frame.instances,
+            centroids: frame.centroids,
+            bboxes: frame.bboxes,
+            masks: frame.masks,
+            labelImages: frame.labelImages,
+            rois: frame.rois,
+            metadata: frame.metadata,
+            isNegative: frame.isNegative,
+          }),
+        );
       }),
       videos: restoredVideos,
       skeletons: labels.skeletons,
@@ -1876,7 +3833,25 @@ async function writeSlpBytes(
       provenance: labels.provenance,
       rois: labels._staticRois,
       identities: labels.identities,
+      categories: labels.categories,
+      previewFrames: labels.previewFrames.map((pf) => {
+        const idx = labels.videos.indexOf(pf.video);
+        const targetVideo = idx >= 0 ? restoredVideos[idx] : pf.video;
+        return targetVideo === pf.video
+          ? pf
+          : new PreviewFrame({
+              video: targetVideo,
+              frameIdx: pf.frameIdx,
+              origWidth: pf.origWidth,
+              origHeight: pf.origHeight,
+              width: pf.width,
+              height: pf.height,
+              data: pf.data,
+            });
+      }),
     });
+    // The rebuilt frames hold the same records, so the same unknown columns.
+    writeLabels._carriedColumns = labels._carriedColumns;
   }
 
   const module = await getH5Module();
@@ -1894,15 +3869,28 @@ async function writeSlpBytes(
         embedMode,
         options?.onProgress,
         options?.embedAllVideos ?? true,
-        { readFrames: includeEmbeddedData },
+        {
+          readFrames: includeEmbeddedData,
+          imageFormat,
+          imageQuality: embedQuality(options?.imageQuality),
+        },
       )
     : null;
+
+  const previewFrames = await resolvePreviewFrames(labels, {
+    preview: options?.preview,
+    doEmbed,
+    targetVideos: writeLabels.videos,
+    readVideos: labels.videos,
+  });
 
   const fs = getH5FileSystem(module);
   const file = new module.File(memPath, "w");
   try {
     try {
-      writeSlpToFile(file, writeLabels, plan);
+      withBoolMetadataNotice(() =>
+        writeSlpToFile(file, writeLabels, plan, layout, previewFrames),
+      );
       if (includeEmbeddedData && plan && plan.size > 0) {
         await writeEmbeddedVideoData(file, labels, plan, options?.onProgress);
       }
@@ -1924,16 +3912,18 @@ export async function writeSlp(
   labels: Labels,
   options?: SlpWriteOptions,
 ): Promise<void> {
-  const bytes = await saveSlpToBytes(labels, options);
-
-  if (_writeToFile) {
-    await _writeToFile(filename, bytes);
-  } else {
+  if (!_writeToFile) {
     throw new Error(
       "writeSlp requires a Node.js environment for file I/O. " +
         "Use saveSlpToBytes() to get the SLP data as a Uint8Array in the browser.",
     );
   }
+  const { bytes, commit } = await writeSlpBytes(labels, options, {
+    includeEmbeddedData: true,
+  });
+  await _writeToFile(filename, bytes);
+  // `savedToSource`: only now that the file is written.
+  commit();
 }
 
 /**
@@ -1959,7 +3949,11 @@ export function buildMetadataJson(labels: Labels): string {
   return JSON.stringify(metadata);
 }
 
-function writeMetadata(file: any, labels: Labels): void {
+function writeMetadata(
+  file: any,
+  labels: Labels,
+  layout: SlpLayout = "v2",
+): void {
   const metadataJson = buildMetadataJson(labels);
 
   const hasRoiInstance = labels.rois.some((roi) => roi.instance !== null);
@@ -2038,7 +4032,8 @@ function writeMetadata(file: any, labels: Labels): void {
   }
 
   // v2.7: class/category subsystem (/categories catalog + /categories/links +
-  // category_* embeddings), gated on a detection actually carrying a category.
+  // category_* embeddings), when the labels have a category catalog or a
+  // detection carries a category (Python: `bool(labels.categories)`).
   if (hasPerDetectionCategory(labels)) {
     formatId = Math.max(formatId, 2.7);
   }
@@ -2052,9 +4047,17 @@ function writeMetadata(file: any, labels: Labels): void {
     formatId = Math.max(formatId, 2.8);
   }
 
+  // Format 3.0: every table a group of columns.
+  if (layout === "v3") formatId = Math.max(formatId, SLP_FORMAT3_ID);
+
   file.create_group("metadata");
   const metadataGroup = file.get("metadata");
-  metadataGroup.create_attribute("format_id", formatId);
+  if (layout === "v3") {
+    // A float, as Python writes it (h5wasm would guess an integer for 3.0).
+    metadataGroup.create_attribute("format_id", formatId, null, "<d");
+  } else {
+    metadataGroup.create_attribute("format_id", formatId);
+  }
   setStringAttr(metadataGroup, "json", metadataJson);
 }
 
@@ -2138,11 +4141,27 @@ function writeVideos(file: any, videos: Video[]): void {
   file.create_dataset({ name: "videos_json", data: payload });
 }
 
+/** The `TiffVideoBackend` under any crop/grayscale wrappers, or null. */
+function tiffBackendOf(
+  backend: VideoBackend | null | undefined,
+): TiffVideoBackend | null {
+  let cur = backend;
+  while (cur) {
+    if (cur instanceof TiffVideoBackend) return cur;
+    if (
+      cur instanceof CropVideoBackend ||
+      cur instanceof GrayscaleVideoBackend
+    ) {
+      cur = cur.inner;
+    } else {
+      return null;
+    }
+  }
+  return null;
+}
+
 function serializeVideo(video: Video): Record<string, unknown> {
-  const backend = { ...(video.backendMetadata ?? {}) } as Record<
-    string,
-    unknown
-  >;
+  let backend = { ...(video.backendMetadata ?? {}) } as Record<string, unknown>;
   // ImageVideo (image sequence): the canonical SLP format stores the full
   // ordered list under `filenames` (plural) and only the FIRST image under the
   // scalar `filename` (Python `video_to_dict`, and sleap-io.js's own reader in
@@ -2212,6 +4231,33 @@ function serializeVideo(video: Video): Record<string, unknown> {
   delete backend.crop;
   delete backend.crop_fill;
   delete backend.source_shape;
+
+  // TIFF stack: write Python's TiffVideo entry (slp.py `video_to_dict`) so
+  // Python reopens it as a TiffVideo with the same frame layout (`format`).
+  const tiff = tiffBackendOf(liveBackend);
+  if (tiff) {
+    const {
+      type: _type,
+      shape,
+      filename,
+      grayscale: _grayscale,
+      keep_open: _keepOpen,
+      format: _format,
+      fps,
+      dataset: _dataset,
+      ...rest
+    } = backend;
+    backend = {
+      type: "TiffVideo",
+      shape: shape ?? null,
+      filename,
+      grayscale: video.grayscale,
+      keep_open: tiff.keepOpen,
+      format: tiff.format,
+      fps: fps ?? null,
+      ...rest,
+    };
+  }
 
   const entry: Record<string, unknown> = {
     filename: video.filename,
@@ -2466,6 +4512,7 @@ function writeIdentityLinks(
   file: any,
   identities: Identity[],
   c: DetectionCollections,
+  v3?: V3Write | null,
 ): void {
   if (!identities.length) return;
   const idToIdx = new Map<Identity, number>(identities.map((id, i) => [id, i]));
@@ -2487,6 +4534,10 @@ function writeIdentityLinks(
   // The /identity group is created by writeIdentities (runs earlier when
   // identities exist); create defensively in case it does not.
   if (!file.get("identity")) file.create_group("identity");
+  if (v3) {
+    writeLinkTableV3(file, "identity", rows, v3);
+    return;
+  }
   createMatrixDataset(
     file,
     "identity/links",
@@ -2566,35 +4617,30 @@ function writeEmbeddings(file: any, c: DetectionCollections): void {
   );
 }
 
-/** Distinct non-empty category strings across all detections, in first-seen order
- * (the `/categories/name` catalog). JS categories are plain strings, so the catalog
- * is derived from the strings themselves (no per-category metadata). */
-function collectCategoryCatalog(c: DetectionCollections): string[] {
-  const seen = new Set<string>();
-  const catalog: string[] = [];
-  for (const [, list] of ownerCollections(c)) {
-    for (const det of list) {
-      const cat = det.category;
-      if (cat && !seen.has(cat)) {
-        seen.add(cat);
-        catalog.push(cat);
-      }
-    }
-  }
-  return catalog;
-}
-
 /**
- * Write the class/category subsystem (SLP 2.7): the `/categories/name` catalog
- * (distinct category strings) + `/categories/links` (owner_type, owner_id,
- * category_idx, category_score) — one row per detection with a non-empty category,
- * flat-2-D `<d`+field_names (the Python reader converts it, sleap-io#548). No-op
- * when no detection carries a category.
+ * Write the class/category subsystem (SLP 2.7), as Python writes it: the
+ * `/categories/name` catalog (`categories`, the labels' catalog, then every
+ * other category string a detection names, in first-seen order), its
+ * metadata as `meta_owner`/`meta_key`/`meta_val` rows when any category has
+ * some, and `/categories/links` (owner_type, owner_id, category_idx,
+ * category_score), one row per detection with a non-empty category, as a
+ * flat-2-D `<d`+field_names table (the Python reader converts it,
+ * sleap-io#548) or, in format 3.0, a group of columns. No-op when there is no
+ * category at all.
  */
-function writeCategoryLinks(file: any, c: DetectionCollections): void {
-  const catalog = collectCategoryCatalog(c);
-  if (!catalog.length) return;
-  const catToIdx = new Map<string, number>(catalog.map((n, i) => [n, i]));
+function writeCategoryLinks(
+  file: any,
+  c: DetectionCollections,
+  v3?: V3Write | null,
+  categories?: readonly Category[] | null,
+): void {
+  const used = function* () {
+    for (const [, list] of ownerCollections(c)) {
+      for (const det of list) yield det.category;
+    }
+  };
+  const catalog = categoryCatalogForWrite(categories, used());
+  if (!catalog.names.length) return;
   const rows: number[][] = [];
   for (const [ownerType, list] of ownerCollections(c)) {
     list.forEach((det, ownerId) => {
@@ -2603,20 +4649,66 @@ function writeCategoryLinks(file: any, c: DetectionCollections): void {
       rows.push([
         ownerType,
         ownerId,
-        catToIdx.get(cat) as number,
+        catalog.index.get(cat) as number,
         det.categoryScore ?? Number.NaN,
       ]);
     });
   }
-  if (!rows.length) return;
   file.create_group("categories");
-  file.create_dataset({ name: "categories/name", data: catalog });
+  file.create_dataset({ name: "categories/name", data: catalog.names });
+  const { owners, keys, values } = catalog.metadata;
+  if (owners.length) {
+    file.create_dataset({
+      name: "categories/meta_owner",
+      data: new Int32Array(owners),
+      shape: [owners.length],
+      dtype: "<i", // int32, as Python writes it (see writeIdentities)
+    });
+    file.create_dataset({ name: "categories/meta_key", data: keys });
+    file.create_dataset({ name: "categories/meta_val", data: values });
+  }
+  if (!rows.length) return;
+  if (v3) {
+    writeLinkTableV3(file, "categories", rows, v3);
+    return;
+  }
   createMatrixDataset(
     file,
     "categories/links",
     rows,
     ["owner_type", "owner_id", "category_idx", "category_score"],
     "<d",
+  );
+}
+
+/**
+ * Write `/identity/links` or `/categories/links` in format 3.0: a group of
+ * resizable columns, as Python writes it. Unknown columns kept from loading
+ * are matched to rows by their `(owner_type, owner_id, catalog index)`.
+ */
+function writeLinkTableV3(
+  file: any,
+  catalog: "identity" | "categories",
+  rows: number[][],
+  v3: V3Write,
+): void {
+  const index = catalog === "identity" ? "identity" : "category";
+  const table = `${catalog}/links`;
+  writeColumnTable(
+    file,
+    table,
+    rowColumns(
+      rows,
+      ["owner_type", "owner_id", `${index}_idx`, `${index}_score`],
+      v3LinkColumns(index),
+    ),
+    {
+      resizable: true,
+      carried: v3.carry.columnsFor(
+        table,
+        rows.map((row) => [row[0], row[1], row[2]]),
+      ),
+    },
   );
 }
 
@@ -2638,14 +4730,32 @@ function anyDetection(
 
 /** Whether any detection carries a per-detection identity or embedding (format 2.5). */
 function hasPerDetectionIdentity(labels: Labels): boolean {
+  // A lazy store keeps its instances' links by row (written by the lazy saves).
+  const store = labels.isLazy ? labels._lazyDataStore : null;
+  if (store?._instanceIdentityLinks?.size || store?._instanceEmbeddings?.size) {
+    return true;
+  }
   return anyDetection(
     labels,
     (d) => d.identity != null || d.identityEmbedding != null,
   );
 }
 
-/** Whether any detection carries a category or category embedding (format 2.7). */
+/**
+ * Whether the labels need the category subsystem (format 2.7): a category
+ * catalog (`Labels.categories`), or a detection carrying a category or a
+ * category embedding.
+ */
 function hasPerDetectionCategory(labels: Labels): boolean {
+  // The catalog alone counts, as in Python (`bool(labels.categories)`).
+  if (labels.categories.length > 0) return true;
+  const store = labels.isLazy ? labels._lazyDataStore : null;
+  if (
+    store?._instanceCategoryLinks?.size ||
+    store?._instanceCategoryEmbeddings?.size
+  ) {
+    return true;
+  }
   return anyDetection(
     labels,
     (d) =>
@@ -2846,6 +4956,7 @@ function writeSessions(
   videos: Video[],
   labeledFrames: LabeledFrame[],
   identities?: Identity[],
+  v3?: V3Write | null,
 ): void {
   const labeledFrameIndex = new Map<LabeledFrame, number>();
   labeledFrames.forEach((lf, idx) => {
@@ -2861,6 +4972,10 @@ function writeSessions(
   const igMeta: string[] = [];
   const pts3dRows: number[][] = []; // [x, y, z]
   const predPts3dRows: number[][] = []; // [x, y, z, score]
+  // The records owning each row, for unknown columns (format 3.0).
+  const fgOwners: unknown[][] = [];
+  const igOwners: unknown[][] = [];
+  const memberOwners: unknown[][] = [];
 
   const sessionsJson: string[] = [];
   for (const session of sessions) {
@@ -2883,6 +4998,7 @@ function writeSessions(
           labeledFrameIndex,
         )) {
           memberRows.push(m);
+          memberOwners.push([group, session.cameraGroup.cameras[m[0]]]);
         }
         const memberEnd = memberRows.length;
 
@@ -2933,6 +5049,7 @@ function writeSessions(
           if (inst3d?.score != null) i3dScore = inst3d.score;
         }
 
+        igOwners.push([group]);
         igRows.push([
           identityIdx,
           score,
@@ -2951,6 +5068,7 @@ function writeSessions(
       }
       const igEnd = igRows.length;
       fgRows.push([frameGroup.frameIdx, igStart, igEnd]);
+      fgOwners.push([frameGroup]);
       fgMeta.push(
         frameGroup.metadata && Object.keys(frameGroup.metadata).length
           ? JSON.stringify(frameGroup.metadata)
@@ -2959,11 +5077,14 @@ function writeSessions(
     }
     const fgEnd = fgRows.length;
 
+    // Session metadata goes at the top level of the entry, as Python sleap-io
+    // writes it (`session_dict.update(session.metadata)`); the keys of the
+    // session's structure win over metadata keys of the same name.
     sessionsJson.push(
       JSON.stringify({
+        ...(session.metadata ?? {}),
         calibration,
         camcorder_to_video_idx_map,
-        metadata: session.metadata ?? {},
         fg_start: fgStart,
         fg_end: fgEnd,
       }),
@@ -2975,6 +5096,42 @@ function writeSessions(
   // Columnar /session_data group — only when some session has frame groups.
   if (fgRows.length > 0) {
     file.create_group("session_data");
+  }
+  if (fgRows.length > 0 && v3) {
+    // Format 3.0: the three tables as groups of resizable columns.
+    const tables: Array<
+      [string, number[][], string[], Array<[string, ColumnType]>, unknown[][]]
+    > = [
+      [
+        "frame_groups",
+        fgRows,
+        SESSION_FRAME_GROUP_FIELDS,
+        V3_FRAME_GROUP_COLUMNS,
+        fgOwners,
+      ],
+      [
+        "instance_groups",
+        igRows,
+        SESSION_INSTANCE_GROUP_FIELDS,
+        V3_INSTANCE_GROUP_COLUMNS,
+        igOwners,
+      ],
+      [
+        "instance_group_members",
+        memberRows,
+        SESSION_INSTANCE_GROUP_MEMBER_FIELDS,
+        V3_MEMBER_COLUMNS,
+        memberOwners,
+      ],
+    ];
+    for (const [name, rows, fields, spec, owners] of tables) {
+      const table = `session_data/${name}`;
+      writeColumnTable(file, table, rowColumns(rows, fields, spec), {
+        resizable: true,
+        carried: v3.carry.columnsFor(table, owners),
+      });
+    }
+  } else if (fgRows.length > 0) {
     createMatrixDataset(
       file,
       "session_data/frame_groups",
@@ -2996,6 +5153,8 @@ function writeSessions(
       SESSION_INSTANCE_GROUP_MEMBER_FIELDS,
       "<d",
     );
+  }
+  if (fgRows.length > 0) {
     if (pts3dRows.length > 0) {
       createGzipFloatMatrix(file, "session_data/points_3d", pts3dRows, 3);
     }
@@ -3052,10 +5211,16 @@ function emitInstancePoints(
         "padding/truncating to the node count so the written SLP stays self-consistent (a mismatch would break the Python reader).",
     );
   }
+  // Unlabelled points (neither labelled nor visible) are written as absent:
+  // the 2.x layout has no `labeled` column (see enforceLegacyLayout).
+  const labeled = instance._labeled;
   for (let i = 0; i < nNodes; i++) {
     const p = pts[i];
     if (p) {
-      const row = [p.xy[0], p.xy[1], p.visible ? 1 : 0, p.complete ? 1 : 0];
+      const absent = labeled !== null && !labeled[i] && !p.visible;
+      const row = absent
+        ? [Number.NaN, Number.NaN, 0, p.complete ? 1 : 0]
+        : [p.xy[0], p.xy[1], p.visible ? 1 : 0, p.complete ? 1 : 0];
       if (predicted) row.push((p as { score?: number }).score ?? 0);
       target.push(row);
     } else {
@@ -3096,8 +5261,17 @@ function buildNegativeFrameRows(labels: Labels): number[][] {
  * {@link buildLabelTableUpdate} (the in-place save path) so both emit
  * byte-identical columns using the same field-name constants. Contains no HDF5
  * I/O — pure `Labels` → `number[][]`.
+ *
+ * Content loaded with `format3: "view"` (the labels, or any frame, instance or
+ * annotation) is refused, since a caller may build an in-place update from
+ * these rows by hand. Unlabelled points are written as absent; for the
+ * `unlabeledAs` rule and the metadata warning, use {@link buildLabelTableUpdate}.
+ *
+ * @throws {SlpViewOnlyError} For view-only labels or records.
  */
 export function buildLabelTableRows(labels: Labels): LabelTableRows {
+  refuseViewOnly(labels);
+  refuseViewOnlyRecords(labels.labeledFrames, labels._staticRois);
   const frames: number[][] = [];
   const instances: number[][] = [];
   const points: number[][] = [];
@@ -3217,6 +5391,487 @@ function writeNegativeFrames(file: any, labels: Labels): void {
 }
 
 // ===========================================================================
+// Format 3.0 pose tables
+//
+// `/frames`, `/instances`, `/points` and `/pred_points` as groups of 1-D
+// columns, exactly as Python sleap-io 0.10 lays them out: no id columns (the
+// row number is the id), `frames/video` as the index into the videos list,
+// `frames/is_negative` in place of `/negative_frames`, points with `verified`
+// (the 2.x `complete`) and `labeled` written as `labeled | visible`, and the
+// coordinates of unlabelled points as NaN. Flags are uint8 (see
+// write-columns.ts). Record metadata goes to `<table>/metadata/`.
+// ===========================================================================
+
+/** Column names and types of the 3.0 pose tables (Python's raw layouts). */
+const V3_FRAME_COLUMNS: Array<[string, ColumnType]> = [
+  ["video", "i8"],
+  ["frame_idx", "i8"],
+  ["instance_id_start", "i8"],
+  ["instance_id_end", "i8"],
+  ["is_negative", "bool"],
+];
+const V3_INSTANCE_COLUMNS: Array<[string, ColumnType]> = [
+  ["instance_type", "u1"],
+  ["frame_id", "i8"],
+  ["skeleton", "i8"],
+  ["track", "i8"],
+  ["from_predicted", "i8"],
+  ["score", "f8"],
+  ["point_id_start", "i8"],
+  ["point_id_end", "i8"],
+  ["tracking_score", "f8"],
+];
+const V3_POINT_COLUMNS: Array<[string, ColumnType]> = [
+  ["x", "f8"],
+  ["y", "f8"],
+  ["visible", "bool"],
+  ["verified", "bool"],
+  ["labeled", "bool"],
+];
+const V3_PRED_POINT_COLUMNS: Array<[string, ColumnType]> = [
+  ...V3_POINT_COLUMNS,
+  ["score", "f8"],
+];
+
+/** The pose tables of a format 3.0 file, as columns of numbers. */
+interface PoseColumnsV3 {
+  frames: Record<string, number[]>;
+  instances: Record<string, number[]>;
+  points: Record<string, number[]>;
+  predPoints: Record<string, number[]>;
+}
+
+/** Empty columns for each name of `spec`. */
+function emptyColumns(
+  spec: Array<[string, ColumnType]>,
+): Record<string, number[]> {
+  return Object.fromEntries(spec.map(([name]) => [name, [] as number[]]));
+}
+
+/**
+ * Push the points of `instance` onto 3.0 point columns, exactly `nNodes`
+ * rows, as {@link emitInstancePoints} does for the 2.x layout: missing points
+ * are absent (labelled, hidden, no location), extras are dropped.
+ */
+function emitInstancePointsV3(
+  target: Record<string, number[]>,
+  instance: Instance | PredictedInstance,
+  predicted: boolean,
+): void {
+  const nNodes = instance.skeleton.nodeNames.length;
+  const n = instance._n;
+  if (n !== nNodes && !_spanWarned.has(instance.skeleton.name ?? "")) {
+    _spanWarned.add(instance.skeleton.name ?? "");
+    console.warn(
+      `Instance has ${n} point(s) but its skeleton "${instance.skeleton.name ?? "?"}" has ${nNodes} node(s); ` +
+        "padding/truncating to the node count so the written SLP stays self-consistent (a mismatch would break the Python reader).",
+    );
+  }
+  const xy = instance._xy;
+  const visible = instance._visible;
+  const complete = instance._complete;
+  const labeledCol = instance._labeled;
+  const score = instance._score;
+  for (let i = 0; i < nNodes; i++) {
+    if (i < n) {
+      const vis = visible[i] ? 1 : 0;
+      const labeled = labeledCol && !labeledCol[i] && !vis ? 0 : 1;
+      target.x.push(labeled ? xy[2 * i] : Number.NaN);
+      target.y.push(labeled ? xy[2 * i + 1] : Number.NaN);
+      target.visible.push(vis);
+      target.verified.push(complete[i] ? 1 : 0);
+      target.labeled.push(labeled);
+      // A missing point score is NaN in format 3.0, as Python's "none".
+      if (predicted) target.score.push(score ? score[i] : Number.NaN);
+    } else {
+      target.x.push(Number.NaN);
+      target.y.push(Number.NaN);
+      target.visible.push(0);
+      target.verified.push(0);
+      target.labeled.push(1);
+      if (predicted) target.score.push(0);
+    }
+  }
+}
+
+/**
+ * Build the format 3.0 pose tables of eager labels, in the order the 2.x
+ * writer uses (frames, and their instances, as `labels.labeledFrames` holds
+ * them).
+ */
+function buildPoseColumnsV3(labels: Labels): PoseColumnsV3 {
+  const frames = emptyColumns(V3_FRAME_COLUMNS);
+  const instances = emptyColumns(V3_INSTANCE_COLUMNS);
+  const points = emptyColumns(V3_POINT_COLUMNS);
+  const predPoints = emptyColumns(V3_PRED_POINT_COLUMNS);
+  const instanceIndex = new Map<Instance, number>();
+  const predictedLinks: Array<[number, PredictedInstance]> = [];
+  let nInstances = 0;
+  for (const labeledFrame of labels.labeledFrames) {
+    const frameId = frames.video.length;
+    const instanceStart = nInstances;
+    for (const instance of labeledFrame.instances) {
+      const instanceId = nInstances++;
+      instanceIndex.set(instance as Instance, instanceId);
+      const predicted = instance instanceof PredictedInstance;
+      const target = predicted ? predPoints : points;
+      const pointStart = target.x.length;
+      emitInstancePointsV3(target, instance, predicted);
+      if (!predicted && instance.fromPredicted) {
+        predictedLinks.push([instanceId, instance.fromPredicted]);
+      }
+      instances.instance_type.push(predicted ? 1 : 0);
+      instances.frame_id.push(frameId);
+      instances.skeleton.push(
+        skeletonIdForWrite(labels.skeletons, instance, labeledFrame),
+      );
+      instances.track.push(
+        instance.track ? labels.tracks.indexOf(instance.track) : -1,
+      );
+      instances.from_predicted.push(-1);
+      instances.score.push(
+        predicted ? ((instance as PredictedInstance).score ?? 0) : 0,
+      );
+      instances.point_id_start.push(pointStart);
+      instances.point_id_end.push(target.x.length);
+      // A user instance's tracking score of 0 is this model's "none", which
+      // format 3.0 stores as NaN, as Python does.
+      instances.tracking_score.push(
+        !predicted && !instance.trackingScore
+          ? Number.NaN
+          : (instance.trackingScore ?? Number.NaN),
+      );
+    }
+    frames.video.push(Math.max(0, labels.videos.indexOf(labeledFrame.video)));
+    frames.frame_idx.push(labeledFrame.frameIdx);
+    frames.instance_id_start.push(instanceStart);
+    frames.instance_id_end.push(nInstances);
+    frames.is_negative.push(labeledFrame.isNegative ? 1 : 0);
+  }
+  for (const [instanceId, source] of predictedLinks) {
+    instances.from_predicted[instanceId] =
+      instanceIndex.get(source as unknown as Instance) ?? -1;
+  }
+  return { frames, instances, points, predPoints };
+}
+
+/**
+ * The kind each metadata key of `table` was read as, from the source formats
+ * of `records` (a key read as float stays float).
+ */
+function metadataKindHint(
+  records: Iterable<object>,
+  table: "instances" | "frames" | "bboxes",
+): (key: string) => MetadataKind | undefined {
+  const kinds = new Map<string, MetadataKind>();
+  const seen = new Set<SlpSourceFormat>();
+  for (const record of records) {
+    const mark = sourceMarkOf(record);
+    if (!mark?.metadataKinds || seen.has(mark)) continue;
+    seen.add(mark);
+    for (const [key, kind] of Object.entries(mark.metadataKinds[table])) {
+      if (kinds.get(key) !== "float") kinds.set(key, kind);
+    }
+  }
+  return (key) => kinds.get(key);
+}
+
+/** Columns of `spec`, with `values` from `columns`, ready to write. */
+function specColumns(
+  spec: Array<[string, ColumnType]>,
+  columns: Record<string, ArrayLike<number>>,
+): Column[] {
+  return spec.map(([name, type]) => ({ name, type, values: columns[name] }));
+}
+
+/**
+ * The per-row owner keys of the 3.0 pose tables of eager labels, for unknown
+ * columns (see column-carry.ts): frames, instances, and the instances owning
+ * the point rows (with their point arrays).
+ */
+function poseCarryKeys(labels: Labels): {
+  frames: unknown[][];
+  instances: unknown[][];
+  points: unknown[][];
+  predPoints: unknown[][];
+} {
+  const frames: unknown[][] = [];
+  const instances: unknown[][] = [];
+  const points: unknown[][] = [];
+  const predPoints: unknown[][] = [];
+  for (const frame of labels.labeledFrames) {
+    frames.push([frame]);
+    for (const instance of frame.instances) {
+      instances.push([instance]);
+      (instance instanceof PredictedInstance ? predPoints : points).push([
+        instance,
+        instance._xy,
+      ]);
+    }
+  }
+  return { frames, instances, points, predPoints };
+}
+
+/**
+ * Write the 3.0 pose tables of eager labels, with their record metadata and
+ * any unknown columns kept from the file they were loaded from.
+ *
+ * @throws {TypeError} If a metadata key mixes kinds (checked before writing
+ *   by the caller, see {@link checkV3Metadata}).
+ */
+function writePoseTablesV3(
+  file: any,
+  labels: Labels,
+  carry: CarrySession,
+): void {
+  const pose = buildPoseColumnsV3(labels);
+  const keys = poseCarryKeys(labels);
+  const allInstances = labels.labeledFrames.flatMap((f) => f.instances);
+  writeColumnTable(file, "points", specColumns(V3_POINT_COLUMNS, pose.points), {
+    carried: carry.columnsFor("points", keys.points),
+  });
+  writeColumnTable(
+    file,
+    "pred_points",
+    specColumns(V3_PRED_POINT_COLUMNS, pose.predPoints),
+    { carried: carry.columnsFor("pred_points", keys.predPoints) },
+  );
+  writeColumnTable(
+    file,
+    "instances",
+    specColumns(V3_INSTANCE_COLUMNS, pose.instances),
+    { carried: carry.columnsFor("instances", keys.instances) },
+  );
+  writeMetadataColumns(
+    file,
+    "instances",
+    metadataColumnsOf(
+      allInstances,
+      "instances",
+      metadataKindHint(allInstances, "instances"),
+    ),
+  );
+  writeColumnTable(file, "frames", specColumns(V3_FRAME_COLUMNS, pose.frames), {
+    carried: carry.columnsFor("frames", keys.frames),
+  });
+  writeMetadataColumns(
+    file,
+    "frames",
+    metadataColumnsOf(
+      labels.labeledFrames,
+      "frames",
+      metadataKindHint(labels.labeledFrames, "frames"),
+    ),
+  );
+}
+
+/**
+ * Check the record metadata of eager labels can be written in format 3.0
+ * (one kind per key), before anything is written.
+ *
+ * @throws {TypeError} Naming the table and key of a key that mixes kinds.
+ */
+function checkV3Metadata(
+  frames: readonly LabeledFrame[],
+  extraBoxes: readonly BoundingBox[] = [],
+): void {
+  metadataColumnsOf(frames, "frames");
+  metadataColumnsOf(
+    frames.flatMap((f) => f.instances),
+    "instances",
+  );
+  metadataColumnsOf(
+    [...frames.flatMap((f) => f.bboxes), ...extraBoxes],
+    "bboxes",
+  );
+}
+
+/**
+ * Whether the raw pose tables of a lazy store can be written as format 3.0
+ * columns row for row: the ids are the row numbers, every instance row lies
+ * in its frame's range, and the coordinates need no conversion. Otherwise the
+ * lazy save materializes and writes the frames.
+ */
+function lazyStoreWritableAsV3(store: LazyDataStore): boolean {
+  if (store.formatId < 1.1) return false;
+  const fd = store.framesData;
+  const idn = store.instancesData;
+  const nFrames = (fd.frame_idx ?? []).length;
+  const nInst = (idn.instance_type ?? []).length;
+  const frameIds = fd.frame_id ?? [];
+  const instIds = idn.instance_id ?? [];
+  for (let i = 0; i < frameIds.length; i++) {
+    if (Number(frameIds[i]) !== i) return false;
+  }
+  for (let i = 0; i < instIds.length; i++) {
+    if (Number(instIds[i]) !== i) return false;
+  }
+  let expected = 0;
+  for (let r = 0; r < nFrames; r++) {
+    const start = numAt(fd.instance_id_start, r);
+    const end = numAt(fd.instance_id_end, r);
+    if (start !== expected || end < start) return false;
+    for (let j = start; j < end; j++) {
+      if (numAt(idn.frame_id, j) !== r) return false;
+    }
+    expected = end;
+  }
+  if (expected !== nInst) return false;
+  // Negative frames without a frame row would need rows of their own.
+  if (store.negativeFrames.size > 0) {
+    const rows = new Set<string>();
+    for (let r = 0; r < nFrames; r++) {
+      rows.add(`${numAt(fd.video, r)}:${numAt(fd.frame_idx, r)}`);
+    }
+    for (const key of store.negativeFrames) if (!rows.has(key)) return false;
+  }
+  return true;
+}
+
+/**
+ * Write the 3.0 pose tables of a lazy store from its raw rows, without
+ * materializing: the store's metadata columns and unknown columns are written
+ * back as they were read. Call only when {@link lazyStoreWritableAsV3}.
+ */
+function writeLazyPoseTablesV3(file: any, store: LazyDataStore): void {
+  const fd = store.framesData;
+  const idn = store.instancesData;
+  const nFrames = (fd.frame_idx ?? []).length;
+  const nInst = (idn.instance_type ?? []).length;
+  const videoIdMap = buildVideoIdMap(fd, store.videos);
+  const isNegative = new Uint8Array(nFrames);
+  const video = new Float64Array(nFrames);
+  for (let r = 0; r < nFrames; r++) {
+    const raw = numAt(fd.video, r);
+    video[r] = videoIdMap.get(raw) ?? raw;
+    if (store.negativeFrames.has(`${raw}:${numAt(fd.frame_idx, r)}`)) {
+      isNegative[r] = 1;
+    }
+  }
+  const formatId = store.formatId;
+  const trackingScore = new Float64Array(nInst);
+  for (let i = 0; i < nInst; i++) {
+    const raw = formatId < 1.2 ? 0 : numAt(idn.tracking_score, i);
+    // As the readers: NaN reads as 0 before 3.0. A user instance's 0 (no
+    // score) is NaN in format 3.0, as the eager writer writes it.
+    const read = Number.isNaN(raw) && formatId < 3 ? 0 : raw;
+    trackingScore[i] =
+      numAt(idn.instance_type, i) === 0 && !read ? Number.NaN : read;
+  }
+  const col = (table: Record<string, any>, name: string, def: number) => {
+    const values = table[name];
+    if (values && values.length === (table === fd ? nFrames : nInst)) {
+      return values as ArrayLike<number>;
+    }
+    return new Float64Array(table === fd ? nFrames : nInst).fill(def);
+  };
+  const pointColumns = (
+    table: Record<string, any>,
+    predicted: boolean,
+  ): Column[] => {
+    const n = (table.x ?? []).length;
+    const x = Float64Array.from(table.x ?? [], Number);
+    const y = Float64Array.from(table.y ?? [], Number);
+    const visible = new Uint8Array(n);
+    const verified = new Uint8Array(n);
+    const labeled = new Uint8Array(n);
+    const vis = table.visible ?? [];
+    const ver = table.verified ?? table.complete ?? [];
+    const lab = table.labeled;
+    for (let i = 0; i < n; i++) {
+      visible[i] = Number(vis[i] ?? 0) ? 1 : 0;
+      verified[i] = Number(ver[i] ?? 0) ? 1 : 0;
+      labeled[i] = !lab || Number(lab[i]) || visible[i] ? 1 : 0;
+      if (!labeled[i]) {
+        x[i] = Number.NaN;
+        y[i] = Number.NaN;
+      }
+    }
+    const out: Column[] = [
+      { name: "x", type: "f8", values: x },
+      { name: "y", type: "f8", values: y },
+      { name: "visible", type: "bool", values: visible },
+      { name: "verified", type: "bool", values: verified },
+      { name: "labeled", type: "bool", values: labeled },
+    ];
+    if (predicted) {
+      const score = table.score;
+      out.push({
+        name: "score",
+        type: "f8",
+        values:
+          score && score.length === n
+            ? Float64Array.from(score, Number)
+            : new Float64Array(n).fill(Number.NaN),
+      });
+    }
+    return out;
+  };
+  const unknown = store.unknownColumns ?? {};
+  writeColumnTable(file, "points", pointColumns(store.pointsData, false), {
+    carried: unknown.points,
+  });
+  writeColumnTable(
+    file,
+    "pred_points",
+    pointColumns(store.predPointsData, true),
+    {
+      carried: unknown.pred_points,
+    },
+  );
+  writeColumnTable(
+    file,
+    "instances",
+    [
+      {
+        name: "instance_type",
+        type: "u1",
+        values: col(idn, "instance_type", 0),
+      },
+      { name: "frame_id", type: "i8", values: col(idn, "frame_id", 0) },
+      { name: "skeleton", type: "i8", values: col(idn, "skeleton", 0) },
+      { name: "track", type: "i8", values: col(idn, "track", -1) },
+      {
+        name: "from_predicted",
+        type: "i8",
+        values: col(idn, "from_predicted", -1),
+      },
+      { name: "score", type: "f8", values: col(idn, "score", 0) },
+      {
+        name: "point_id_start",
+        type: "i8",
+        values: col(idn, "point_id_start", 0),
+      },
+      { name: "point_id_end", type: "i8", values: col(idn, "point_id_end", 0) },
+      { name: "tracking_score", type: "f8", values: trackingScore },
+    ],
+    { carried: unknown.instances },
+  );
+  writeMetadataColumns(file, "instances", store.instanceMetadata);
+  writeColumnTable(
+    file,
+    "frames",
+    [
+      { name: "video", type: "i8", values: video },
+      { name: "frame_idx", type: "i8", values: col(fd, "frame_idx", 0) },
+      {
+        name: "instance_id_start",
+        type: "i8",
+        values: col(fd, "instance_id_start", 0),
+      },
+      {
+        name: "instance_id_end",
+        type: "i8",
+        values: col(fd, "instance_id_end", 0),
+      },
+      { name: "is_negative", type: "bool", values: isNegative },
+    ],
+    { carried: unknown.frames },
+  );
+  writeMetadataColumns(file, "frames", store.frameMetadata);
+}
+
+// ===========================================================================
 // Fast in-place label save (edit re-save)
 //
 // Re-save an existing `.pkg.slp` by patching ONLY the small label tables
@@ -3256,6 +5911,115 @@ export interface LabelTableUpdate {
   predPoints: LabelTable;
   negativeFrames?: LabelTable;
   metadataJson?: string;
+  /**
+   * The `sourceFormat` of the labels the update was built from (see
+   * `Labels.sourceFormat`). A view-only source is refused by every in-place
+   * function; labels loaded from a 3.0 file with `format3: "edit"` build a
+   * 2.x update, which never patches their 3.0 file.
+   */
+  sourceFormat?: SlpSourceFormat | null;
+  /**
+   * The layout of the update: absent or `"v2"` for the 2.x tables
+   * (`fields` as the 2.x columns, plus `negativeFrames`), `"v3"` for format
+   * 3.0 (`fields` as the 3.0 columns of each pose table, `is_negative` in
+   * `frames`, and {@link metadata}). A 3.0 update patches a 3.0 file column by
+   * column.
+   */
+  layout?: SlpLayout;
+  /**
+   * Why `"auto"` chose format 3.0 for the update, when the labels' content
+   * decided it (for example occluded points): named by
+   * {@link checkInPlaceWritable} when a 2.x file can't take the update.
+   */
+  layoutReasons?: string[];
+  /** Format 3.0: the record metadata of `/instances` and `/frames`. */
+  metadata?: {
+    instances: Record<string, MetadataColumn>;
+    frames: Record<string, MetadataColumn>;
+  };
+  /**
+   * Format 3.0: `false` when the labels carry unknown columns of the pose
+   * tables whose rows no longer line up with the records (see
+   * column-carry.ts); the file then needs a full save, which drops them.
+   */
+  unknownColumnsAligned?: boolean;
+}
+
+/** Rows of `columns` (one per row) in the order of `spec`. */
+function columnsToRows(
+  spec: ReadonlyArray<[string, ColumnType]>,
+  columns: Record<string, number[]>,
+): { fields: string[]; rows: number[][] } {
+  const fields = spec.map(([name]) => name);
+  const n = (columns[fields[0]] ?? []).length;
+  const rows: number[][] = new Array(n);
+  for (let i = 0; i < n; i++) rows[i] = fields.map((f) => columns[f][i]);
+  return { fields, rows };
+}
+
+/** The format 3.0 {@link LabelTableUpdate} of `labels`. */
+function buildLabelTableUpdateV3(
+  labels: Labels,
+  opts?: { metadataJson?: string; unlabeledAs?: UnlabeledAs },
+): LabelTableUpdate {
+  if (labels.isLazy) labels.materialize();
+  enforceV3Layout(
+    framesLegacyLosses(
+      labels.labeledFrames,
+      labels._staticRois,
+      labels._rawLegacyPoints,
+    ),
+    opts?.unlabeledAs,
+  );
+  const pose = buildPoseColumnsV3(labels);
+  const allInstances = labels.labeledFrames.flatMap((f) => f.instances);
+  // Unknown pose columns stay where they are on disk, so the records must
+  // still be the ones they were read with.
+  const keys = poseCarryKeys(labels);
+  let aligned = true;
+  const carry = labels._carriedColumns;
+  for (const [table, k] of [
+    ["frames", keys.frames],
+    ["instances", keys.instances],
+    ["points", keys.points],
+    ["pred_points", keys.predPoints],
+  ] as const) {
+    const carried = carry?.tables.get(table);
+    if (!carried) continue;
+    const owners = carried.owners;
+    if (
+      !owners ||
+      owners.length !== k.length ||
+      !owners.every(
+        (o, i) => o.length === k[i].length && o.every((x, j) => x === k[i][j]),
+      )
+    ) {
+      aligned = false;
+    }
+  }
+  const update: LabelTableUpdate = {
+    frames: columnsToRows(V3_FRAME_COLUMNS, pose.frames),
+    instances: columnsToRows(V3_INSTANCE_COLUMNS, pose.instances),
+    points: columnsToRows(V3_POINT_COLUMNS, pose.points),
+    predPoints: columnsToRows(V3_PRED_POINT_COLUMNS, pose.predPoints),
+    layout: "v3",
+    metadata: {
+      instances: metadataColumnsOf(
+        allInstances,
+        "instances",
+        metadataKindHint(allInstances, "instances"),
+      ),
+      frames: metadataColumnsOf(
+        labels.labeledFrames,
+        "frames",
+        metadataKindHint(labels.labeledFrames, "frames"),
+      ),
+    },
+    unknownColumnsAligned: aligned,
+  };
+  if (opts?.metadataJson !== undefined) update.metadataJson = opts.metadataJson;
+  if (labels.sourceFormat) update.sourceFormat = labels.sourceFormat;
+  return update;
 }
 
 /**
@@ -3265,12 +6029,72 @@ export interface LabelTableUpdate {
  * with 0 rows) so an in-place save can also empty an existing `negative_frames`
  * table when the user removed all negative frames. Pass `opts.metadataJson`
  * (e.g. from {@link buildMetadataJson}) only when metadata changed.
+ *
+ * The layout follows `opts.slpVersion` (default `"auto"`, decided without a
+ * warning, see {@link resolveSlpVersion}): labels loaded from a format 3.0 file
+ * (without `format3: "edit"`) build a 3.0 update, patched into their file
+ * column by column. An update of lazy labels materializes them (in either
+ * layout: the update holds every row).
+ *
+ * @returns The update. Lazy labels are materialized first
+ *   (`labels.materialize()`), so they are eager afterwards.
+ * @throws {SlpViewOnlyError} For labels loaded with `format3: "view"`.
+ * @throws {Error} For unlabelled points with `unlabeledAs: "error"` (see
+ *   {@link UnlabeledAs}), in the 2.x layout.
  */
 export function buildLabelTableUpdate(
   labels: Labels,
-  opts?: { metadataJson?: string },
+  opts?: {
+    metadataJson?: string;
+    unlabeledAs?: UnlabeledAs;
+    slpVersion?: SlpVersion;
+  },
 ): LabelTableUpdate {
+  refuseViewOnly(labels);
+  // Every row goes into the update: lazy labels hold theirs in the store,
+  // so a 2.x update of unmaterialized labels would have none and empty the
+  // file's tables. Materializing costs what an eager update costs.
+  if (labels.isLazy) labels.materialize();
+  const layout = resolveSlpVersion(labels, checkSlpVersion(opts?.slpVersion), {
+    warn: false,
+  });
+  if (layout === "v3") {
+    const update = buildLabelTableUpdateV3(labels, opts);
+    // Why, when the labels' content decided it (not a remembered layout, a
+    // file loaded from 3.0 or the v3 defaults, which settle it first).
+    const facts = labelsLayoutFacts(labels);
+    if (
+      facts.remembered !== "v3" &&
+      !facts.keep &&
+      !facts.editChoice &&
+      !getV3Defaults()
+    ) {
+      const reasons = facts.reasons();
+      if (reasons.length > 0) update.layoutReasons = reasons;
+    }
+    return update;
+  }
+  enforceLegacyLayout(
+    framesLegacyLosses(
+      labels.labeledFrames,
+      labels._staticRois,
+      labels._rawLegacyPoints,
+    ),
+    opts?.unlabeledAs,
+  );
   const r = buildLabelTableRows(labels);
+  // The NaN tracking scores the readers read as 0 are patched back as NaN,
+  // for the instances read with one (by record, so an edit that replaces an
+  // instance does not give its NaN to another).
+  let row = 0;
+  for (const frame of labels.labeledFrames) {
+    for (const instance of frame.instances) {
+      if (instance.trackingScore === 0 && hadNanTrackingScore(instance)) {
+        r.instances[row][9] = Number.NaN;
+      }
+      row += 1;
+    }
+  }
   const update: LabelTableUpdate = {
     frames: { fields: FRAMES_FIELDS, rows: r.frames },
     instances: { fields: INSTANCES_FIELDS, rows: r.instances },
@@ -3279,6 +6103,7 @@ export function buildLabelTableUpdate(
     negativeFrames: { fields: NEGATIVE_FRAMES_FIELDS, rows: r.negativeFrames },
   };
   if (opts?.metadataJson !== undefined) update.metadataJson = opts.metadataJson;
+  if (labels.sourceFormat) update.sourceFormat = labels.sourceFormat;
   return update;
 }
 
@@ -3291,6 +6116,10 @@ export interface OnDiskMember {
   size?: number;
   /** Whether the integer member is signed (h5wasm reports float as unsigned). */
   signed?: boolean;
+  /** Rows of the column (`layout: "columns"` only). */
+  rows?: number;
+  /** For an enum member, its members' names and values. */
+  enumMembers?: Record<string, number>;
 }
 
 /** On-disk shape/layout of one label table, as seen by the writability gate. */
@@ -3299,12 +6128,23 @@ export interface OnDiskTable {
   rows: number;
   /** Column count (matrix width, or compound member count). */
   cols: number;
-  /** Storage layout: a 2-D numeric matrix, or a 1-D compound record dataset. */
-  layout: "flat" | "compound";
+  /**
+   * Storage layout: a 2-D numeric matrix, a 1-D compound record dataset, or
+   * (format 3.0) a group of 1-D columns.
+   */
+  layout: "flat" | "compound" | "columns";
   /** Whether the dataset is chunked (⇒ resizable on axis 0). */
   chunked?: boolean;
-  /** Compound members (only for `layout: "compound"`). */
+  /**
+   * Compound members (`layout: "compound"`), or the group's columns
+   * (`layout: "columns"`).
+   */
   members?: OnDiskMember[];
+  /**
+   * Format 3.0: the record metadata on disk, by key (the kind of its
+   * `values`, and whether it has a `present` column).
+   */
+  metadata?: Record<string, { kind: MetadataKind | null; present: boolean }>;
 }
 
 /** The on-disk state of the label tables the gate inspects. */
@@ -3330,6 +6170,7 @@ export interface DatasetMetaLike {
         type: number;
         size?: number;
         signed?: boolean;
+        enum_type?: { members?: Record<string, number> } | null;
       }>;
     };
   };
@@ -3359,6 +6200,9 @@ export function onDiskTableFromMeta(
         typeClass: m.type,
         size: m.size,
         signed: m.signed,
+        ...(m.enum_type?.members
+          ? { enumMembers: { ...m.enum_type.members } }
+          : {}),
       })),
     };
   }
@@ -3367,6 +6211,132 @@ export function onDiskTableFromMeta(
     cols: meta.shape[1] ?? 1,
     layout: "flat",
     chunked,
+  };
+}
+
+/**
+ * Describe a format 3.0 table (a group of 1-D columns) for the writability
+ * gate, from the `getDatasetMeta` result of each column (the worker's, or
+ * h5wasm's `{ shape, metadata }`) and, for `/instances` and `/frames`, of each
+ * metadata key's `values` (with its `kind` attribute, if any) and whether it
+ * has `present`.
+ */
+export function onDiskColumnTableFromMeta(
+  columns: Readonly<Record<string, DatasetMetaLike>>,
+  metadata?: Readonly<
+    Record<
+      string,
+      { values: DatasetMetaLike; kindAttr?: unknown; present: boolean }
+    >
+  >,
+): OnDiskTable {
+  const members: OnDiskMember[] = [];
+  let rows = 0;
+  for (const [name, meta] of Object.entries(columns)) {
+    const md = meta.metadata as
+      | {
+          type?: number;
+          size?: number;
+          signed?: boolean;
+          enum_type?: { members?: Record<string, number> } | null;
+        }
+      | undefined;
+    if (!Array.isArray(meta.shape) || meta.shape.length !== 1) continue;
+    rows = Math.max(rows, meta.shape[0] ?? 0);
+    members.push({
+      name,
+      typeClass: md?.type ?? -1,
+      size: md?.size,
+      signed: md?.signed,
+      rows: meta.shape[0] ?? 0,
+      ...(md?.enum_type?.members
+        ? { enumMembers: { ...md.enum_type.members } }
+        : {}),
+    });
+  }
+  const out: OnDiskTable = {
+    rows,
+    cols: members.length,
+    layout: "columns",
+    chunked: false,
+    members,
+  };
+  if (metadata) {
+    out.metadata = {};
+    for (const [key, m] of Object.entries(metadata)) {
+      const kind = metadataKindFromH5(
+        {
+          ...((m.values.metadata ?? {}) as object),
+          shape: m.values.shape ?? null,
+        } as Parameters<typeof metadataKindFromH5>[0],
+        m.kindAttr,
+      );
+      // Readers ignore members they cannot read, and so does the gate.
+      if (kind !== null) out.metadata[key] = { kind, present: m.present };
+    }
+  }
+  return out;
+}
+
+/**
+ * Describe the label tables of an open h5wasm file for the writability gate,
+ * in whichever layout each is stored (see {@link onDiskTableFromMeta} and
+ * {@link onDiskColumnTableFromMeta}).
+ */
+export function onDiskTablesFromFile(file: any): OnDiskTables {
+  const node = (path: string): any => {
+    try {
+      return file.get(path) ?? null;
+    } catch {
+      return null;
+    }
+  };
+  const describe = (name: string): OnDiskTable | undefined => {
+    const n = node(name);
+    if (!n) return undefined;
+    if (n.type !== "Group") {
+      return onDiskTableFromMeta({ shape: n.shape, metadata: n.metadata });
+    }
+    const columns: Record<string, DatasetMetaLike> = {};
+    for (const child of n.keys() as string[]) {
+      const ds = node(`${name}/${child}`);
+      if (ds && ds.type !== "Group") {
+        columns[child] = { shape: ds.shape, metadata: ds.metadata };
+      }
+    }
+    let metadata:
+      | Record<
+          string,
+          { values: DatasetMetaLike; kindAttr?: unknown; present: boolean }
+        >
+      | undefined;
+    if (name === "instances" || name === "frames") {
+      metadata = {};
+      for (const key of readMetadataKeysInPlace(file, name)) {
+        {
+          const values = node(`${name}/metadata/${key}/values`);
+          let kindAttr: unknown;
+          try {
+            kindAttr = values.attrs?.kind?.value;
+          } catch {
+            kindAttr = undefined;
+          }
+          metadata[key] = {
+            values: { shape: values.shape, metadata: values.metadata },
+            kindAttr,
+            present: !!node(`${name}/metadata/${key}/present`),
+          };
+        }
+      }
+    }
+    return onDiskColumnTableFromMeta(columns, metadata);
+  };
+  return {
+    frames: describe("frames"),
+    instances: describe("instances"),
+    points: describe("points"),
+    predPoints: describe("pred_points"),
+    negativeFrames: describe("negative_frames"),
   };
 }
 
@@ -3382,12 +6352,24 @@ export function onDiskTableFromMeta(
  * The video SET is covered SEMANTICALLY via `videos` (per-video signatures, see
  * {@link buildVideoSignatures}) rather than a byte-exact `videos_json` compare.
  *
+ * The category catalog (`/categories/name` and `meta_*`) is covered: an edit
+ * of `Labels.categories` refuses, so the caller re-saves the whole file.
+ * `expected` must come from {@link buildExpectedSidecars}; `onDisk` may give
+ * `categories` (build it with `buildExpectedSidecars` from the labels as
+ * loaded), and otherwise the catalog the labels were read with is used.
+ *
+ * The instances' identity and category links (`/identity/links`,
+ * `/categories/links`) are covered by `linksChanged` on the expected side: an
+ * instance whose category, identity or their scores differ from what was read
+ * or last marked saved to the source (see model/loaded-links.ts) refuses.
+ *
  * NOT covered here (the in-place path is only safe for edits that leave these
  * unchanged; the caller must guarantee it, and the app's post-write verify is the
- * final backstop): `identities_json`, `sessions_json`, and the annotation
- * datasets (rois/masks/bboxes/centroids/label_images) — their serializers are
- * complex and reproducing them risks spurious refusals. Extending the gate to
- * those is a follow-up.
+ * final backstop): `identities_json`, `sessions_json`, the links of detections
+ * other than instances, and the annotation datasets
+ * (rois/masks/bboxes/centroids/label_images) — their serializers are complex
+ * and reproducing them risks spurious refusals. Extending the gate to those is
+ * a follow-up.
  */
 export interface OnDiskSidecars {
   tracksJson: string[] | null;
@@ -3395,6 +6377,38 @@ export interface OnDiskSidecars {
   metadataJson: string | null;
   /** Per-video signatures (see {@link buildVideoSignatures}). */
   videos: string[] | null;
+  /**
+   * The category catalog (`Labels.categories`, names and metadata) as JSON,
+   * `null` when empty. Optional on the on-disk side: without it, the check
+   * uses the expected side's {@link loadedCategories}.
+   */
+  categories?: string | null;
+  /**
+   * Set by {@link buildExpectedSidecars} on the expected side: the catalog
+   * as the labels read it from their file (or as a full save marked as
+   * written to it recorded it, see {@link markSavedToSource}). Used when the
+   * on-disk side gives no `categories`.
+   */
+  loadedCategories?: string | null;
+  /**
+   * Set by {@link buildExpectedSidecars} on the expected side: whether an
+   * instance's identity or category link changed since it was read or last
+   * saved. An in-place save does not rewrite `/identity/links` or
+   * `/categories/links`, so the check refuses then.
+   */
+  linksChanged?: boolean;
+  /**
+   * Set by {@link buildExpectedSidecars} on the expected side: whether any
+   * instance has an identity or category link. Then a change of the number
+   * of `/instances` rows refuses too, since the links index rows.
+   */
+  hasInstanceLinks?: boolean;
+  /**
+   * Set by {@link buildExpectedSidecars} when the labels' source file was
+   * last written from lazy labels with links, whose links on disk are not
+   * known (see `markSavedToSource`): the check refuses.
+   */
+  linksUnknown?: boolean;
 }
 
 /**
@@ -3410,7 +6424,62 @@ export function buildExpectedSidecars(labels: Labels): OnDiskSidecars {
     suggestionsJson: buildSuggestionsJson(labels.suggestions, labels.videos),
     metadataJson: buildMetadataJson(labels),
     videos: buildVideoSignatures(labels.videos),
+    categories: categoryCatalogSignature(labels.categories),
+    ...(labels._loadedCategories !== undefined
+      ? { loadedCategories: labels._loadedCategories }
+      : {}),
+    ...(() => {
+      const links = instanceLinksChanged(labels);
+      return { linksChanged: links.changed, hasInstanceLinks: links.linked };
+    })(),
+    ...(labels._sourceLinksUnknown ? { linksUnknown: true } : {}),
   };
+}
+
+/**
+ * Whether any instance's identity or category link (with its score) differs
+ * from what was read or last saved (see model/loaded-links.ts). One pass over
+ * the instances a caller can have changed (lazy labels: those read).
+ */
+function instanceLinksChanged(labels: Labels): {
+  changed: boolean;
+  linked: boolean;
+} {
+  const store = labels._lazyDataStore;
+  let linked = !!(
+    labels._lazyFrameList &&
+    (store?._instanceIdentityLinks?.size || store?._instanceCategoryLinks?.size)
+  );
+  if (labels._lazyFrameList) {
+    for (const inst of editableInstances(labels)) {
+      if (inst.category || inst.identity) linked = true;
+      if (linksChanged(inst)) return { changed: true, linked: true };
+    }
+    // Rows of lazy labels can't be checked without reading every frame, so
+    // lazy labels with links count as changed: build the update first
+    // (`buildLabelTableUpdate` materializes them), then the sidecars.
+    return { changed: linked, linked };
+  }
+  // Eager labels: also whether a linked instance moved to another row (the
+  // links tables index rows), counting rows in the order the writers do.
+  const current: object[] = [];
+  for (const frame of labels.labeledFrames) {
+    for (const inst of frame.instances) {
+      if (inst.category || inst.identity) linked = true;
+      if (linksChanged(inst) || linkedRowMoved(inst, current.length)) {
+        return { changed: true, linked: true };
+      }
+      current.push(inst);
+    }
+  }
+  // And whether each row the file's links point at still holds the instance
+  // read there (a linked instance replaced or removed, even when the count
+  // is unchanged).
+  for (const [row, inst] of labels._linkedRows ?? []) {
+    if (current[row] !== inst) return { changed: true, linked: true };
+  }
+  if (labels._linkedRows?.size) linked = true;
+  return { changed: false, linked };
 }
 
 /** Element-wise string-array equality (null treated as empty). */
@@ -3465,6 +6534,156 @@ export function checkInPlaceWritable(
   onDisk: OnDiskTables,
   sidecars: { onDisk: OnDiskSidecars; expected: OnDiskSidecars },
 ): InPlaceWritable {
+  refuseViewOnly(update);
+  const tables = checkTablesWritable(update, onDisk);
+  if (!tables.ok) return tables;
+  if (
+    sidecars.expected.hasInstanceLinks &&
+    onDisk.instances &&
+    update.instances.rows.length !== onDisk.instances.rows
+  ) {
+    return {
+      ok: false,
+      reason:
+        "instances were added or removed while some carry a category or identity; /categories/links and /identity/links index instance rows, which an in-place save cannot update — re-save the whole file instead",
+    };
+  }
+  return checkSidecarsUnchanged(update, sidecars);
+}
+
+/**
+ * Whether an enum is h5py's bool: a one-byte enum whose only members are
+ * `FALSE = 0` and `TRUE = 1`.
+ */
+function isH5pyBool(
+  size: number | undefined,
+  members: Record<string, unknown> | null | undefined,
+): boolean {
+  const names = Object.keys(members ?? {}).sort();
+  return (
+    (size ?? 1) === 1 &&
+    names.length === 2 &&
+    names[0] === "FALSE" &&
+    names[1] === "TRUE" &&
+    Number(members?.FALSE) === 0 &&
+    Number(members?.TRUE) === 1
+  );
+}
+
+/** Whether an integer, float or h5py bool column can be patched. */
+function writableNumeric(member: OnDiskMember): boolean {
+  if (member.typeClass === 0 || member.typeClass === H5T_FLOAT_CLASS) {
+    return true;
+  }
+  // h5py's bool is written as 0/1 with the dataset's own type, which h5wasm
+  // can do (see writeWithFileType). Other enums are refused: a value written
+  // through their base integer might name no member.
+  return (
+    member.typeClass === H5T_ENUM_CLASS &&
+    isH5pyBool(member.size, member.enumMembers)
+  );
+}
+
+/** The table checks of {@link checkInPlaceWritable}. */
+function checkTablesWritable(
+  update: LabelTableUpdate,
+  onDisk: OnDiskTables,
+): InPlaceWritable {
+  const pose: Array<[string, LabelTable, OnDiskTable | undefined]> = [
+    ["frames", update.frames, onDisk.frames],
+    ["instances", update.instances, onDisk.instances],
+    ["points", update.points, onDisk.points],
+    ["pred_points", update.predPoints, onDisk.predPoints],
+  ];
+  if (update.layout === "v3") {
+    if (update.unknownColumnsAligned === false) {
+      return {
+        ok: false,
+        reason:
+          "the records changed since loading, so the unknown columns kept from the file no longer line up — re-save the whole file instead",
+      };
+    }
+    for (const [name, table, od] of pose) {
+      if (!od || od.layout !== "columns") {
+        return {
+          ok: false,
+          reason:
+            `table "${name}" is ${od ? "in the SLP 2.x layout" : "absent"} on disk but the update is in format 3.0` +
+            (update.layoutReasons?.length
+              ? ` (the labels hold what only format 3.0 stores: ${update.layoutReasons.join("; ")})`
+              : "") +
+            " — re-save the whole file instead",
+        };
+      }
+      if (table.rows.length !== od.rows) {
+        return {
+          ok: false,
+          reason: `table "${name}" row count changed (${od.rows} → ${table.rows.length}); format 3.0 columns are patched value by value only — re-save the whole file instead`,
+        };
+      }
+      for (const field of table.fields) {
+        const member = od.members?.find((m) => m.name === field);
+        if (!member) {
+          return {
+            ok: false,
+            reason: `table "${name}" has no column "${field}" on disk — re-save the whole file instead`,
+          };
+        }
+        if (!writableNumeric(member) || (member.rows ?? od.rows) !== od.rows) {
+          return {
+            ok: false,
+            reason: `column "${name}/${field}" cannot be patched in place (HDF5 type class ${member.typeClass}) — re-save the whole file instead`,
+          };
+        }
+      }
+    }
+    for (const [name, od] of [
+      ["instances", onDisk.instances],
+      ["frames", onDisk.frames],
+    ] as const) {
+      const want = update.metadata?.[name] ?? {};
+      const have = od?.metadata ?? {};
+      const wantKeys = Object.keys(want).sort();
+      const haveKeys = Object.keys(have).sort();
+      if (wantKeys.join("\0") !== haveKeys.join("\0")) {
+        return {
+          ok: false,
+          reason: `the metadata keys of "${name}" changed — re-save the whole file instead`,
+        };
+      }
+      for (const key of wantKeys) {
+        if (
+          want[key].kind !== have[key].kind ||
+          (want[key].present !== null) !== have[key].present
+        ) {
+          return {
+            ok: false,
+            reason: `the metadata "${name}/${key}" changed kind or which records hold it — re-save the whole file instead`,
+          };
+        }
+      }
+    }
+    return { ok: true };
+  }
+  if (
+    update.sourceFormat?.formatId !== undefined &&
+    update.sourceFormat.formatId >= 3
+  ) {
+    // Labels loaded from a 3.0 file to be saved in the 2.x layout.
+    return {
+      ok: false,
+      reason:
+        "the labels were loaded from a file in SLP format 3.0 and the update is in the 2.x layout, which an in-place save cannot write into that file — re-save the whole file instead",
+    };
+  }
+  for (const [name, , od] of pose) {
+    if (od?.layout === "columns") {
+      return {
+        ok: false,
+        reason: `table "${name}" is in SLP format 3.0 on disk but the update is in the 2.x layout — re-save the whole file instead`,
+      };
+    }
+  }
   const checks: Array<
     [string, LabelTable | undefined, OnDiskTable | undefined]
   > = [
@@ -3477,11 +6696,11 @@ export function checkInPlaceWritable(
   for (const [name, table, od] of checks) {
     if (!od) continue; // absent on disk → writer creates it (resizable)
     if (od.layout === "compound" && od.members) {
-      const enumMember = od.members.find((m) => m.typeClass === H5T_ENUM_CLASS);
-      if (enumMember) {
+      const bad = od.members.find((m) => !writableNumeric(m));
+      if (bad) {
         return {
           ok: false,
-          reason: `table "${name}" member "${enumMember.name}" is an HDF5 enum/bool (typeClass ${H5T_ENUM_CLASS}); h5wasm cannot write it — re-save the whole file instead`,
+          reason: `table "${name}" member "${bad.name}" (HDF5 type class ${bad.typeClass}) cannot be written in place — re-save the whole file instead`,
         };
       }
     }
@@ -3492,7 +6711,14 @@ export function checkInPlaceWritable(
       };
     }
   }
+  return { ok: true };
+}
 
+/** The confinement checks of {@link checkInPlaceWritable}. */
+function checkSidecarsUnchanged(
+  update: LabelTableUpdate,
+  sidecars: { onDisk: OnDiskSidecars; expected: OnDiskSidecars },
+): InPlaceWritable {
   // Confinement: the label tables index into tracks_json / suggestions_json /
   // metadata, which the in-place writer does NOT rewrite (except the /metadata
   // attr, and only when update.metadataJson is set). If any changed, an in-place
@@ -3516,6 +6742,40 @@ export function checkInPlaceWritable(
       ok: false,
       reason:
         "the suggestions changed; an in-place save cannot update suggestions_json — re-save the whole file instead",
+    };
+  }
+  if (sidecars.expected.linksUnknown) {
+    return {
+      ok: false,
+      reason:
+        "the file was last saved from lazy labels with category or identity links, which a lazy save copies from the file read rather than from the frames edited; read the file again, or save it in full from materialized labels — re-save the whole file instead",
+    };
+  }
+  if (sidecars.expected.linksChanged) {
+    return {
+      ok: false,
+      reason:
+        "an instance's category or identity changed; an in-place save cannot update /categories/links or /identity/links — re-save the whole file instead",
+    };
+  }
+  // The catalog: compared with the on-disk side's when it gives one, else
+  // with the catalog the labels were read with. Labels not read from a file
+  // with a catalog of their own refuse, since the file's is unknown.
+  const current = sidecars.expected.categories;
+  const onDiskCategories =
+    sidecars.onDisk.categories !== undefined
+      ? sidecars.onDisk.categories
+      : sidecars.expected.loadedCategories;
+  if (
+    current !== undefined &&
+    (onDiskCategories === undefined
+      ? current !== null
+      : onDiskCategories !== current)
+  ) {
+    return {
+      ok: false,
+      reason:
+        "the category catalog changed; an in-place save cannot update /categories — re-save the whole file instead",
     };
   }
   if (!sameStringArray(sidecars.onDisk.videos, sidecars.expected.videos)) {
@@ -3552,8 +6812,11 @@ function memberColumnTypedArray(
 ): ArrayBufferView {
   const size = member.size ?? 8;
   if (member.type === H5T_ENUM_CLASS) {
-    throw new Error(
-      `cannot write enum/bool compound member "${member.name}" in place`,
+    // h5py's bool (the only enum written, see writeWithFileType): 0 or 1.
+    const flags = values.map((v) => (v ? 1 : 0));
+    return memberColumnTypedArray(
+      { name: member.name, type: 0, size, signed: member.signed },
+      flags,
     );
   }
   if (member.type === H5T_FLOAT_CLASS) {
@@ -3569,6 +6832,137 @@ function memberColumnTypedArray(
   if (size === 1) return (signed ? Int8Array : Uint8Array).from(values);
   if (size === 2) return (signed ? Int16Array : Uint16Array).from(values);
   return (signed ? Int32Array : Uint32Array).from(values);
+}
+
+/**
+ * Run `write` (an h5wasm `write_slice`) on a dataset whose type holds an HDF5
+ * enum (h5py's bool), which h5wasm's high-level writer refuses: for the
+ * write, the dataset's cached description names each enum as its base
+ * integer, so h5wasm packs the values at the members' offsets, and the bytes
+ * go to the file with the dataset's own type (h5wasm writes with the file
+ * type), so they are stored as the enum values they are. Datasets without an
+ * enum are written as they are.
+ */
+function writeWithFileType(ds: any, write: () => void): void {
+  const md = ds.metadata;
+  const asInt = (m: any) =>
+    m.type === H5T_ENUM_CLASS
+      ? {
+          ...m,
+          type: 0,
+          signed: m.signed !== false,
+          enum_type: undefined,
+        }
+      : m;
+  const members = md?.compound_type?.members as any[] | undefined;
+  const enums = members
+    ? members.filter((m) => m.type === H5T_ENUM_CLASS)
+    : md?.type === H5T_ENUM_CLASS
+      ? [md]
+      : [];
+  if (enums.length === 0) {
+    write();
+    return;
+  }
+  // Backstop for a caller that skipped the gate: only h5py's bool.
+  for (const m of enums) {
+    if (!isH5pyBool(m.size, m.enum_type?.members)) {
+      throw new Error(
+        `in-place save: "${ds.path}" holds an enum other than a boolean, which this writer does not write — re-save the whole file instead`,
+      );
+    }
+  }
+  ds._metadata = members
+    ? {
+        ...md,
+        compound_type: { ...md.compound_type, members: members.map(asInt) },
+      }
+    : asInt(md);
+  try {
+    write();
+  } finally {
+    delete ds._metadata;
+  }
+}
+
+/** Rows per slice when an in-place write reads a table back. */
+const VERIFY_CHUNK_ROWS = 65536;
+
+/**
+ * Read rows `[0, n)` of a dataset in bounded slices, calling `visit` with each
+ * slice (an array of records for a compound dataset, a typed array for a 1-D
+ * one) and its first row.
+ */
+function forEachSlice(
+  ds: any,
+  n: number,
+  visit: (rows: ArrayLike<unknown>, start: number) => void,
+): void {
+  for (let start = 0; start < n; start += VERIFY_CHUNK_ROWS) {
+    const end = Math.min(n, start + VERIFY_CHUNK_ROWS);
+    visit(ds.slice([[start, end]]) as ArrayLike<unknown>, start);
+  }
+}
+
+/**
+ * After an enum write, read the dataset back, a bounded slice at a time, and
+ * check each enum member holds what was written (0/1 for a flag), so a wrong
+ * write is never left unnoticed.
+ *
+ * @throws {Error} If a value differs.
+ */
+function verifyEnumMembers(
+  ds: any,
+  diskName: string,
+  members: Array<{ name: string; type: number }>,
+  table: LabelTable,
+  rowCount: number,
+): void {
+  const checks = members
+    .map((m, mi) => [mi, table.fields.indexOf(m.name), m] as const)
+    .filter(([, , m]) => m.type === H5T_ENUM_CLASS);
+  if (checks.length === 0) return;
+  forEachSlice(ds, rowCount, (rows, start) => {
+    for (let k = 0; k < rows.length; k++) {
+      const row = rows[k] as ArrayLike<unknown>;
+      for (const [mi, ci, m] of checks) {
+        const got = Number(row?.[mi]);
+        const want = table.rows[start + k][ci] ? 1 : 0;
+        if (got !== want) {
+          throw new Error(
+            `in-place write of "${diskName}" member "${m.name}" did not take effect (row ${start + k}: wrote ${want}, read ${got}) — re-save the whole file instead`,
+          );
+        }
+      }
+    }
+  });
+}
+
+/**
+ * Write one 1-D numeric dataset (format 3.0 column) in place with `values`,
+ * in the dataset's own type (an enum as its base integer, see
+ * {@link writeWithFileType}).
+ */
+function writeColumnInPlace(ds: any, values: ArrayLike<number>): void {
+  const md = ds.metadata;
+  const n = values.length;
+  if (n === 0) return;
+  const data = memberColumnTypedArray(
+    { name: ds.path, type: md.type, size: md.size, signed: md.signed },
+    Array.from(values, Number),
+  );
+  writeWithFileType(ds, () => ds.write_slice([[0, n]], data));
+  if (md.type === H5T_ENUM_CLASS) {
+    forEachSlice(ds, n, (rows, start) => {
+      for (let k = 0; k < rows.length; k++) {
+        if (Number(rows[k]) !== (values[start + k] ? 1 : 0)) {
+          throw new Error(
+            `in-place write of "${ds.path}" did not take effect (row ${start + k}) — re-save the whole file instead`,
+          );
+        }
+      }
+    });
+  }
 }
 
 /**
@@ -3635,7 +7029,8 @@ function writeOneTableInPlace(
       const colVals = table.rows.map((row) => row[ci]);
       columns.set(m.name, memberColumnTypedArray(m, colVals));
     }
-    ds.write_slice([[0, rowCount]], columns);
+    writeWithFileType(ds, () => ds.write_slice([[0, rowCount]], columns));
+    verifyEnumMembers(ds, diskName, members!, table, rowCount);
   } else {
     const flat = new Float64Array(rowCount * colCount);
     for (let i = 0; i < rowCount; i++) {
@@ -3670,12 +7065,33 @@ function writeOneTableInPlace(
  * dataset) — a resize that can't happen THROWS here rather than writing ghost
  * rows, so the caller falls back to a full re-save.
  *
+ * IF THIS THROWS, THE FILE MAY BE PARTLY WRITTEN: checks run before the first
+ * write catch what they can, but a failure after it (an I/O error, the
+ * read-back check of HDF5 booleans, a resize the gate did not see) leaves
+ * some tables patched. The caller must then do a full save to the same
+ * target.
+ *
  * Does NOT flush or close the file — the caller owns the file lifecycle.
  */
 export function writeLabelTablesInPlace(
   file: any,
   update: LabelTableUpdate,
 ): void {
+  refuseViewOnly(update);
+  if (update.layout === "v3") {
+    writeLabelColumnsInPlace(file, update);
+    writeMetadataJsonInPlace(file, update.metadataJson);
+    return;
+  }
+  // A 3.0 file stores its pose tables as groups of columns; patching them as
+  // 2.x tables would corrupt it. Refuse before touching anything.
+  for (const name of ["frames", "instances", "points", "pred_points"]) {
+    if (file.get(name)?.type === "Group") {
+      throw new Error(
+        `in-place save: "${name}" is in the SLP format 3.0 layout, which this version cannot patch — re-save the whole file instead`,
+      );
+    }
+  }
   // The `dtype` here is only consulted when a table is ABSENT on disk and gets
   // created fresh as a flat matrix (writeOneTableInPlace → createMatrixDataset);
   // for an existing dataset the on-disk layout/dtype wins and this arg is ignored.
@@ -3690,8 +7106,127 @@ export function writeLabelTablesInPlace(
   if (update.negativeFrames) {
     writeOneTableInPlace(file, "negative_frames", update.negativeFrames, "<i8");
   }
+  writeMetadataJsonInPlace(file, update.metadataJson);
+}
 
-  if (update.metadataJson !== undefined) {
+/**
+ * Patch the format 3.0 pose tables of an open file column by column from a
+ * 3.0 update (values only: every column keeps its length), and the values of
+ * their record metadata. Everything is checked before anything is written: a
+ * missing column, a changed length, changed metadata keys, or a changed
+ * string metadata value (h5wasm cannot rewrite variable-length strings)
+ * throws, so the caller re-saves the whole file.
+ */
+function writeLabelColumnsInPlace(file: any, update: LabelTableUpdate): void {
+  const node = (path: string): any => {
+    try {
+      return file.get(path) ?? null;
+    } catch {
+      return null;
+    }
+  };
+  const fail = (why: string): never => {
+    throw new Error(`in-place save: ${why} — re-save the whole file instead`);
+  };
+  const writes: Array<[any, ArrayLike<number>]> = [];
+  for (const [name, table] of [
+    ["frames", update.frames],
+    ["instances", update.instances],
+    ["points", update.points],
+    ["pred_points", update.predPoints],
+  ] as const) {
+    if (node(name)?.type !== "Group") {
+      fail(`"${name}" is not in the SLP format 3.0 layout`);
+    }
+    table.fields.forEach((field, j) => {
+      const ds = node(`${name}/${field}`);
+      if (!ds || ds.type === "Group") fail(`"${name}/${field}" is missing`);
+      if (ds.shape?.length !== 1 || ds.shape[0] !== table.rows.length) {
+        fail(`"${name}/${field}" changed length`);
+      }
+      writes.push([ds, table.rows.map((row) => row[j])]);
+    });
+  }
+  for (const name of ["instances", "frames"] as const) {
+    const columns = update.metadata?.[name] ?? {};
+    const onDisk = readMetadataKeysInPlace(file, name);
+    if (
+      [...onDisk].sort().join("\0") !== Object.keys(columns).sort().join("\0")
+    ) {
+      fail(`the metadata keys of "${name}" changed`);
+    }
+    for (const [key, column] of Object.entries(columns)) {
+      const values = node(`${name}/metadata/${key}/values`);
+      const present = node(`${name}/metadata/${key}/present`);
+      if (!values || values.shape?.[0] !== column.values.length) {
+        fail(`"${name}/metadata/${key}" changed length`);
+      }
+      if (!!present !== (column.present !== null)) {
+        fail(`which records hold "${name}/metadata/${key}" changed`);
+      }
+      if (column.kind === "str") {
+        const stored = Array.from(values.value as ArrayLike<unknown>, (v) =>
+          v instanceof Uint8Array ? new TextDecoder().decode(v) : String(v),
+        );
+        const same = stored.every(
+          (v, i) => column.present?.[i] === 0 || v === String(column.values[i]),
+        );
+        if (!same) fail(`a string value of "${name}/metadata/${key}" changed`);
+      } else {
+        writes.push([
+          values,
+          Array.from(column.values, (v) =>
+            column.kind === "bool" ? (v ? 1 : 0) : Number(v),
+          ),
+        ]);
+      }
+      if (present && column.present) {
+        writes.push([present, Array.from(column.present, Number)]);
+      }
+    }
+  }
+  for (const [ds, values] of writes) writeColumnInPlace(ds, values);
+}
+
+/**
+ * The metadata keys of a 3.0 table that readers read: groups under
+ * `<table>/metadata` with a 1-D `values` dataset of a supported kind.
+ */
+function readMetadataKeysInPlace(file: any, table: string): string[] {
+  const get = (path: string): any => {
+    try {
+      return file.get(path) ?? null;
+    } catch {
+      return null;
+    }
+  };
+  const md = get(`${table}/metadata`);
+  if (!md || md.type !== "Group") return [];
+  const keys: string[] = [];
+  for (const key of md.keys() as string[]) {
+    const group = get(`${table}/metadata/${key}`);
+    if (!group || group.type !== "Group") continue;
+    if (!(group.keys() as string[]).includes("values")) continue;
+    const values = get(`${table}/metadata/${key}/values`);
+    if (!values || values.type === "Group") continue;
+    let kindAttr: unknown;
+    try {
+      kindAttr = values.attrs?.kind?.value;
+    } catch {
+      kindAttr = undefined;
+    }
+    const kind = metadataKindFromH5(
+      { ...(values.metadata ?? {}), shape: values.shape },
+      kindAttr,
+    );
+    if (kind !== null) keys.push(key);
+  }
+  return keys;
+}
+
+/** Replace the `/metadata` `json` attribute, when the update carries it. */
+function writeMetadataJsonInPlace(file: any, metadataJson?: string): void {
+  if (metadataJson !== undefined) {
     const metadataGroup = file.get("metadata");
     if (metadataGroup) {
       // The json attr is a fixed-length S-string; a new value of a different
@@ -3703,7 +7238,7 @@ export function writeLabelTablesInPlace(
       } catch {
         // no existing attr — fine
       }
-      setStringAttr(metadataGroup, "json", update.metadataJson);
+      setStringAttr(metadataGroup, "json", metadataJson);
     }
   }
 }
@@ -3714,15 +7249,35 @@ export function writeLabelTablesInPlace(
  * regardless of `embedMode`; only a NEW embed of a continuous video takes the
  * legacy getFrame+encode path — and only when a real embed mode was requested.
  * (`embedMode === "source"` never reaches here — the caller externalizes.)
+ * A new embed is stored in `imageFormat` when one is given (checked by
+ * `checkEmbedImageFormat`), else as it always was.
  */
 async function planEmbedding(
   labels: Labels,
   embedMode: EmbedOption,
   onProgress?: SlpWriteOptions["onProgress"],
   embedAllVideos = true,
-  { readFrames = true }: { readFrames?: boolean } = {},
+  {
+    readFrames = true,
+    imageFormat = null,
+    imageQuality = null,
+  }: {
+    readFrames?: boolean;
+    imageFormat?: EmbedImageFormat | null;
+    imageQuality?: number | null;
+  } = {},
 ): Promise<EmbedPlan> {
   const plan: EmbedPlan = new Map();
+  // With an explicit format, each new embed's encoder settings; a grayscale
+  // video (one recorded channel) stores one-channel images, as Python.
+  const encodingFor = (video: Video): EmbedEncoding | undefined =>
+    imageFormat
+      ? {
+          format: imageFormat,
+          quality: imageQuality,
+          gray: embeddedVideoAttrs(video)?.channels === 1,
+        }
+      : undefined;
   const isRealMode = embedMode !== false && embedMode !== "source";
   if (Array.isArray(embedMode)) {
     for (const [video] of embedMode) {
@@ -3739,14 +7294,49 @@ async function planEmbedding(
       ? selectEmbedFrames(labels, vi, embedMode)
       : [],
   );
+  // An already-embedded video whose stored images aren't in the chosen format
+  // is converted (its FULL stored set, as the raw copy), as Python converts
+  // every embedded video to an explicit `image_format`. Without one, or in the
+  // same format, it is raw-copied as always.
+  const toConvert = new Map<number, number[]>();
+  if (imageFormat) {
+    for (let vi = 0; vi < labels.videos.length; vi++) {
+      const video = labels.videos[vi];
+      if (!isRawCopyable(video)) continue;
+      await video.backend!.ensureLoaded?.();
+      if (needsConversion(video, encodingFor(video)!)) {
+        toConvert.set(vi, video.embeddedFrameIndices ?? []);
+      }
+    }
+  }
   const progress = {
     done: 0,
-    total: toEncode.reduce((n, frames) => n + frames.length, 0),
+    total:
+      toEncode.reduce((n, frames) => n + frames.length, 0) +
+      (readFrames
+        ? [...toConvert.values()].reduce((n, f) => n + f.length, 0)
+        : 0),
     report: onProgress,
   };
   for (let vi = 0; vi < labels.videos.length; vi++) {
     const video = labels.videos[vi];
-    if (isRawCopyable(video)) {
+    const converted = toConvert.get(vi);
+    if (converted) {
+      if (converted.length === 0) continue;
+      const encoding = encodingFor(video)!;
+      plan.set(vi, {
+        kind: "encode",
+        videoIndex: vi,
+        video,
+        frameNumbers: converted,
+        format: encoding.format,
+        channelOrder: "RGB",
+        encoding,
+        frameData: readFrames
+          ? await convertEmbeddedFrames(video, converted, encoding, progress)
+          : undefined,
+      });
+    } else if (isRawCopyable(video)) {
       // Preserve the FULL stored set regardless of embedMode (semantics A).
       await video.backend!.ensureLoaded?.();
       const frameNumbers = video.embeddedFrameIndices ?? [];
@@ -3774,8 +7364,9 @@ async function planEmbedding(
         videoIndex: vi,
         video,
         frameNumbers,
-        format: "png",
+        format: imageFormat ?? "png",
         channelOrder: "RGB",
+        encoding: encodingFor(video),
       });
     } else if (isRealMode && video.backend) {
       // New-embed of a continuous video: legacy getFrame+encode path. Frames a
@@ -3784,11 +7375,14 @@ async function planEmbedding(
       // happens the stored `format` MUST be "png" (the encoded bytes ARE PNG),
       // overriding any codec-ish `backendMetadata.format`, or the reader would
       // mis-decode. Their channel order is RGB (decoded pixels, or copied image
-      // bytes), which is what Python records for both.
+      // bytes), which is what Python records for both. An explicit format
+      // stores every frame in it.
+      const encoding = encodingFor(video);
       const { frameData, encodedFormat } = await collectEncodedFrames(
         video,
         toEncode[vi],
         progress,
+        encoding,
       );
       if (frameData.size === 0) continue;
       const frameNumbers = [...frameData.keys()].sort((a, b) => a - b);
@@ -3798,8 +7392,12 @@ async function planEmbedding(
         video,
         frameNumbers,
         format:
-          encodedFormat ?? (video.backendMetadata?.format as string) ?? "png",
+          encoding?.format ??
+          encodedFormat ??
+          (video.backendMetadata?.format as string) ??
+          "png",
         channelOrder: "RGB",
+        encoding,
         frameData,
       });
     }
@@ -3817,8 +7415,9 @@ async function planEmbedding(
         videoIndex: vi,
         video,
         frameNumbers: [],
-        format: "png",
+        format: imageFormat ?? "png",
         channelOrder: "RGB",
+        encoding: encodingFor(video),
         frameData: new Map(),
       });
     });
@@ -3894,19 +7493,36 @@ export type SerializableEmbedEntry = {
 };
 
 /**
- * Serializable projection of one NEW-embed ("encode") {@link EmbedPlanEntry}:
- * a continuous video (e.g. an mp4) whose frames are read on the main thread
- * and PNG-encoded + appended by the streaming writer's worker (see
- * {@link appendEncodedVideos}). Only returned when
- * {@link buildSerializableEmbedPlan} is called with `allowEncode`.
+ * Serializable projection of one "encode" {@link EmbedPlanEntry}: a video
+ * whose frames are read on the main thread and encoded + appended by the
+ * streaming writer's worker (see {@link appendEncodedVideos}). That is a new
+ * embed of a continuous video (e.g. an mp4), or, with `imageFormat`, an
+ * already-embedded video converted to that format (its stored images are
+ * read as stored). Only returned when {@link buildSerializableEmbedPlan} is
+ * called with `allowEncode`.
  */
 export type SerializableEncodeEntry = {
   /** This video's position in `labels.videos` (and its `video{i}` group). */
   videoIndex: number;
   /** Source frame numbers to embed, sorted. Empty for an empty embedded video. */
   frameNumbers: number[];
-  /** Always "png": every frame is stored as a PNG. */
+  /**
+   * Stored image format of every frame: `"png"`, or the `imageFormat` the
+   * plan was built with (`"png"` / `"jpg"`).
+   */
   format: string;
+  /**
+   * True when the format was chosen with `imageFormat`: frames already
+   * encoded in it are stored verbatim, the rest are encoded in it, and a
+   * grayscale video's frames keep one channel (see `encodeFrameAs`).
+   * Absent or false: every frame is a PNG, as before the option existed.
+   */
+  formatChosen?: boolean;
+  /**
+   * JPEG quality / PNG compression level for encoded frames (`imageQuality`),
+   * or null/absent for the encoder default.
+   */
+  quality?: number | null;
   /** Channel order recorded for the stored images, e.g. "RGB". */
   channelOrder: string;
   /** Plain-object `source_video` lineage, or `null` (see the raw entry). */
@@ -3947,18 +7563,22 @@ export type SerializableEmbedPlan = {
  * raw entry down to plain data a worker can act on without the live `Labels`/
  * `Video`/backend objects.
  *
- * By default, throws if `planEmbedding` selected a `kind: "encode"` (new-embed
- * of a continuous video) entry for any video. With `allowEncode`, those are
- * returned as `encodeEntries` instead (planned without reading any frame), for
- * `appendEncodedVideos` (stream-embed.ts) to read, encode and append.
+ * By default, throws if `planEmbedding` selected a `kind: "encode"` entry for
+ * any video: a new embed of a continuous video, or, with an `imageFormat`, an
+ * already-embedded video stored in another format, which is converted. So a
+ * raw-copy re-save that passes `imageFormat` needs `allowEncode` whenever a
+ * video converts. With `allowEncode`, those are returned as `encodeEntries`
+ * instead (planned without reading any frame), for `appendEncodedVideos`
+ * (stream-embed.ts) to read, encode and append.
  *
  * @param labels Labels to save (already-open embedded video backends).
  * @param embedMode Same `embed` option as `saveSlpToBytes`/`planEmbedding`.
  * @param sourcePath On-disk path of the SOURCE pkg.slp; the worker opens it
  *   via its own read bridge to copy the embedded groups from. Unused when
  *   there are no raw entries.
- * @throws Error if any selected video would use the new-embed ("encode")
- *   path without `allowEncode`, or a raw-copyable video's backend exposes no
+ * @throws Error if any selected video would use the "encode" path (a new
+ *   embed, or a conversion to `imageFormat`) without `allowEncode`, or a
+ *   raw-copyable video's backend exposes no
  *   `dataset` to locate its source embedded group by.
  */
 export async function buildSerializableEmbedPlan(
@@ -3967,22 +7587,41 @@ export async function buildSerializableEmbedPlan(
   sourcePath: string,
   options: {
     /**
-     * Also plan new embeds of continuous videos (`encodeEntries`) instead of
-     * throwing, without reading their frames. Use with the same `embed` and
-     * `embedAllVideos` as the structure write, so the two agree.
+     * Also plan new embeds of continuous videos, and conversions of
+     * already-embedded videos to `imageFormat` (`encodeEntries`), instead of
+     * throwing, without reading their frames. Use with the same `embed`,
+     * `embedAllVideos` and image options as the structure write, so the two
+     * agree.
      */
     allowEncode?: boolean;
     /** As {@link SlpWriteOptions.embedAllVideos}; only with `allowEncode`. */
     embedAllVideos?: boolean;
+    /**
+     * As {@link SlpWriteOptions.imageFormat}: the format `encodeEntries` are
+     * stored in. An already-embedded video stored in another format becomes
+     * an encode entry (a conversion), which needs `allowEncode`. Use the same
+     * as the structure write.
+     */
+    imageFormat?: SlpWriteOptions["imageFormat"];
+    /** As {@link SlpWriteOptions.imageQuality}. */
+    imageQuality?: number | null;
   } = {},
 ): Promise<SerializableEmbedPlan> {
+  const imageFormat = checkEmbedImageFormat(
+    options.imageFormat,
+    options.imageQuality,
+  );
   // Raw-copy only (the default): no empty embedded videos on this path.
   const plan = await planEmbedding(
     labels,
     embedMode,
     undefined,
     options.allowEncode ? (options.embedAllVideos ?? true) : false,
-    { readFrames: false },
+    {
+      readFrames: false,
+      imageFormat,
+      imageQuality: embedQuality(options.imageQuality),
+    },
   );
   const entries: SerializableEmbedEntry[] = [];
   const encodeEntries: SerializableEncodeEntry[] = [];
@@ -3993,6 +7632,10 @@ export async function buildSerializableEmbedPlan(
         videoIndex: entry.videoIndex,
         frameNumbers: [...entry.frameNumbers],
         format: entry.format,
+        // Only with a chosen format, so a plan without one is as before.
+        ...(entry.encoding
+          ? { formatChosen: true, quality: entry.encoding.quality }
+          : {}),
         channelOrder: entry.channelOrder,
         sourceVideoJson: sourceVideoDict(video),
         videoAttrs: embeddedVideoAttrs(video),
@@ -4001,11 +7644,14 @@ export async function buildSerializableEmbedPlan(
     }
     if (entry.kind !== "raw") {
       throw new Error(
-        `buildSerializableEmbedPlan: video${entry.videoIndex} would use the ` +
-          `new-embed ("encode") path, which the streaming writer's worker ` +
-          "half does not support - this path is re-save/raw-copy of an " +
-          "already-embedded pkg.slp ONLY (new-embed of a continuous video is " +
-          "a deferred follow-up).",
+        entry.video.hasEmbeddedImages
+          ? `buildSerializableEmbedPlan: converting embedded video${entry.videoIndex} ` +
+              `to imageFormat "${entry.format}" uses the "encode" path; pass ` +
+              "allowEncode and write its encodeEntries with appendEncodedVideos."
+          : `buildSerializableEmbedPlan: video${entry.videoIndex} would use the ` +
+              `new-embed ("encode") path; pass allowEncode and write its ` +
+              "encodeEntries with appendEncodedVideos (without it, the plan is " +
+              "raw-copy only, for already-embedded videos).",
       );
     }
     const sourceDataset =
@@ -4089,12 +7735,83 @@ function selectEmbedFrames(
 /** Read attempts per frame before giving up — a decoder may drop a read. */
 const EMBED_READ_ATTEMPTS = 3;
 
+/** Channels of the images an embedded video stores (its innermost backend). */
+function storedChannels(video: Video): number | undefined {
+  let backend = video.backend;
+  while (
+    backend instanceof GrayscaleVideoBackend ||
+    backend instanceof CropVideoBackend
+  ) {
+    backend = backend.inner;
+  }
+  return backend?.shape?.[3];
+}
+
+/**
+ * True when an already-embedded video can't be raw-copied under a chosen
+ * format: its images are stored in another format, or it is grayscale and
+ * stores multi-channel images (Python's `can_use_fast_path`).
+ */
+function needsConversion(video: Video, encoding: EmbedEncoding): boolean {
+  const stored = (video.backend?.embeddedFormat ?? "png").toLowerCase();
+  if ((stored === "jpeg" ? "jpg" : stored) !== encoding.format) return true;
+  const channels = storedChannels(video);
+  return encoding.gray && channels != null && channels !== 1;
+}
+
+/**
+ * Convert an already-embedded video's stored images to `encoding` (see
+ * {@link encodeFrameAs}): every one of `frameNumbers`, read as stored. A
+ * stored image that can't be read fails the save, as the raw copy does.
+ */
+async function convertEmbeddedFrames(
+  video: Video,
+  frameNumbers: number[],
+  encoding: EmbedEncoding,
+  progress: {
+    done: number;
+    total: number;
+    report?: SlpWriteOptions["onProgress"];
+  },
+): Promise<Map<number, Uint8Array>> {
+  const frameData = new Map<number, Uint8Array>();
+  for (const fn of frameNumbers) {
+    const blob = await video.getFrameBuffer(fn);
+    if (!blob || blob.length === 0) {
+      throw new Error(
+        `Couldn't read the stored image of frame ${fn} of "${
+          Array.isArray(video.filename) ? video.filename[0] : video.filename
+        }" to convert it. The package was not written.`,
+      );
+    }
+    frameData.set(
+      fn,
+      await encodeFrameAs(blob, encoding, {
+        channelOrder: video.backend?.embeddedChannelOrder,
+        rawShape: video.backend?.shape,
+      }),
+    );
+    progress.done += 1;
+    reportProgress(
+      progress.report,
+      progress.done,
+      progress.total,
+      "Embedding frames",
+    );
+  }
+  return frameData;
+}
+
 /**
  * Collect encoded frame bytes for a NEW embed of one continuous video, reading
  * each of `sortedFrames` (from {@link selectEmbedFrames}) via `getFrame` +
  * {@link frameToBytes} (the legacy path). Reads are `pinned` and retried, and a
  * frame inside the video that still can't be read fails the save rather than
  * leaving a package that silently lacks its image.
+ *
+ * With `encoding` (an explicit `imageFormat`), every frame is stored in that
+ * format: an image file already in it is copied verbatim without decoding,
+ * and any other frame goes through {@link encodeFrameAs}.
  */
 async function collectEncodedFrames(
   video: Video,
@@ -4104,6 +7821,7 @@ async function collectEncodedFrames(
     total: number;
     report?: SlpWriteOptions["onProgress"];
   },
+  encoding?: EmbedEncoding,
 ): Promise<{
   frameData: Map<number, Uint8Array>;
   encodedFormat: string | null;
@@ -4119,10 +7837,17 @@ async function collectEncodedFrames(
   const frameCount = video.shape?.[0];
   const unreadable: number[] = [];
   for (const frameIdx of sortedFrames) {
+    const fileBytes = encoding
+      ? await imageFileBytes(video.backend, frameIdx, encoding)
+      : null;
     // `pinned`: the app may keep showing other frames meanwhile, and the mp4/
     // AVI decoders otherwise cancel an older read for the newest one.
     let frame: Awaited<ReturnType<Video["getFrame"]>> = null;
-    for (let attempt = 0; attempt < EMBED_READ_ATTEMPTS && !frame; attempt++) {
+    for (
+      let attempt = 0;
+      attempt < EMBED_READ_ATTEMPTS && !frame && !fileBytes;
+      attempt++
+    ) {
       frame = await video.getFrame(frameIdx, { pinned: true, prefetch: false });
     }
     progress.done += 1;
@@ -4132,6 +7857,10 @@ async function collectEncodedFrames(
       progress.total,
       "Embedding frames",
     );
+    if (fileBytes) {
+      frameData.set(frameIdx, fileBytes);
+      continue;
+    }
     if (!frame) {
       // A frame past the video's end has no image to embed; one inside it
       // should — writing the package without it would silently lose it.
@@ -4139,7 +7868,25 @@ async function collectEncodedFrames(
         unreadable.push(frameIdx);
       continue;
     }
+    if (encoding) {
+      frameData.set(
+        frameIdx,
+        await encodeFrameAs(frame, encoding, {
+          channelOrder: video.backend.embeddedChannelOrder,
+          rawShape: video.backend.shape,
+        }),
+      );
+      continue;
+    }
     let bytes = frameToBytes(frame);
+    const channelOrder = video.backend?.embeddedChannelOrder;
+    if (bytes && needsRedBlueSwap(bytes, channelOrder)) {
+      // A color image stored BGR (e.g. encoded by OpenCV); the new embed records RGB.
+      bytes = await encodeImageDataToPng(
+        await decodeEncoded(bytes, channelOrder),
+      );
+      encodedToPng = true;
+    }
     if (!bytes) {
       // The MediaBunny/Mp4Box (and image/seq) backends return raw pixels
       // (ImageBitmap / ImageData) rather than encoded bytes; PNG-encode them
@@ -4171,11 +7918,16 @@ async function collectEncodedFrames(
 
 /**
  * Convert a video frame to Uint8Array bytes for embedding.
+ *
+ * Only byte buffers qualify (encoded image bytes or 8-bit pixels). A typed
+ * array of wider samples (e.g. a `Uint16Array` of 16-bit pixels) is refused
+ * rather than reinterpreted as bytes, which would store garbage.
  */
 function frameToBytes(frame: unknown): Uint8Array | null {
   if (frame instanceof Uint8Array) return frame;
   if (frame instanceof ArrayBuffer) return new Uint8Array(frame);
   if (ArrayBuffer.isView(frame)) {
+    assertByteFrame(frame);
     const view = frame as ArrayBufferView;
     return new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
   }
@@ -4205,11 +7957,16 @@ function embeddedVideoAttrs(video: Video): EmbeddedVideoAttrs {
     (video.backendMetadata?.source_shape as number[] | undefined);
   if (!shape) return null;
   const fps = (inner ? inner.fps : video.fps) ?? null;
+  // The images embedded of a TIFF are the gray or RGB ones it is shown as, also
+  // when its frames have another number of channels (e.g. RGBA).
+  const tiff = tiffBackendOf(video.backend);
+  const channels =
+    tiff && shape[3] !== 1 && shape[3] !== 3 ? tiff.displayChannels : shape[3];
   return {
     frames: shape[0],
     height: shape[1],
     width: shape[2],
-    channels: shape[3],
+    channels,
     fps,
   };
 }
@@ -4660,6 +8417,238 @@ function createCompoundDataset(
   );
 }
 
+// The 2.x annotation tables as Python sleap-io writes them (`legacy_format=True`
+// in 0.10, and 0.9.x): contiguous compound datasets with these member types
+// (`_TABLE_SPECS[...].legacy`, `LI_DTYPE`, `OBJ_DTYPE`, `LI_SM_INDEX_DTYPE`),
+// and the strings in variable-length UTF-8 string datasets beside them. See
+// the note above INSTANCE_COMPOUND_FIELDS for the h5wasm dtype characters.
+const SPATIAL_COMPOUND_FIELDS: CompoundField[] = [
+  ["scale_x", "<f"], // f4
+  ["scale_y", "<f"], // f4
+  ["offset_x", "<f"], // f4
+  ["offset_y", "<f"], // f4
+];
+const ROI_COMPOUND_FIELDS: CompoundField[] = [
+  ["annotation_type", "<B"], // u1
+  ["video", "<i"], // i4
+  ["frame_idx", "<q"], // i8
+  ["track", "<i"], // i4
+  ["is_predicted", "<B"], // u1
+  ["score", "<f"], // f4
+  ["tracking_score", "<f"], // f4
+  ["wkb_start", "<Q"], // u8
+  ["wkb_end", "<Q"], // u8
+  ["instance", "<i"], // i4
+];
+const MASK_COMPOUND_FIELDS: CompoundField[] = [
+  ["height", "<I"], // u4
+  ["width", "<I"], // u4
+  ["annotation_type", "<B"], // u1
+  ["video", "<i"], // i4
+  ["frame_idx", "<q"], // i8
+  ["track", "<i"], // i4
+  ["instance", "<i"], // i4
+  ["from_predicted", "<i"], // i4
+  ["is_predicted", "<B"], // u1
+  ["score", "<f"], // f4
+  ["tracking_score", "<f"], // f4
+  ["rle_start", "<Q"], // u8
+  ["rle_end", "<Q"], // u8
+  ...SPATIAL_COMPOUND_FIELDS,
+];
+const scoreMapIndexFields = (index: string): CompoundField[] => [
+  [index, "<I"], // u4
+  ["data_start", "<Q"], // u8
+  ["data_end", "<Q"], // u8
+  ["height", "<I"], // u4
+  ["width", "<I"], // u4
+  ...SPATIAL_COMPOUND_FIELDS,
+];
+const LABEL_IMAGE_COMPOUND_FIELDS: CompoundField[] = [
+  ["video", "<i"], // i4
+  ["frame_idx", "<q"], // i8
+  ["height", "<I"], // u4
+  ["width", "<I"], // u4
+  ["n_objects", "<I"], // u4
+  ["objects_start", "<I"], // u4
+  ["data_start", "<Q"], // u8
+  ["data_end", "<Q"], // u8
+  ["is_predicted", "<B"], // u1
+  ["score", "<f"], // f4
+  ...SPATIAL_COMPOUND_FIELDS,
+];
+const LABEL_IMAGE_OBJECT_COMPOUND_FIELDS: CompoundField[] = [
+  ["label_id", "<i"], // i4
+  ["track", "<i"], // i4
+  ["instance", "<i"], // i4
+  ["score", "<f"], // f4
+  ["tracking_score", "<f"], // f4
+];
+
+/**
+ * Write one of the 2.x annotation tables as Python sleap-io does: a
+ * contiguous compound dataset with `fields` as its members. `rows[i][j]` is
+ * the value of column `columns[j]` of row i, in any order.
+ */
+function createLegacyTable(
+  file: any,
+  name: string,
+  rows: number[][],
+  columns: string[],
+  fields: CompoundField[],
+): void {
+  const data = new Map<string, number[]>();
+  for (const [field] of fields) {
+    const j = columns.indexOf(field);
+    if (j < 0) throw new Error(`${name}: no value for column ${field}`);
+    data.set(
+      field,
+      rows.map((row) => row[j]),
+    );
+  }
+  file.create_dataset({ name, data, shape: [rows.length], dtype: fields });
+}
+
+/** Write strings as Python sleap-io does: a variable-length UTF-8 dataset. */
+function writeVlenStrings(file: any, name: string, values: string[]): void {
+  file.create_dataset({
+    name,
+    data: values,
+    shape: [values.length],
+    dtype: "S",
+  });
+}
+
+/** How a table writer writes format 3.0 (`null`: the 2.x layout). */
+interface V3Write {
+  /** Unknown columns kept from loading, offered to each table. */
+  carry: CarrySession;
+}
+
+/** Concatenate byte chunks into one buffer. */
+function concatBytes(chunks: readonly Uint8Array[]): Uint8Array {
+  const total = chunks.reduce((sum, c) => sum + c.length, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return out;
+}
+
+/**
+ * Columns of a 3.0 table from rows built for the 2.x writers: `names[j]` is
+ * the column of `rows[i][j]`; `spec` gives the 3.0 columns to write, in order.
+ */
+function rowColumns(
+  rows: readonly number[][],
+  names: readonly string[],
+  spec: ReadonlyArray<[string, ColumnType]>,
+): Column[] {
+  return spec.map(([name, type]) => {
+    const j = names.indexOf(name);
+    if (j < 0) throw new Error(`no value for column ${name}`);
+    return { name, type, values: rows.map((row) => row[j]) };
+  });
+}
+
+/** A string column of a 3.0 table. */
+function stringColumn(name: string, values: readonly string[]): Column {
+  return { name, type: "str", values };
+}
+
+// Format 3.0 column types of the annotation, link and session tables
+// (Python's `_TABLE_SPECS[...].raw`).
+const V3_SPATIAL_COLUMNS: Array<[string, ColumnType]> = [
+  ["scale_x", "f8"],
+  ["scale_y", "f8"],
+  ["offset_x", "f8"],
+  ["offset_y", "f8"],
+];
+const V3_ROI_COLUMNS: Array<[string, ColumnType]> = [
+  ["annotation_type", "u1"],
+  ["video", "i8"],
+  ["frame_idx", "i8"],
+  ["track", "i8"],
+  ["instance", "i8"],
+  ["is_predicted", "bool"],
+  ["score", "f8"],
+  ["tracking_score", "f8"],
+  ["wkb_start", "i8"],
+  ["wkb_end", "i8"],
+];
+const V3_MASK_COLUMNS: Array<[string, ColumnType]> = [
+  ["height", "i8"],
+  ["width", "i8"],
+  ["annotation_type", "u1"],
+  ["video", "i8"],
+  ["frame_idx", "i8"],
+  ["track", "i8"],
+  ["instance", "i8"],
+  ["from_predicted", "i8"],
+  ["is_predicted", "bool"],
+  ["score", "f8"],
+  ["tracking_score", "f8"],
+  ["rle_start", "i8"],
+  ["rle_end", "i8"],
+  ...V3_SPATIAL_COLUMNS,
+];
+const v3ScoreMapColumns = (index: string): Array<[string, ColumnType]> => [
+  [index, "i8"],
+  ["data_start", "i8"],
+  ["data_end", "i8"],
+  ["height", "i8"],
+  ["width", "i8"],
+  ...V3_SPATIAL_COLUMNS,
+];
+const V3_LABEL_IMAGE_COLUMNS: Array<[string, ColumnType]> = [
+  ["video", "i8"],
+  ["frame_idx", "i8"],
+  ["height", "i8"],
+  ["width", "i8"],
+  ["n_objects", "i8"],
+  ["objects_start", "i8"],
+  ["data_start", "i8"],
+  ["data_end", "i8"],
+  ["is_predicted", "bool"],
+  ["score", "f8"],
+  ...V3_SPATIAL_COLUMNS,
+];
+const V3_LABEL_IMAGE_OBJECT_COLUMNS: Array<[string, ColumnType]> = [
+  ["label_id", "i8"],
+  ["track", "i8"],
+  ["instance", "i8"],
+  ["score", "f8"],
+  ["tracking_score", "f8"],
+];
+const v3LinkColumns = (catalog: string): Array<[string, ColumnType]> => [
+  ["owner_type", "u1"],
+  ["owner_id", "i8"],
+  [`${catalog}_idx`, "i8"],
+  [`${catalog}_score`, "f8"],
+];
+const V3_FRAME_GROUP_COLUMNS: Array<[string, ColumnType]> = [
+  ["frame_idx", "i8"],
+  ["ig_start", "i8"],
+  ["ig_end", "i8"],
+];
+const V3_INSTANCE_GROUP_COLUMNS: Array<[string, ColumnType]> = [
+  ["identity_idx", "i8"],
+  ["score", "f8"],
+  ["instance_3d_score", "f8"],
+  ["pts3d_start", "i8"],
+  ["pts3d_end", "i8"],
+  ["pts3d_predicted", "bool"],
+  ["member_start", "i8"],
+  ["member_end", "i8"],
+];
+const V3_MEMBER_COLUMNS: Array<[string, ColumnType]> = [
+  ["camera", "i8"],
+  ["lf", "i8"],
+  ["inst", "i8"],
+];
+
 function writeRois(
   file: any,
   rois: ROI[],
@@ -4667,6 +8656,7 @@ function writeRois(
   tracks: Array<{ name: string }>,
   instances?: Array<Instance | PredictedInstance>,
   contexts?: [number, number][],
+  v3?: V3Write | null,
 ): void {
   if (!rois.length) return;
 
@@ -4719,7 +8709,44 @@ function writeRois(
     sources.push(roi.source);
   }
 
-  createMatrixDataset(
+  if (v3) {
+    // Format 3.0: a `/rois` group of columns holding the gzipped `wkb`.
+    writeColumnTable(
+      file,
+      "rois",
+      [
+        ...rowColumns(
+          rows,
+          [
+            "annotation_type",
+            "video",
+            "frame_idx",
+            "track",
+            "score",
+            "tracking_score",
+            "wkb_start",
+            "wkb_end",
+            "instance",
+            "is_predicted",
+          ],
+          V3_ROI_COLUMNS,
+        ),
+        stringColumn("name", names),
+        stringColumn("category", categories),
+        stringColumn("source", sources),
+      ],
+      {
+        carried: v3.carry.columnsFor(
+          "rois",
+          rois.map((r) => [r]),
+        ),
+      },
+    );
+    writeByteBuffer(file, "rois/wkb", concatBytes(wkbChunks), true);
+    return;
+  }
+
+  createLegacyTable(
     file,
     "rois",
     rows,
@@ -4735,13 +8762,13 @@ function writeRois(
       "instance",
       "is_predicted",
     ],
-    "<f8",
+    ROI_COMPOUND_FIELDS,
   );
 
   // Write string metadata as datasets at root level (v1.9+)
-  writeStringDataset(file, "roi_categories", categories);
-  writeStringDataset(file, "roi_names", names);
-  writeStringDataset(file, "roi_sources", sources);
+  writeVlenStrings(file, "roi_categories", categories);
+  writeVlenStrings(file, "roi_names", names);
+  writeVlenStrings(file, "roi_sources", sources);
 
   // Write concatenated WKB bytes
   const totalWkb = wkbChunks.reduce((sum, c) => sum + c.length, 0);
@@ -4784,6 +8811,7 @@ function writeMasks(
   tracks: Array<{ name: string }>,
   instances: (Instance | PredictedInstance)[],
   contexts?: [number, number][],
+  v3?: V3Write | null,
 ): void {
   if (!masks.length) return;
 
@@ -4887,6 +8915,10 @@ function writeMasks(
           smOffset + compressed.length,
           smH,
           mask.width,
+          pm.scoreMapScale[0],
+          pm.scoreMapScale[1],
+          pm.scoreMapOffset[0],
+          pm.scoreMapOffset[1],
         ]);
         scoreMapChunks.push(compressed);
         smOffset += compressed.length;
@@ -4894,7 +8926,82 @@ function writeMasks(
     }
   }
 
-  createMatrixDataset(
+  if (v3) {
+    // Format 3.0: a `/masks` group of columns holding the gzipped `rle`, and
+    // a `score_maps/` group with its `data` buffer.
+    writeColumnTable(
+      file,
+      "masks",
+      [
+        ...rowColumns(
+          rows,
+          [
+            "height",
+            "width",
+            "annotation_type",
+            "video",
+            "frame_idx",
+            "track",
+            "score",
+            "rle_start",
+            "rle_end",
+            "is_predicted",
+            "instance",
+            "tracking_score",
+            "scale_x",
+            "scale_y",
+            "offset_x",
+            "offset_y",
+            "from_predicted",
+          ],
+          V3_MASK_COLUMNS,
+        ),
+        stringColumn("name", names),
+        stringColumn("category", categories),
+        stringColumn("source", sources),
+      ],
+      {
+        carried: v3.carry.columnsFor(
+          "masks",
+          masks.map((m) => [m]),
+        ),
+      },
+    );
+    writeByteBuffer(file, "masks/rle", concatBytes(rleChunks), true);
+    const smKeys = scoreMapIndexRows.map((row) => [masks[row[0]]]);
+    const smCarried = v3.carry.columnsFor("masks/score_maps", smKeys);
+    if (scoreMapIndexRows.length > 0) {
+      writeColumnTable(
+        file,
+        "masks/score_maps",
+        rowColumns(
+          scoreMapIndexRows,
+          [
+            "mask_idx",
+            "data_start",
+            "data_end",
+            "height",
+            "width",
+            "scale_x",
+            "scale_y",
+            "offset_x",
+            "offset_y",
+          ],
+          v3ScoreMapColumns("mask_idx"),
+        ),
+        { carried: smCarried },
+      );
+      writeByteBuffer(
+        file,
+        "masks/score_maps/data",
+        concatBytes(scoreMapChunks),
+        false,
+      );
+    }
+    return;
+  }
+
+  createLegacyTable(
     file,
     "masks",
     rows,
@@ -4917,13 +9024,13 @@ function writeMasks(
       "offset_y",
       "from_predicted",
     ],
-    "<f8",
+    MASK_COMPOUND_FIELDS,
   );
 
   // Write string metadata as datasets at root level (v1.9+)
-  writeStringDataset(file, "mask_categories", categories);
-  writeStringDataset(file, "mask_names", names);
-  writeStringDataset(file, "mask_sources", sources);
+  writeVlenStrings(file, "mask_categories", categories);
+  writeVlenStrings(file, "mask_names", names);
+  writeVlenStrings(file, "mask_sources", sources);
 
   // Write concatenated RLE bytes
   const totalRle = rleChunks.reduce((sum, c) => sum + c.length, 0);
@@ -4960,12 +9067,22 @@ function writeMasks(
 
   // Write score maps
   if (scoreMapIndexRows.length > 0) {
-    createMatrixDataset(
+    createLegacyTable(
       file,
       "mask_score_map_index",
       scoreMapIndexRows,
-      ["mask_idx", "data_start", "data_end", "height", "width"],
-      "<f8",
+      [
+        "mask_idx",
+        "data_start",
+        "data_end",
+        "height",
+        "width",
+        "scale_x",
+        "scale_y",
+        "offset_x",
+        "offset_y",
+      ],
+      scoreMapIndexFields("mask_idx"),
     );
     const totalSm = scoreMapChunks.reduce((sum, c) => sum + c.length, 0);
     const smFlat = new Uint8Array(totalSm);
@@ -4990,6 +9107,7 @@ function writeBboxes(
   tracks: Array<{ name: string }>,
   instances: (Instance | PredictedInstance)[],
   contexts?: [number, number][],
+  v3?: V3Write | null,
 ): void {
   if (!bboxes.length) return;
 
@@ -5062,6 +9180,23 @@ function writeBboxes(
   file.create_dataset({ name: "bboxes/category", data: categories });
   file.create_dataset({ name: "bboxes/name", data: names });
   file.create_dataset({ name: "bboxes/source", data: sources });
+  if (v3) {
+    // Format 3.0 keeps the 2.0 columns, any unknown columns still lining up
+    // with the boxes, and the boxes' metadata.
+    for (const [name, column] of Object.entries(
+      v3.carry.columnsFor(
+        "bboxes",
+        bboxes.map((b) => [b]),
+      ),
+    )) {
+      writeColumnTable(file, "bboxes", [], { carried: { [name]: column } });
+    }
+    writeMetadataColumns(
+      file,
+      "bboxes",
+      metadataColumnsOf(bboxes, "bboxes", metadataKindHint(bboxes, "bboxes")),
+    );
+  }
 }
 
 function writeLabelImages(
@@ -5071,6 +9206,7 @@ function writeLabelImages(
   tracks: Track[],
   instances: (Instance | PredictedInstance)[],
   contexts?: [number, number][],
+  v3?: V3Write | null,
 ): void {
   if (!labelImages.length) return;
 
@@ -5084,6 +9220,7 @@ function writeLabelImages(
   const compressedChunks: Uint8Array[] = [];
   let dataOffset = 0;
   const objectRows: number[][] = [];
+  const objectOwners: unknown[][] = [];
   const objectCategories: string[] = [];
   const objectNames: string[] = [];
   const sources: string[] = [];
@@ -5140,6 +9277,7 @@ function writeLabelImages(
       ]);
       objectCategories.push(info.category);
       objectNames.push(info.name);
+      objectOwners.push([info]);
       objectsOffset++;
     }
 
@@ -5183,6 +9321,10 @@ function writeLabelImages(
           smOffset + smCompressed.length,
           smH,
           li.width,
+          pli.scoreMapScale[0],
+          pli.scoreMapScale[1],
+          pli.scoreMapOffset[0],
+          pli.scoreMapOffset[1],
         ]);
         smChunks.push(smCompressed);
         smOffset += smCompressed.length;
@@ -5190,8 +9332,101 @@ function writeLabelImages(
     }
   }
 
+  if (v3) {
+    // Format 3.0: a `/label_images` group of columns holding the pixel `data`
+    // (each image zlib-compressed, indexed by data_start/data_end), with
+    // `objects/` and `score_maps/` groups.
+    const carry = v3.carry;
+    writeColumnTable(
+      file,
+      "label_images",
+      [
+        ...rowColumns(
+          rows,
+          [
+            "video",
+            "frame_idx",
+            "height",
+            "width",
+            "n_objects",
+            "objects_start",
+            "data_start",
+            "data_end",
+            "is_predicted",
+            "score",
+            "scale_x",
+            "scale_y",
+            "offset_x",
+            "offset_y",
+          ],
+          V3_LABEL_IMAGE_COLUMNS,
+        ),
+        stringColumn("source", sources),
+      ],
+      {
+        carried: carry.columnsFor(
+          "label_images",
+          labelImages.map((li) => [li]),
+        ),
+      },
+    );
+    writeByteBuffer(
+      file,
+      "label_images/data",
+      concatBytes(compressedChunks),
+      false,
+    );
+    writeColumnTable(
+      file,
+      "label_images/objects",
+      [
+        ...rowColumns(
+          objectRows,
+          ["label_id", "track", "instance", "score", "tracking_score"],
+          V3_LABEL_IMAGE_OBJECT_COLUMNS,
+        ),
+        stringColumn("name", objectNames),
+        stringColumn("category", objectCategories),
+      ],
+      { carried: carry.columnsFor("label_images/objects", objectOwners) },
+    );
+    const smCarried = carry.columnsFor(
+      "label_images/score_maps",
+      smIndexRows.map((row) => [labelImages[row[0]]]),
+    );
+    if (smIndexRows.length > 0) {
+      writeColumnTable(
+        file,
+        "label_images/score_maps",
+        rowColumns(
+          smIndexRows,
+          [
+            "li_idx",
+            "data_start",
+            "data_end",
+            "height",
+            "width",
+            "scale_x",
+            "scale_y",
+            "offset_x",
+            "offset_y",
+          ],
+          v3ScoreMapColumns("li_idx"),
+        ),
+        { carried: smCarried },
+      );
+      writeByteBuffer(
+        file,
+        "label_images/score_maps/data",
+        concatBytes(smChunks),
+        false,
+      );
+    }
+    return;
+  }
+
   // Write main metadata table
-  createMatrixDataset(
+  createLegacyTable(
     file,
     "label_images",
     rows,
@@ -5211,24 +9446,24 @@ function writeLabelImages(
       "offset_x",
       "offset_y",
     ],
-    "<f8",
+    LABEL_IMAGE_COMPOUND_FIELDS,
   );
 
   // Write string metadata as datasets at root level (v1.9+)
-  writeStringDataset(file, "label_image_sources", sources);
+  writeVlenStrings(file, "label_image_sources", sources);
 
   // Write objects table (if any objects exist)
   if (objectRows.length > 0) {
-    createMatrixDataset(
+    createLegacyTable(
       file,
       "label_image_objects",
       objectRows,
       ["label_id", "track", "instance", "score", "tracking_score"],
-      "<f8",
+      LABEL_IMAGE_OBJECT_COMPOUND_FIELDS,
     );
     // Write string metadata as datasets at root level (v1.9+)
-    writeStringDataset(file, "label_image_obj_categories", objectCategories);
-    writeStringDataset(file, "label_image_obj_names", objectNames);
+    writeVlenStrings(file, "label_image_obj_categories", objectCategories);
+    writeVlenStrings(file, "label_image_obj_names", objectNames);
   }
 
   // Write concatenated compressed pixel data
@@ -5248,12 +9483,22 @@ function writeLabelImages(
 
   // Write score maps
   if (smIndexRows.length > 0) {
-    createMatrixDataset(
+    createLegacyTable(
       file,
       "label_image_score_map_index",
       smIndexRows,
-      ["li_idx", "data_start", "data_end", "height", "width"],
-      "<f8",
+      [
+        "li_idx",
+        "data_start",
+        "data_end",
+        "height",
+        "width",
+        "scale_x",
+        "scale_y",
+        "offset_x",
+        "offset_y",
+      ],
+      scoreMapIndexFields("li_idx"),
     );
     const totalSm = smChunks.reduce((sum, c) => sum + c.length, 0);
     const smFlat = new Uint8Array(totalSm);

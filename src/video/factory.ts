@@ -1,4 +1,8 @@
-import type { VideoBackend } from "./backend.js";
+import {
+  type RangeSource,
+  type VideoBackend,
+  isRangeSource,
+} from "./backend.js";
 import { GrayscaleVideoBackend } from "./grayscale-backend.js";
 import { Hdf5VideoBackend } from "./hdf5-video.js";
 import { MediaVideoBackend } from "./media-video.js";
@@ -10,9 +14,20 @@ import {
   isLibavDecoderConfigured,
 } from "./libav-h264-decoder.js";
 import { SeqVideoBackend } from "./seq-video.js";
-import { ImageVideoBackend } from "./image-video.js";
+import {
+  IMAGE_EXTENSIONS,
+  type ImageFileOrder,
+  ImageVideoBackend,
+} from "./image-video.js";
+import { TiffVideoBackend } from "./tiff-video.js";
+import { type TiffLayout, isTiffLayout } from "./tiff/series.js";
+import { isTiffBytes } from "./tiff/tiff-file.js";
+import type { DisplayRange } from "./raw-frame.js";
+import { UnsupportedVideoFormatError } from "./errors.js";
 import { openH5File } from "../codecs/slp/h5.js";
 import { RemoteIOError, isUrl, redactUrl, resolveUrl } from "../io/remote.js";
+
+export { UnsupportedVideoFormatError, UnsupportedTiffError } from "./errors.js";
 
 /** Supported video backend identifiers for user selection. */
 export type VideoBackendType = "mp4box" | "mediabunny" | "media" | "avi";
@@ -42,56 +57,80 @@ const AVI_EXTENSIONS = ["avi", "wmv"];
  */
 const UNSUPPORTED_EXTENSIONS = ["mpeg", "mpg"];
 
-/**
- * Image-sequence frame extensions (parity with Python `ImageVideo.EXTS`): one
- * image per frame. PNG/JPEG/BMP decode in both a browser (`createImageBitmap`)
- * and Node (`skia-canvas`); TIFF has no web decoder yet, so a `.tif`/`.tiff`
- * source routes here but fails gracefully at decode (the SLP load guard records
- * it) until a wasm TIFF decoder is added.
- */
-export const IMAGE_EXTENSIONS = ["png", "jpg", "jpeg", "tif", "tiff", "bmp"];
+// A single `.tif`/`.tiff` source (not a list) opens as a TiffVideoBackend
+// instead of an image sequence (every page a frame, see TIFF_EXTENSIONS).
+export { IMAGE_EXTENSIONS, type ImageFileOrder } from "./image-video.js";
+
+/** Extensions a single source opens as a {@link TiffVideoBackend}. */
+export const TIFF_EXTENSIONS = ["tif", "tiff"];
+
+/** Lower-cased extension of a path/URL/filename (query and fragment stripped). */
+function extensionOf(name: string): string {
+  const path = name.split(/[?#]/)[0] ?? "";
+  const base = path.split(/[\\/]/).pop() ?? "";
+  return base.includes(".") ? (base.split(".").pop()?.toLowerCase() ?? "") : "";
+}
 
 /**
  * True if `source` denotes an image-sequence (ImageVideo): a LIST of image
- * paths, or a single image-extension filename. Used by the SLP loader to
- * classify a backend-creation failure.
+ * paths, or a single non-TIFF image-extension filename. Used by the SLP
+ * loader to classify a backend-creation failure. (A single TIFF is a
+ * {@link TiffVideoBackend} video, not an image sequence.)
  */
 export function isImageSource(source: string | string[]): boolean {
   if (Array.isArray(source)) return true;
-  const ext = source.split("?")[0]?.split(".").pop()?.toLowerCase() ?? "";
-  return IMAGE_EXTENSIONS.includes(ext);
+  const ext = extensionOf(source);
+  return IMAGE_EXTENSIONS.includes(ext) && !TIFF_EXTENSIONS.includes(ext);
 }
 
 /**
- * Thrown when a video file's container/codec cannot be decoded by any available
- * web backend (e.g. `.avi`, `.mpeg`, `.mpg`). This is a clean, catchable signal
- * so callers can show an actionable "unsupported format" message instead of
- * letting a backend fail opaquely mid-decode. Transcode to MP4 (H.264) first.
+ * Every source {@link createVideoBackend} accepts: a path or URL, a list of
+ * image paths, a `File`/`Blob`, a list of image `File`s/`Blob`s (an image
+ * sequence), or a {@link RangeSource} (name it with
+ * {@link CreateVideoBackendOptions.filename}).
  */
-export class UnsupportedVideoFormatError extends Error {
-  /** The offending file extension (without the leading dot), e.g. `"avi"`. */
-  readonly extension: string;
-
-  constructor(extension: string) {
-    super(
-      `Unsupported video format ".${extension}". MPEG program streams ` +
-        `cannot be decoded in the browser or desktop app. Transcode to MP4 (H.264) ` +
-        `first, e.g. \`ffmpeg -i input.${extension} -c:v libx264 output.mp4\`.`,
-    );
-    this.name = "UnsupportedVideoFormatError";
-    this.extension = extension;
-    // Restore the prototype chain so `instanceof` holds even under older
-    // transpile targets (matches MergeError/SkeletonMismatchError convention).
-    Object.setPrototypeOf(this, new.target.prototype);
-  }
-}
+export type VideoSource =
+  | string
+  | string[]
+  | File
+  | Blob
+  | File[]
+  | Blob[]
+  | RangeSource;
 
 export interface CreateVideoBackendOptions {
   dataset?: string;
   embedded?: boolean;
   frameNumbers?: number[];
   frameSizes?: number[];
+  /**
+   * Embedded image format (`"png"`/`"jpg"`) for HDF5/`.slp` sources. For a
+   * TIFF source a TIFF layout name here (`"multi_page"`, `"THW"`, ...) is
+   * accepted too; prefer {@link tiffFormat}.
+   */
   format?: string;
+  /**
+   * TIFF frame layout (Python `TiffVideo.format`) to use instead of
+   * detecting it, e.g. the `format` of a saved `TiffVideo` entry.
+   */
+  tiffFormat?: TiffLayout;
+  /**
+   * Name of the source when it carries none (a {@link RangeSource}, or a
+   * `Blob` without a name); its extension picks the backend. Without one, a
+   * `RangeSource` is sniffed (TIFF, MP4/MOV, SEQ).
+   */
+  filename?: string;
+  /**
+   * Initial display range for sources deeper than 8 bits (TIFF); see
+   * {@link TiffVideoBackend.displayRange}.
+   */
+  displayRange?: DisplayRange;
+  /**
+   * Frame order of a `File[]` image sequence (default `"name"`, as Python
+   * sleap-io orders a folder; see {@link ImageFileOrder}). Files that are not
+   * images are left out.
+   */
+  fileOrder?: ImageFileOrder;
   channelOrder?: string;
   shape?: [number, number, number, number];
   fps?: number;
@@ -126,7 +165,7 @@ export interface CreateVideoBackendOptions {
  * skips wrapping).
  */
 export async function createVideoBackend(
-  source: string | string[] | File | Blob,
+  source: VideoSource,
   options?: CreateVideoBackendOptions,
 ): Promise<VideoBackend> {
   const backend = await createConcreteVideoBackend(source, options);
@@ -137,24 +176,107 @@ export async function createVideoBackend(
   });
 }
 
+/** The TIFF layout requested by `options`, if any. */
+function requestedTiffLayout(
+  options?: CreateVideoBackendOptions,
+): TiffLayout | undefined {
+  if (options?.tiffFormat) return options.tiffFormat;
+  return isTiffLayout(options?.format) ? options.format : undefined;
+}
+
+/** Sniff a nameless {@link RangeSource}'s container from its first bytes. */
+async function sniffExtension(source: RangeSource): Promise<string> {
+  const head = await source.readRange(0, Math.min(16, source.size));
+  if (isTiffBytes(head)) return "tif";
+  if (
+    head.length >= 8 &&
+    head[4] === 0x66 && // "ftyp"
+    head[5] === 0x74 &&
+    head[6] === 0x79 &&
+    head[7] === 0x70
+  ) {
+    return "mp4";
+  }
+  if (
+    head.length >= 4 &&
+    head[0] === 0xed &&
+    head[1] === 0xfe &&
+    head[2] === 0 &&
+    head[3] === 0
+  ) {
+    return "seq";
+  }
+  return "";
+}
+
 /** The original `createVideoBackend` body, before grayscale-wrapping. */
 async function createConcreteVideoBackend(
-  source: string | string[] | File | Blob,
+  source: VideoSource,
   options?: CreateVideoBackendOptions,
 ): Promise<VideoBackend> {
   // Image-sequence video (Python `ImageVideo`): `source` is a LIST of image
-  // paths, one image per frame. Route to ImageVideoBackend before the single-
-  // filename logic below, which assumes a string and would crash on `.split`.
+  // paths (or image File/Blob objects), one image per frame. Route to
+  // ImageVideoBackend before the single-filename logic below.
   if (Array.isArray(source)) {
-    return ImageVideoBackend.create({
-      filename: source,
-      shape: options?.shape,
-    });
+    if (source.every((s) => typeof s === "string")) {
+      return ImageVideoBackend.create({
+        filename: source as string[],
+        shape: options?.shape,
+        displayRange: options?.displayRange,
+      });
+    }
+    if (
+      typeof Blob !== "undefined" &&
+      source.every((s) => (s as unknown) instanceof Blob)
+    ) {
+      return ImageVideoBackend.create({
+        files: source as Blob[],
+        fileOrder: options?.fileOrder,
+        shape: options?.shape,
+        displayRange: options?.displayRange,
+      });
+    }
+    throw new TypeError(
+      "An image-sequence source must be all paths (string[]) or all " +
+        "File/Blob objects.",
+    );
   }
+
+  // Lazy byte-range source (e.g. a desktop app's native range reader): pick
+  // the backend from the filename hint, else from the file's magic bytes.
+  if (isRangeSource(source)) {
+    const name = options?.filename ?? "";
+    const ext = extensionOf(name) || (await sniffExtension(source));
+    if (TIFF_EXTENSIONS.includes(ext)) {
+      return TiffVideoBackend.create(source, {
+        filename: name,
+        format: requestedTiffLayout(options),
+        shape: options?.shape,
+        fps: options?.fps,
+        displayRange: options?.displayRange,
+      });
+    }
+    if (ext === "seq")
+      return SeqVideoBackend.create(source, { filename: name });
+    if (ext === "mp4" || ext === "mov" || ext === "m4v") {
+      return new Mp4BoxVideoBackend(source, {
+        filename: name,
+        headers: options?.headers,
+      });
+    }
+    throw new UnsupportedVideoFormatError(
+      ext || "unknown",
+      `A RangeSource can be opened for TIFF (.tif/.tiff), MP4/MOV and .seq ` +
+        `files; got ${name ? `"${name}"` : "a source with no filename hint"}. ` +
+        "Pass a File/Blob or a path instead, or set options.filename.",
+    );
+  }
+
   const isBlob = typeof Blob !== "undefined" && source instanceof Blob;
-  const filename = isBlob ? ((source as File).name ?? "") : (source as string);
-  const normalized = filename.split("?")[0]?.toLowerCase() ?? "";
-  const ext = normalized.split(".").pop() ?? "";
+  const filename = isBlob
+    ? (options?.filename ?? (source as File).name ?? "")
+    : (source as string);
+  const ext = extensionOf(filename);
   const headers = options?.headers;
 
   // HDF5/SLP files always use the HDF5 backend (not overridable). Embedded
@@ -181,17 +303,35 @@ async function createConcreteVideoBackend(
   // Norpix .seq files use the dedicated SeqVideo backend (not overridable; no
   // other backend can read the format).
   if (ext === "seq") {
-    return SeqVideoBackend.create(source);
+    return SeqVideoBackend.create(source as string | Blob);
+  }
+
+  // TIFF (single file): every page is a frame (Python `TiffVideo`; a
+  // single-page file is a 1-frame video). Read lazily — a path through the
+  // registered file byte source, a URL by range requests, a File/Blob by
+  // slicing — so a multi-GB stack never has to fit in memory.
+  if (TIFF_EXTENSIONS.includes(ext)) {
+    return TiffVideoBackend.create(source as string | Blob, {
+      filename,
+      format: requestedTiffLayout(options),
+      shape: options?.shape,
+      fps: options?.fps,
+      headers,
+      displayRange: options?.displayRange,
+    });
   }
 
   // Single image file (Python `ImageVideo` single-frame / from_filename): route
   // to ImageVideoBackend with a one-element list. Multi-image lists are handled
   // at the top of this function via Array.isArray. This must come before the
   // MediaVideo fallback, which would otherwise try (and fail) to play a .jpg.
+  // A File/Blob is read from its own bytes (no global reader needed).
   if (IMAGE_EXTENSIONS.includes(ext)) {
     return ImageVideoBackend.create({
       filename: [filename],
+      files: isBlob ? [source as Blob] : undefined,
       shape: options?.shape,
+      displayRange: options?.displayRange,
     });
   }
 

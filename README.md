@@ -11,16 +11,17 @@ JavaScript/TypeScript utilities for reading and writing SLEAP `.slp` files with 
 
 ## Features
 
-- SLP read/write with format compatibility (format 1.0–2.2, including embedded frames via HDF5 video datasets).
+- SLP read/write with format compatibility (formats 1.x, 2.x and 3.0; saves write the 2.x layout or format 3.0, including embedded frames via HDF5 video datasets).
 - Browser-compatible SLP writing via `saveSlpToBytes()`.
 - Streaming-friendly file access (URL, `File`, `FileSystemFileHandle`, `Blob`).
-- Core data model (`Labels`, `LabeledFrame`, `Instance`, `Skeleton`, `Video`, `Centroid`, `Identity`, `Instance3D`, etc.).
+- Core data model (`Labels`, `LabeledFrame`, `Instance`, `Skeleton`, `Video`, `Centroid`, `Identity`, `Category`, `Instance3D`, etc.).
 - ROI, segmentation mask, bounding box, and label image annotations with GeoJSON I/O.
 - Browser-safe segmentation rendering: `SegmentationMask.contours()` boundary tracing (real outlines, not just the bbox) plus `drawMasks`/`drawLabelImage` raster compositing for client-side UIs.
 - Ultralytics YOLO dataset reader/writer (pose, detection, segmentation; Node.js).
 - JABS (Jackson Lab) pose-file reader (predicted poses + static-object ROIs; Node.js).
 - 3D pose data structures with cross-library interop (Python sleap-io, luc3d).
-- Video backends accept `string`, `File`, or `Blob` sources.
+- Video backends accept `string` (path or URL), `File`, `Blob`, or `RangeSource` sources; image sequences accept a list of paths or of `File`s.
+- TIFF stacks as video (multi-page, ImageJ/OME hyperstacks, tifffile arrays; 8/16/32-bit and float; uncompressed, LZW, Deflate, PackBits), read lazily with a built-in decoder, with native-depth frames via `getRawFrame()`.
 - Browser-safe: Node.js-only dependencies (`skia-canvas`, `child_process`) are dynamically imported, so bundlers can tree-shake them.
 - Dictionary and numpy codecs for interchange.
 - SLEAP Analysis CSV export (`labelsToCsv` / `saveLabelsCsv`), with optional full-video-span padding.
@@ -45,6 +46,38 @@ await saveSlp(labels, "/tmp/session-roundtrip.slp", { embed: false });
 // Save to bytes (works in browsers too)
 const bytes: Uint8Array = await saveSlpToBytes(labels);
 ```
+
+#### Upgrading: hidden points in files older than format 3.0
+
+Since 0.6.0-alpha.2, every SLP reader cleans up the points of a file older
+than format 3.0 the way Python sleap-io 0.10 does, so both libraries read the
+same file the same way:
+
+- hidden points get NaN coordinates (SLEAP keeps a hidden node's last,
+  stale position) and stay labelled, which Python calls `PointState.ABSENT`;
+- visible points without coordinates become hidden.
+
+`cleanLegacyPoints: false` reads the stored points as they are;
+`legacyHidden: "unlabeled"` reads hidden points as not labelled. Both are taken
+by `loadSlp`, `loadSlpSet`, `readSlp`, `readSlpLazy` and `readSlpStreaming`;
+format 3.0 files are never changed. A save after a default load writes the
+cleared coordinates (`NaN`) in place of the stale ones.
+
+**Hiding a point now changes the layout a default save writes.** A point that
+is hidden but keeps its coordinates (an occluded estimate, for example a node
+an app hides without clearing its position) can only be kept by format 3.0, so
+a save with the default `slpVersion: "auto"` writes format 3.0 for labels
+holding one, with a warning. **SLEAP and sleap-io before 0.10 cannot open
+format 3.0 files.** This includes a 2.x project read with the defaults in which
+the app then hides a point; the in-place save refuses that edit
+(`checkInPlaceWritable` returns `ok: false`, naming the occluded points) so the
+caller does a full save. To keep such a project in the 2.x layout, clear the
+coordinates of the points you hide, or save with `slpVersion: "v2"`, which
+writes the coordinates with a warning (a default load clears them again).
+Labels read with `cleanLegacyPoints: false` keep the 2.x layout: their hidden
+coordinates are the old file's stale positions (`labels.cleanLegacyPoints()`
+cleans them later). See "Hidden points in files older than format 3.0" and
+"Which layout a save writes" in `docs/usage.md`.
 
 ### Load and save Ultralytics YOLO datasets
 
@@ -85,6 +118,30 @@ video.close();
 // Mp4BoxVideoBackend also accepts File or Blob (browser)
 const backend = new Mp4BoxVideoBackend(file); // File or Blob
 ```
+
+#### TIFF stacks
+
+```ts
+import { loadVideo, TiffVideoBackend } from "@talmolab/sleap-io.js";
+
+// A path (Node), URL, File/Blob (browser) or RangeSource; read lazily.
+const video = await loadVideo("/data/stack.tif");
+video.shape;                              // [frames, height, width, channels]
+video.dtype;                              // e.g. "uint16"
+const img = await video.getFrame(0);      // 8-bit RGBA ImageData
+const raw = await video.getRawFrame(0);   // { data: Uint16Array, min, max, ... }
+
+const tiff = video.backend as TiffVideoBackend;
+tiff.format;                              // "multi_page" | "THW" | "THWC" | "HWT" | "CHWT"
+tiff.displayRange = [100, 3000];          // the window getFrame maps to 0..255
+```
+
+Uncompressed, LZW, Deflate and PackBits TIFFs with 8/16/32-bit integer or
+32/64-bit float samples (grayscale, RGB, palette) are decoded; anything else
+(e.g. JPEG-in-TIFF) throws `UnsupportedTiffError`. See
+[docs/usage.md](docs/usage.md#tiff-stacks).
+
+Since 0.6.0-alpha.3, MP4/MOV backends skip leading frames hidden by a container edit list (for example clips cut with `ffmpeg -ss ... -c copy`) so frame 0 matches ffmpeg and Python sleap-io; `backend.hiddenLeadingFrames` reports how many leading frames were skipped so callers can migrate labels saved by earlier versions (`<= 0.5.17` or `0.6.0-alpha.0`–`0.6.0-alpha.2`).
 
 ### Lite mode (Workers-compatible)
 
@@ -165,4 +222,4 @@ After that, GitHub Releases trigger the publish workflow automatically.
 ## Links
 
 - Python sleap-io: https://github.com/talmolab/sleap-io
-- Docs: https://io.sleap.ai
+- Docs: https://iojs.sleap.ai

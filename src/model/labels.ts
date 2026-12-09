@@ -12,13 +12,38 @@ import type {
 } from "./instance.js";
 import { Skeleton, Node, Edge, Symmetry } from "./skeleton.js";
 import { SuggestionFrame } from "./suggestions.js";
+import { PreviewFrame } from "./preview.js";
 import { Video } from "./video.js";
 import {
   type RecordingSession,
   cloneRecordingSession,
   injectSessionFrameResolver,
 } from "./camera.js";
-import type { Identity } from "./identity.js";
+import { Identity } from "./identity.js";
+import { Embedding } from "./embedding.js";
+import type { Category } from "./category.js";
+import type { SlpSourceFormat } from "../codecs/slp/format3.js";
+import { ColumnCarry } from "../codecs/slp/column-carry.js";
+import {
+  buildColumnCarry,
+  POSE_TABLES,
+  type UnknownColumns,
+} from "../codecs/slp/carry-read.js";
+import { hasSkippedInstanceRows } from "../codecs/slp/columnar.js";
+import {
+  checkLegacyPointsOptions,
+  cleanInstanceLegacyPoints,
+  cleanLegacyPointTable,
+  countLegacyCleanup,
+  type LegacyHidden,
+} from "../codecs/slp/legacy-points.js";
+import { copySourceMark } from "./source-mark.js";
+
+/** Give a copied record the source mark of its original, and return it. */
+function withSourceMark<T extends object>(from: object, to: T): T {
+  copySourceMark(from, to);
+  return to;
+}
 import { toDict } from "../codecs/dictionary.js";
 import { labelsFromNumpy } from "../codecs/numpy.js";
 import { type LazyDataStore, LazyFrameList } from "./lazy.js";
@@ -156,6 +181,39 @@ interface DeferredInstanceRef {
   instance: Instance | null;
 }
 
+/** A copy of an identity, with its own metadata object. */
+function copyIdentity(identity: Identity): Identity {
+  return new Identity({
+    name: identity.name,
+    color: identity.color,
+    metadata: structuredClone(identity.metadata ?? {}),
+  });
+}
+
+/**
+ * Give a copied instance the identity and category (with their scores and
+ * embeddings) of the instance it copies. `identityMap` maps the identities of
+ * the source labels to those of the copy, when the copy has its own.
+ */
+function copyDetectionLinks(
+  from: Instance | PredictedInstance,
+  to: Instance | PredictedInstance,
+  identityMap?: Map<Identity, Identity>,
+): void {
+  to.identity = from.identity
+    ? (identityMap?.get(from.identity) ?? from.identity)
+    : (from.identity ?? null);
+  to.identityScore = from.identityScore ?? null;
+  to.identityEmbedding = from.identityEmbedding
+    ? new Embedding(from.identityEmbedding.vector)
+    : null;
+  to.category = from.category ?? null;
+  to.categoryScore = from.categoryScore ?? null;
+  to.categoryEmbedding = from.categoryEmbedding
+    ? new Embedding(from.categoryEmbedding.vector)
+    : null;
+}
+
 export class Labels {
   labeledFrames: LabeledFrame[];
   videos: Video[];
@@ -165,6 +223,43 @@ export class Labels {
   sessions: RecordingSession[];
   provenance: Record<string, unknown>;
   identities: Identity[];
+  /**
+   * The category catalog, in order, with each category's metadata (Python
+   * sleap-io's `Labels.categories`). Detections name their category with a
+   * string (`instance.category`); a string matches the first entry of that
+   * name. The SLP and analysis HDF5 readers fill it from the file, and the
+   * writers write it first, then any other category a detection names, so
+   * metadata and categories no detection uses survive a round trip.
+   */
+  categories: Category[];
+  previewFrames: PreviewFrame[];
+
+  /**
+   * The signature of `categories` as read from a file (or as a full save
+   * marked as written to that file recorded it, see `markSavedToSource`),
+   * for the in-place save's check that the catalog did not change (see
+   * `buildExpectedSidecars`); `undefined` for labels not read from a file.
+   * Carried by {@link copy} and {@link extract}.
+   * @internal
+   */
+  _loadedCategories: string | null | undefined = undefined;
+
+  /**
+   * The linked instances of the labels' source file by `/instances` row, as
+   * read (or as a marked eager save to the source wrote them): the in-place
+   * check refuses when one of them is no longer at its row (moved, replaced
+   * or removed). @internal
+   */
+  _linkedRows: Map<number, object> | undefined = undefined;
+
+  /**
+   * Set when a save of lazy labels with links was marked as written to the
+   * source: the lazy writer copies the store's links, not edits of frames
+   * already read, so what the file's links hold is unknown and the in-place
+   * check refuses until an eager save to the source is marked or the labels
+   * are read again. @internal
+   */
+  _sourceLinksUnknown = false;
 
   // Static ROIs: not tied to any specific frame (e.g., arena boundaries).
   _staticRois: ROI[];
@@ -173,6 +268,143 @@ export class Labels {
   _lazyFrameList: LazyFrameList | null = null;
   /** @internal Lazy data store holding raw HDF5 data. */
   _lazyDataStore: LazyDataStore | null = null;
+
+  /**
+   * Set when the labels were loaded from a file in SLP format 3.0: its format,
+   * what it holds that the 2.x layout cannot store, and the caller's
+   * `format3` choice. With `access: "keep"` (the default) a save keeps format
+   * 3.0; with `"view"` every SLP writer refuses the labels; with `"edit"`
+   * writers save the 2.x layout and drop those fields. `null` for labels from
+   * 1.x/2.x files or built in memory. Carried by {@link copy} and
+   * {@link extract}. The choice also travels with each frame, instance and
+   * annotation read from the file (see `model/source-mark.ts`); writers decide
+   * record by record.
+   *
+   * After saving edit-loaded labels over their source file, set this to
+   * `null`: the file is now in the 2.x layout, and the in-place save functions
+   * then patch it as a 2.x file.
+   */
+  sourceFormat: SlpSourceFormat | null = null;
+
+  /**
+   * The SLP layout these labels were last saved to their source file in
+   * (`"v2"` or `"v3"`), or `null` (updated only by a save marked with
+   * `savedToSource: true` or via `markSavedToSource`). A later save with
+   * `slpVersion: "auto"` keeps that layout: labels saved to their source in
+   * format 3.0 stay in format 3.0, and labels saved to their source in the 2.x
+   * layout go back to the content rule. Carried by {@link copy} and
+   * {@link extract}.
+   * @internal
+   */
+  _slpLayout: "v2" | "v3" | null = null;
+
+  /**
+   * Set when the labels were loaded from an SLP file older than format 3.0
+   * with `cleanLegacyPoints: false`: their hidden points with coordinates are
+   * the file's stale positions, not occluded estimates, so a save with
+   * `slpVersion: "auto"` keeps the 2.x layout for them (as Python sleap-io's
+   * `Labels._raw_legacy_points`). Carried by {@link copy}, {@link extract} and
+   * {@link materialize}; cleared by {@link cleanLegacyPoints} or a format 3.0
+   * save to the source (`savedToSource: true` / `markSavedToSource`).
+   * @internal
+   */
+  _rawLegacyPoints = false;
+
+  /** @internal See {@link sourceFormatId}. */
+  _sourceFormatId: number | null = null;
+
+  /**
+   * The SLP `format_id` of the file the labels were loaded from or last saved
+   * to as their source (`savedToSource: true` / `markSavedToSource`), as
+   * Python sleap-io's `Labels.source_format_id`. `null` for labels built in
+   * memory or loaded from another format. Below 3.0, the labels came from a
+   * file older than format 3.0 (a file without a `format_id` counts as 1.0),
+   * whose hidden coordinates the readers clear by default (see
+   * {@link cleanLegacyPoints}); the value stays below 3.0 after a clean-up.
+   *
+   * It follows the labels through {@link copy}, {@link extract} and
+   * {@link materialize}; {@link merge} keeps the value of the labels merged
+   * into. New `Labels` built from the frames of loaded labels start with
+   * `null`. A save to the source in format 3.0 sets it to 3.0; a save to the
+   * source in the 2.x layout keeps a value below 3.0 and otherwise leaves
+   * `null`, so labels built in memory are never taken for an old file. Copies
+   * saved without `savedToSource: true` leave it unchanged.
+   */
+  get sourceFormatId(): number | null {
+    return this._sourceFormatId;
+  }
+
+  /**
+   * Clean up, in memory, the points of labels loaded from an SLP file older
+   * than format 3.0, as the readers do on load by default and as Python
+   * sleap-io's `Labels.clean_legacy_points`: hidden points lose their stale
+   * coordinates (SLEAP keeps the last position of a node it hides) and visible
+   * points without coordinates become hidden. With `legacyHidden: "absent"`
+   * (the default) hidden points stay labelled (`PointState.ABSENT`); with
+   * `"unlabeled"` they become not labelled (`PointState.UNLABELED`).
+   *
+   * Labels read with the default cleanup have nothing left to clean (with
+   * `"absent"`, this returns 0); labels read with `cleanLegacyPoints: false`
+   * are cleaned now, and a later `slpVersion: "auto"` save no longer treats
+   * their hidden coordinates as an old file's stale positions.
+   *
+   * Does nothing, and returns 0, unless {@link sourceFormatId} is below 3.0:
+   * labels loaded from (or last saved to their source in) format 3.0, and
+   * labels built in memory, are left as they are, since their hidden points
+   * with coordinates are occluded estimates.
+   *
+   * @param legacyHidden `"absent"` (default) or `"unlabeled"`.
+   * @returns The number of points changed. For lazy labels the store's point
+   *   tables are cleaned, and so are the frames already read from them.
+   * @throws {TypeError} If `legacyHidden` is not `"absent"` or `"unlabeled"`.
+   */
+  cleanLegacyPoints(legacyHidden: LegacyHidden = "absent"): number {
+    const { hidden } = checkLegacyPointsOptions({ legacyHidden });
+    const source = this._sourceFormatId;
+    if (source === null || source >= 3.0) return 0;
+    this._rawLegacyPoints = false;
+    const unlabeled = hidden === "unlabeled";
+    const store = this.isLazy ? this._lazyDataStore : null;
+    if (store) {
+      store.rawLegacyPoints = false;
+      let changed = 0;
+      for (const key of ["pointsData", "predPointsData"] as const) {
+        changed += countLegacyCleanup(store[key], unlabeled);
+        store[key] = cleanLegacyPointTable(store[key], { clean: true, hidden });
+      }
+      // Frames already materialized are the same rows: clean them too (they
+      // are counted above), or a later materialize() would bring back their
+      // stale positions as occluded estimates.
+      const frames = this._lazyFrameList;
+      if (frames) {
+        for (const frame of [
+          ...frames._cachedFrames(),
+          ...frames._supplementary,
+        ]) {
+          for (const inst of frame.instances) {
+            cleanInstanceLegacyPoints(inst, unlabeled);
+          }
+        }
+      }
+      return changed;
+    }
+    let changed = 0;
+    for (const frame of this.labeledFrames) {
+      for (const inst of frame.instances) {
+        changed += cleanInstanceLegacyPoints(inst, unlabeled);
+      }
+    }
+    return changed;
+  }
+
+  /**
+   * Unknown table columns kept from a format 3.0 file, which a format 3.0
+   * save writes back while their rows line up with the records (see
+   * `codecs/slp/column-carry.ts`). Carried by {@link copy} and
+   * {@link extract}, where a save then drops them with a warning.
+   * @internal
+   */
+  _carriedColumns: ColumnCarry | null = null;
 
   // Index caches (excluded from serialization, rebuilt on demand)
   private _frameIndex: Map<Video, Map<number, LabeledFrame>> | null = null;
@@ -204,6 +436,8 @@ export class Labels {
     provenance?: Record<string, unknown>;
     rois?: ROI[];
     identities?: Identity[];
+    categories?: Category[];
+    previewFrames?: PreviewFrame[];
   }) {
     this.labeledFrames = options?.labeledFrames ?? [];
     this.videos = options?.videos ?? [];
@@ -214,6 +448,8 @@ export class Labels {
     this.provenance = options?.provenance ?? {};
     this._staticRois = options?.rois ?? [];
     this.identities = options?.identities ?? [];
+    this.categories = options?.categories ?? [];
+    this.previewFrames = options?.previewFrames ?? [];
 
     if (!this.videos.length && this.labeledFrames.length) {
       const uniqueVideos = new Map<string | Video, Video>();
@@ -668,12 +904,33 @@ export class Labels {
   materialize(): void {
     if (!this._lazyFrameList) return;
     const store = this._lazyDataStore;
+    // The frame of each `/frames` row, for the unknown columns kept.
+    const rowFrames =
+      store?.unknownColumns || store?.annotationCarry
+        ? Array.from({ length: store.frameCount }, (_, i) =>
+            this._lazyFrameList?.at(i),
+          )
+        : null;
     this.labeledFrames = this._lazyFrameList.toArray();
     this._lazyFrameList = null;
     this._lazyDataStore = null;
+    // Every frame is read now: the store knows each linked instance's row.
+    if (store?._linkedRows.size) this._linkedRows = new Map(store._linkedRows);
 
-    // Resolve deferred instance references on per-frame annotations
-    const allInstances = this.labeledFrames.flatMap((f) => f.instances);
+    // Resolve deferred instance references on per-frame annotations. Links
+    // are `/instances` rows; when the store skipped rows (a 3.0 instance type
+    // other than user or predicted), index by row, with holes.
+    let allInstances: Array<Instance | PredictedInstance> =
+      this.labeledFrames.flatMap((f) => f.instances);
+    if (store && hasSkippedInstanceRows(store.instancesData)) {
+      const byRow: Array<Instance | PredictedInstance> = [];
+      for (const inst of allInstances) {
+        const row = store._instanceRow.get(inst);
+        if (row !== undefined) byRow[row] = inst;
+      }
+      byRow.length = (store.instancesData.instance_type ?? []).length;
+      allInstances = byRow;
+    }
     for (const lf of this.labeledFrames) {
       for (const ann of [
         ...lf.centroids,
@@ -684,7 +941,8 @@ export class Labels {
         if (
           ann._instanceIdx !== null &&
           ann._instanceIdx >= 0 &&
-          ann._instanceIdx < allInstances.length
+          ann._instanceIdx < allInstances.length &&
+          allInstances[ann._instanceIdx]
         ) {
           ann.instance = allInstances[ann._instanceIdx];
           ann._instanceIdx = null;
@@ -694,7 +952,12 @@ export class Labels {
         if (li._objectInstanceIdxs) {
           for (const [labelId, instIdx] of li._objectInstanceIdxs) {
             const obj = li.objects.get(labelId);
-            if (obj && instIdx >= 0 && instIdx < allInstances.length) {
+            if (
+              obj &&
+              instIdx >= 0 &&
+              instIdx < allInstances.length &&
+              allInstances[instIdx]
+            ) {
               obj.instance = allInstances[instIdx];
             }
           }
@@ -706,6 +969,41 @@ export class Labels {
     // Keep undistributed ROIs as static ROIs
     if (store) {
       this._staticRois = store._undistributedRois;
+    }
+
+    // Unknown columns kept from a format 3.0 file now follow the frames and
+    // instances materialized from their rows (see column-carry.ts).
+    if (store && rowFrames) {
+      const byRow: Array<Instance | PredictedInstance | undefined> = new Array(
+        (store.instancesData.instance_type ?? []).length,
+      );
+      for (const frame of rowFrames) {
+        for (const inst of frame?.instances ?? []) {
+          const row = store._instanceRow.get(inst as Instance);
+          if (row !== undefined) byRow[row] = inst;
+        }
+      }
+      const pose =
+        buildColumnCarry(
+          (store.unknownColumns ?? {}) as UnknownColumns,
+          {
+            frames: rowFrames,
+            instances: byRow,
+            instanceRows: {
+              type: store.instancesData.instance_type ?? [],
+              start: store.instancesData.point_id_start ?? [],
+              end: store.instancesData.point_id_end ?? [],
+            },
+            nPoints: (store.pointsData.x ?? []).length,
+            nPredPoints: (store.predPointsData.x ?? []).length,
+            pointsOf: (inst) => (inst as Instance)._xy,
+          },
+          POSE_TABLES,
+        ) ?? new ColumnCarry();
+      for (const [table, carried] of store.annotationCarry?.tables ?? []) {
+        pose.tables.set(table, carried);
+      }
+      this._carriedColumns = pose.size > 0 ? pose : null;
     }
   }
 
@@ -1174,6 +1472,12 @@ export class Labels {
         roi.video = videoMap.get(roi.video)!;
     }
 
+    // Update preview frames
+    for (const pf of this.previewFrames) {
+      const mapped = videoMap.get(pf.video);
+      if (mapped) pf.video = mapped;
+    }
+
     this.videos = this.videos.map((v) => videoMap!.get(v) ?? v);
 
     // Frame index is keyed by video identity, so must be rebuilt
@@ -1202,6 +1506,9 @@ export class Labels {
     this.suggestions = this.suggestions.filter((s) => !toRemove.has(s.video));
     this._staticRois = this._staticRois.filter(
       (roi) => !roi.video || !toRemove.has(roi.video),
+    );
+    this.previewFrames = this.previewFrames.filter(
+      (pf) => !toRemove.has(pf.video),
     );
     this.videos = this.videos.filter((v) => !toRemove.has(v));
 
@@ -1274,7 +1581,14 @@ export class Labels {
       return nt;
     });
 
-    // Helper: clone an instance with remapped skeleton/track
+    // The copy's identities, and the instances' identities mapped onto them.
+    const newIdentities = this.identities.map(copyIdentity);
+    const identityMap = new Map<Identity, Identity>(
+      this.identities.map((id, i) => [id, newIdentities[i]]),
+    );
+
+    // Helper: clone an instance with remapped skeleton/track, keeping its
+    // identity and category.
     const cloneInstance = (
       inst: Instance | PredictedInstance,
     ): Instance | PredictedInstance => {
@@ -1284,30 +1598,35 @@ export class Labels {
         ? (trackMap.get(inst.track) ?? inst.track)
         : null;
       if (inst instanceof PredictedInstance) {
-        return new PredictedInstance({
+        const np = new PredictedInstance({
           points: newPoints as any,
           skeleton: newSkeleton,
           track: newTrack,
           score: inst.score,
           trackingScore: inst.trackingScore,
+          metadata: inst.metadata,
         });
+        copyDetectionLinks(inst, np, identityMap);
+        return withSourceMark(inst, np);
       }
       const ni = new Instance({
         points: newPoints,
         skeleton: newSkeleton,
         track: newTrack,
         trackingScore: inst.trackingScore,
+        metadata: inst.metadata,
       });
+      copyDetectionLinks(inst, ni, identityMap);
       // fromPredicted can't be fully remapped (would need global instance identity),
       // so we leave it null on the copy.
-      return ni;
+      return withSourceMark(inst, ni);
     };
 
     // Helper: clone ancillary items by stripping object refs, structuredClone, then remap
     const cloneAncillary = <T extends object>(items: T[]): T[] =>
       items.map((item) => {
         const saved: [string, any][] = [];
-        for (const key of ["video", "track", "instance"] as const) {
+        for (const key of ["video", "track", "instance", "identity"] as const) {
           if (key in item && (item as any)[key] != null) {
             saved.push([key, (item as any)[key]]);
             (item as any)[key] = null;
@@ -1347,6 +1666,8 @@ export class Labels {
           else if (key === "track")
             (clone as any).track = trackMap.get(val) ?? val;
           else if (key === "instance") (clone as any).instance = null;
+          else if (key === "identity")
+            (clone as any).identity = identityMap.get(val) ?? val;
         }
         if (objectRefs) {
           for (const [id, [track]] of objectRefs) {
@@ -1357,7 +1678,7 @@ export class Labels {
             }
           }
         }
-        return clone;
+        return withSourceMark(item, clone);
       });
 
     let labelsCopy: Labels;
@@ -1367,6 +1688,11 @@ export class Labels {
       // Annotations are stored on the lazy store's per-frame dicts
       // and will be attached to frames when they are materialized.
       const newStore = this._lazyDataStore!.copy();
+      // The store resolves its instances' identity links through its own
+      // catalog: point it at the copy's identities.
+      newStore.identities = (newStore.identities ?? this.identities).map(
+        (id) => identityMap.get(id) ?? copyIdentity(id),
+      );
       newStore.videos = newVideos;
       newStore.skeletons = newSkeletons;
       newStore.tracks = newTracks;
@@ -1377,7 +1703,7 @@ export class Labels {
       if (this._lazyFrameList?._supplementary.length) {
         newLazyFrames._supplementary = this._lazyFrameList._supplementary.map(
           (lf) => {
-            return new LabeledFrame({
+            const frame = new LabeledFrame({
               video: videoMap.get(lf.video) ?? lf.video,
               frameIdx: lf.frameIdx,
               instances: lf.instances.map(cloneInstance),
@@ -1387,7 +1713,9 @@ export class Labels {
               masks: cloneAncillary(lf.masks) as SegmentationMask[],
               labelImages: cloneAncillary(lf.labelImages) as LabelImage[],
               rois: cloneAncillary(lf.rois) as ROI[],
+              metadata: lf.metadata,
             });
+            return withSourceMark(lf, frame);
           },
         );
       }
@@ -1414,7 +1742,20 @@ export class Labels {
           cloneRecordingSession(s, { videoMap }),
         ),
         provenance: { ...this.provenance },
-        identities: structuredClone(this.identities),
+        identities: newIdentities,
+        categories: this.categories.map((c) => c.copy()),
+        previewFrames: this.previewFrames.map(
+          (pf) =>
+            new PreviewFrame({
+              video: videoMap.get(pf.video) ?? pf.video,
+              frameIdx: pf.frameIdx,
+              origWidth: pf.origWidth,
+              origHeight: pf.origHeight,
+              width: pf.width,
+              height: pf.height,
+              data: pf.data.slice(),
+            }),
+        ),
       });
 
       labelsCopy._lazyDataStore = newStore;
@@ -1440,7 +1781,9 @@ export class Labels {
           masks: cloneAncillary(f.masks) as SegmentationMask[],
           labelImages: cloneAncillary(f.labelImages) as LabelImage[],
           rois: cloneAncillary(f.rois) as ROI[],
+          metadata: f.metadata,
         });
+        copySourceMark(f, nf);
         frameMap.set(f, nf);
         return nf;
       });
@@ -1467,10 +1810,30 @@ export class Labels {
         ),
         provenance: { ...this.provenance },
         rois: cloneAncillary(this._staticRois),
-        identities: structuredClone(this.identities),
+        identities: newIdentities,
+        categories: this.categories.map((c) => c.copy()),
+        previewFrames: this.previewFrames.map(
+          (pf) =>
+            new PreviewFrame({
+              video: videoMap.get(pf.video) ?? pf.video,
+              frameIdx: pf.frameIdx,
+              origWidth: pf.origWidth,
+              origHeight: pf.origHeight,
+              width: pf.width,
+              height: pf.height,
+              data: pf.data.slice(),
+            }),
+        ),
       });
       injectSessionFrameResolver(labelsCopy);
     }
+
+    labelsCopy.sourceFormat = this.sourceFormat;
+    labelsCopy._loadedCategories = this._loadedCategories;
+    labelsCopy._slpLayout = this._slpLayout;
+    labelsCopy._rawLegacyPoints = this._rawLegacyPoints;
+    labelsCopy._sourceFormatId = this._sourceFormatId;
+    labelsCopy._carriedColumns = this._carriedColumns;
 
     if (options?.openVideos !== undefined) {
       for (const video of labelsCopy.videos) {
@@ -1831,6 +2194,7 @@ export class Labels {
         track: mappedTrack,
         trackingScore: predicted.trackingScore,
         fromPredicted: predicted.fromPredicted,
+        metadata: predicted.metadata,
       });
     } else {
       newInstance = new Instance({
@@ -1839,8 +2203,11 @@ export class Labels {
         track: mappedTrack,
         trackingScore: instance.trackingScore,
         fromPredicted: instance.fromPredicted,
+        metadata: instance.metadata,
       });
     }
+    copyDetectionLinks(instance, newInstance);
+    copySourceMark(instance, newInstance);
     if (memo !== undefined) memo.set(instance, newInstance);
     return newInstance;
   }
@@ -1897,6 +2264,17 @@ export class Labels {
     } = {},
   ): Promise<MergeResult> {
     // ----- §6.2 coercion (BEFORE the try: throws PROPAGATE) -----------------
+    // Labels with no frames yet take on the mark of labels loaded raw from an
+    // old file (see `sourceFormatId`) when those are merged in, so the stale
+    // hidden positions they then hold aren't saved as occluded estimates, as
+    // Python sleap-io's `merge` does.
+    const otherSource = other._sourceFormatId;
+    const adoptRawLegacy =
+      this.labeledFrames.length === 0 &&
+      !this._lazyFrameList &&
+      other._rawLegacyPoints &&
+      otherSource !== null &&
+      otherSource < 3.0;
     const skeletonMatcher = coerceSkeletonMatcher(opts.skeleton);
     const videoMatcher = coerceVideoMatcher(opts.video);
     const trackMatcher = coerceTrackMatcher(opts.track);
@@ -2151,7 +2529,9 @@ export class Labels {
             frameIdx: mappedFrameIdx,
             instances: [],
             isNegative: otherFrame.isNegative,
+            metadata: otherFrame.metadata,
           });
+          copySourceMark(otherFrame, newFrame);
           const instanceMemo = new Map<object, object>();
           for (const inst of otherFrame.instances) {
             newFrame.instances.push(
@@ -2249,6 +2629,14 @@ export class Labels {
         }
       }
 
+      // Category catalog: union by name; the entries of these labels win.
+      const categoryNames = new Set(this.categories.map((c) => c.name));
+      for (const category of other.categories) {
+        if (categoryNames.has(category.name)) continue;
+        categoryNames.add(category.name);
+        this.categories.push(category.copy());
+      }
+
       // ----- §6.9 success tail --------------------------------------------
       mergeRecord.result = {
         frames_merged: result.framesMerged,
@@ -2276,6 +2664,15 @@ export class Labels {
 
     // Mutations occurred above (videos/tracks/skeletons/frames/suggestions).
     this._invalidateIndices();
+    if (adoptRawLegacy) {
+      // As in Python, where the source format id alone says where labels
+      // came from: the target now counts as read raw from the old file, also
+      // when it was itself read from (or saved as) format 3.0 and emptied.
+      this._sourceFormatId = otherSource;
+      this._rawLegacyPoints = true;
+      this.sourceFormat = null;
+      this._slpLayout = null;
+    }
 
     // ----- §6.11 final tail (OUTSIDE try, always runs) --------------------
     progressCallback?.(total, total, "Merge complete");
@@ -2920,11 +3317,90 @@ export class Labels {
     }
 
     labels.suggestions.push(...suggestions);
+
+    // Copy preview frames belonging to the extracted videos.
+    let previewFrames = this.previewFrames.filter((pf) =>
+      extractedVideos.has(pf.video),
+    );
+    if (copy) {
+      previewFrames = previewFrames.map(
+        (pf) =>
+          new PreviewFrame({
+            video: pf.video,
+            frameIdx: pf.frameIdx,
+            origWidth: pf.origWidth,
+            origHeight: pf.origHeight,
+            width: pf.width,
+            height: pf.height,
+            data: pf.data.slice(),
+          }),
+      );
+    }
+    for (const pf of previewFrames) {
+      for (const vid of labels.videos) {
+        if (vid.matchesContent(pf.video) && vid.matchesPath(pf.video)) {
+          pf.video = vid;
+          break;
+        }
+      }
+    }
+    labels.previewFrames.push(...previewFrames);
+
+    // Keep the catalog entries of the categories the extracted detections
+    // use, as Python's extract keeps their Category objects.
+    const used = new Set<string>();
+    for (const lf of labels.labeledFrames) {
+      for (const det of [
+        ...lf.instances,
+        ...lf.centroids,
+        ...lf.bboxes,
+        ...lf.masks,
+        ...lf.rois,
+      ]) {
+        if (det.category) used.add(det.category);
+      }
+    }
+    labels.categories = this.categories
+      .filter((c) => used.has(c.name))
+      .map((c) => (copy ? c.copy() : c));
+
+    // The identities the extracted detections use, in catalog order (then any
+    // not in the catalog), as Python's extract keeps them: copies, with the
+    // detections pointing at the copies, when `copy` is set.
+    const detections = labels.labeledFrames.flatMap((lf) => [
+      ...lf.instances,
+      ...lf.centroids,
+      ...lf.bboxes,
+      ...lf.masks,
+      ...lf.rois,
+    ]) as Array<{ identity?: Identity | null }>;
+    const usedIds = new Set<Identity>();
+    for (const det of detections) if (det.identity) usedIds.add(det.identity);
+    const orderedIds = [
+      ...this.identities.filter((id) => usedIds.has(id)),
+      ...[...usedIds].filter((id) => !this.identities.includes(id)),
+    ];
+    if (copy) {
+      const idMap = new Map(orderedIds.map((id) => [id, copyIdentity(id)]));
+      for (const det of detections) {
+        if (det.identity) det.identity = idMap.get(det.identity) ?? null;
+      }
+      labels.identities = orderedIds.map((id) => idMap.get(id) as Identity);
+    } else {
+      labels.identities = orderedIds;
+    }
+
     labels.update();
 
     labels.provenance = { ...labels.provenance };
     labels.provenance.source_labels =
       (this.provenance.filename as string | undefined) ?? null;
+    labels.sourceFormat = this.sourceFormat;
+    labels._loadedCategories = this._loadedCategories;
+    labels._slpLayout = this._slpLayout;
+    labels._rawLegacyPoints = this._rawLegacyPoints;
+    labels._sourceFormatId = this._sourceFormatId;
+    labels._carriedColumns = this._carriedColumns;
 
     return labels;
   }
@@ -3072,20 +3548,26 @@ export class Labels {
       const newTrack = mapTrack(inst.track);
       if (inst.constructor === PredictedInstance) {
         const predicted = inst as PredictedInstance;
-        return new PredictedInstance({
+        const np = new PredictedInstance({
           points: newPoints as unknown as PredictedPointsArray,
           skeleton: newSkeleton,
           track: newTrack,
           score: predicted.score,
           trackingScore: predicted.trackingScore,
+          metadata: predicted.metadata,
         });
+        copyDetectionLinks(inst, np);
+        return withSourceMark(inst, np);
       }
-      return new Instance({
+      const ni = new Instance({
         points: newPoints,
         skeleton: newSkeleton,
         track: newTrack,
         trackingScore: inst.trackingScore,
+        metadata: inst.metadata,
       });
+      copyDetectionLinks(inst, ni);
+      return withSourceMark(inst, ni);
     };
 
     // Clone an ancillary annotation: shallow-clone preserving prototype, then
@@ -3108,6 +3590,14 @@ export class Labels {
         if ("instance" in anyClone) {
           anyClone.instance = null;
         }
+        // Per-record metadata (bounding boxes): an independent dictionary.
+        if (
+          anyClone.metadata !== null &&
+          typeof anyClone.metadata === "object" &&
+          !Array.isArray(anyClone.metadata)
+        ) {
+          anyClone.metadata = { ...(anyClone.metadata as object) };
+        }
         // LabelImage: copy the objects Map and remap nested track refs.
         if ("objects" in anyClone && anyClone.objects instanceof Map) {
           const oldObjects = anyClone.objects as Map<
@@ -3125,11 +3615,12 @@ export class Labels {
           }
           anyClone.objects = newObjects;
         }
-        return clone;
+        return withSourceMark(item, clone);
       });
 
-    return frames.map(
-      (f) =>
+    return frames.map((f) =>
+      withSourceMark(
+        f,
         new LabeledFrame({
           video: mapVideo(f.video),
           frameIdx: f.frameIdx,
@@ -3140,7 +3631,9 @@ export class Labels {
           masks: cloneAncillary(f.masks) as SegmentationMask[],
           labelImages: cloneAncillary(f.labelImages) as LabelImage[],
           rois: cloneAncillary(f.rois) as ROI[],
+          metadata: f.metadata,
         }),
+      ),
     );
   }
 

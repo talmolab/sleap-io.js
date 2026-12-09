@@ -38,6 +38,30 @@ import {
 import { LabeledFrame } from "../../src/model/labeled-frame.js";
 import { Skeleton } from "../../src/model/skeleton.js";
 import { Video } from "../../src/model/video.js";
+import { Identity } from "../../src/model/identity.js";
+import { Embedding } from "../../src/model/embedding.js";
+import { UserCentroid, PredictedCentroid } from "../../src/model/centroid.js";
+import { UserBoundingBox, PredictedBoundingBox } from "../../src/model/bbox.js";
+import { UserROI, PredictedROI } from "../../src/model/roi.js";
+import {
+  SegmentationMask,
+  UserSegmentationMask,
+  PredictedSegmentationMask,
+  encodeRle,
+} from "../../src/model/mask.js";
+import {
+  UserLabelImage,
+  PredictedLabelImage,
+  type LabelImageObjectInfo,
+} from "../../src/model/label-image.js";
+import {
+  Camera,
+  CameraGroup,
+  FrameGroup,
+  InstanceGroup,
+  RecordingSession,
+} from "../../src/model/camera.js";
+import { Instance3D, PredictedInstance3D } from "../../src/model/instance3d.js";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import fs from "node:fs";
@@ -1512,4 +1536,1563 @@ describe("Analysis HDF5 differential parity with Python fixtures", () => {
       }
     });
   }
+});
+
+// =============================================================================
+// 7. SLP 3.0 v3-Bridge Format Tests
+// =============================================================================
+
+describe("Analysis HDF5 v3-bridge: point states, includeOccluded, verified, user vs predicted", () => {
+  it("writes & round-trips all 4 PointStates with includeOccluded=false and true (matlab + standard)", async () => {
+    const skel = new Skeleton({
+      nodes: ["vis", "occ", "abs", "unlab"],
+      name: "states4",
+    });
+    const video = new Video({ filename: "video.mp4" });
+    const track = new Track("mouse1");
+
+    const userInst = new Instance({
+      points: [
+        { xy: [10, 20], visible: true, complete: true, labeled: true },
+        { xy: [30, 40], visible: false, complete: false, labeled: true }, // OCCLUDED
+        {
+          xy: [Number.NaN, Number.NaN],
+          visible: false,
+          complete: false,
+          labeled: true,
+        }, // ABSENT
+        {
+          xy: [Number.NaN, Number.NaN],
+          visible: false,
+          complete: false,
+          labeled: false,
+        }, // UNLABELED
+      ],
+      skeleton: skel,
+      track,
+    });
+
+    const predInst = new PredictedInstance({
+      points: [
+        {
+          xy: [11, 21],
+          visible: true,
+          complete: false,
+          labeled: true,
+          score: 0.91,
+        },
+        {
+          xy: [31, 41],
+          visible: false,
+          complete: false,
+          labeled: true,
+          score: 0.42,
+        }, // OCCLUDED
+        {
+          xy: [Number.NaN, Number.NaN],
+          visible: false,
+          complete: false,
+          labeled: true,
+          score: Number.NaN,
+        }, // ABSENT
+        {
+          xy: [Number.NaN, Number.NaN],
+          visible: false,
+          complete: false,
+          labeled: false,
+          score: Number.NaN,
+        }, // UNLABELED
+      ],
+      skeleton: skel,
+      track,
+      score: 0.87,
+      trackingScore: 0.77,
+    });
+
+    const labels = new Labels({
+      labeledFrames: [
+        new LabeledFrame({ video, frameIdx: 0, instances: [userInst] }),
+        new LabeledFrame({ video, frameIdx: 1, instances: [predInst] }),
+      ],
+      videos: [video],
+      skeletons: [skel],
+      tracks: [track],
+    });
+
+    for (const preset of ["matlab", "standard"] as const) {
+      // 1) Default includeOccluded=false: occluded coords masked to NaN in tracks.
+      const bytesMasked = await saveAnalysisH5ToBytes(labels, { preset });
+      {
+        const { file, close } = await openH5File(bytesMasked);
+        try {
+          const tracksDs = file.get("tracks") as any;
+          expect(Number(tracksDs.attrs["include_occluded"].value)).toBe(0);
+          const statesDs = file.get("point_states") as any;
+          expect(statesDs).not.toBeNull();
+          expect(statesDs.dtype).toBe("<b");
+          expect(
+            JSON.parse(String(statesDs.attrs["state_names"].value)),
+          ).toEqual(["unlabeled", "occluded", "visible", "absent"]);
+          expect(file.get("point_labeled")).not.toBeNull();
+          expect(file.get("point_verified")).not.toBeNull();
+          expect(file.get("instance_is_predicted")).not.toBeNull();
+        } finally {
+          close();
+        }
+      }
+      const loadedMasked = await loadAnalysisH5(bytesMasked);
+      expect(loadedMasked.labeledFrames.length).toBe(2);
+      const u0 = loadedMasked.labeledFrames[0].instances[0];
+      const p1 = loadedMasked.labeledFrames[1].instances[0];
+      expect(u0 instanceof PredictedInstance).toBe(false);
+      expect(p1 instanceof PredictedInstance).toBe(true);
+      expect(u0.points[0].visible).toBe(true);
+      expect(u0.points[0].complete).toBe(true);
+      expect(u0.points[0].xy).toEqual([10, 20]);
+      // Occluded was masked to NaN when includeOccluded=false
+      expect(u0.points[1].visible).toBe(false);
+      expect(u0.points[1].labeled).toBe(true);
+      expect(Number.isNaN(u0.points[1].xy[0])).toBe(true);
+      // Absent
+      expect(u0.points[2].visible).toBe(false);
+      expect(u0.points[2].labeled).toBe(true);
+      expect(Number.isNaN(u0.points[2].xy[0])).toBe(true);
+      // Unlabeled
+      expect(u0.points[3].visible).toBe(false);
+      expect(u0.points[3].labeled).toBe(false);
+      expect(u0.nUnlabeled).toBe(1);
+
+      // 2) includeOccluded=true: occluded coords survive round-trip!
+      const bytesOcc = await saveAnalysisH5ToBytes(labels, {
+        preset,
+        includeOccluded: true,
+      });
+      {
+        const { file, close } = await openH5File(bytesOcc);
+        try {
+          const tracksDs = file.get("tracks") as any;
+          expect(Number(tracksDs.attrs["include_occluded"].value)).toBe(1);
+        } finally {
+          close();
+        }
+      }
+      const loadedOcc = await loadAnalysisH5(bytesOcc);
+      const u0Occ = loadedOcc.labeledFrames[0].instances[0];
+      const p1Occ = loadedOcc.labeledFrames[1]
+        .instances[0] as PredictedInstance;
+      expect(u0Occ.points[1].visible).toBe(false);
+      expect(u0Occ.points[1].labeled).toBe(true);
+      expect(u0Occ.points[1].xy).toEqual([30, 40]);
+      // Default numpy() still returns NaN for invisible points; invisibleAsNaN:false returns [30, 40].
+      expect(Number.isNaN(u0Occ.numpy()[1][0])).toBe(true);
+      expect(u0Occ.numpy({ invisibleAsNaN: false })[1]).toEqual([30, 40]);
+      // Predicted occluded point also keeps xy and score
+      expect(p1Occ.points[1].visible).toBe(false);
+      expect(p1Occ.points[1].labeled).toBe(true);
+      expect(p1Occ.points[1].xy).toEqual([31, 41]);
+      expect(p1Occ.points[1].score).toBeCloseTo(0.42, 6);
+      expect(p1Occ.score).toBeCloseTo(0.87, 6);
+      expect(p1Occ.trackingScore).toBeCloseTo(0.77, 6);
+    }
+  });
+
+  it("presence-guards point_verified (omitted when all complete=false)", async () => {
+    const bytes = await saveAnalysisH5ToBytes(simpleLabels());
+    const { file, close } = await openH5File(bytes);
+    try {
+      expect(file.get("point_verified")).toBeNull();
+    } finally {
+      close();
+    }
+  });
+
+  it("preserves empty all-NaN instances when track_occupancy == 1", async () => {
+    const skel = simpleSkeleton();
+    const video = new Video({ filename: "video.mp4" });
+    const track = new Track("ghost");
+    const emptyUser = new Instance({
+      points: [
+        {
+          xy: [Number.NaN, Number.NaN],
+          visible: false,
+          complete: false,
+          labeled: true,
+        }, // ABSENT
+        {
+          xy: [Number.NaN, Number.NaN],
+          visible: false,
+          complete: false,
+          labeled: false,
+        }, // UNLABELED
+      ],
+      skeleton: skel,
+      track,
+    });
+    const labels = new Labels({
+      labeledFrames: [
+        new LabeledFrame({ video, frameIdx: 0, instances: [emptyUser] }),
+      ],
+      videos: [video],
+      skeletons: [skel],
+      tracks: [track],
+    });
+    const bytes = await saveAnalysisH5ToBytes(labels);
+    const loaded = await loadAnalysisH5(bytes);
+    expect(loaded.labeledFrames.length).toBe(1);
+    expect(loaded.labeledFrames[0].instances.length).toBe(1);
+    const inst = loaded.labeledFrames[0].instances[0];
+    expect(inst instanceof PredictedInstance).toBe(false);
+    expect(inst.points[0].labeled).toBe(true);
+    expect(inst.points[1].labeled).toBe(false);
+  });
+});
+
+describe("Analysis HDF5 v3-bridge: frame range, first_frame, includeScores", () => {
+  it("preserves exact frameIdx when allFrames=false via first_frame scalar", async () => {
+    const skel = simpleSkeleton();
+    const video = new Video({ filename: "video.mp4" });
+    const track = new Track("a1");
+    const frames = [10, 12, 15].map(
+      (fIdx) =>
+        new LabeledFrame({
+          video,
+          frameIdx: fIdx,
+          instances: [
+            PredictedInstance.fromNumpy({
+              pointsData: [
+                [fIdx, fIdx + 1, 0.9],
+                [fIdx + 2, fIdx + 3, 0.8],
+              ],
+              skeleton: skel,
+              score: 0.95,
+              track,
+            }),
+          ],
+        }),
+    );
+    const labels = new Labels({
+      labeledFrames: frames,
+      videos: [video],
+      skeletons: [skel],
+      tracks: [track],
+    });
+
+    const bytes = await saveAnalysisH5ToBytes(labels, {
+      allFrames: false,
+      preset: "standard",
+    });
+    const { file, close } = await openH5File(bytes);
+    try {
+      expect(Number((file.get("first_frame") as any).value)).toBe(10);
+      expect(shapeOf(file.get("tracks") as any)).toEqual([6, 1, 2, 2]);
+    } finally {
+      close();
+    }
+    const loaded = await loadAnalysisH5(bytes);
+    expect(loaded.labeledFrames.map((lf) => lf.frameIdx)).toEqual([10, 12, 15]);
+    expect(loaded.labeledFrames[1].instances[0].numpy()[0]).toEqual([12, 13]);
+  });
+
+  it("slices frames and standalone detections to [startFrame, endFrame) while keeping static ROIs", async () => {
+    const skel = simpleSkeleton();
+    const video = new Video({ filename: "video.mp4" });
+    const track = new Track("a1");
+    const staticRoi = UserROI.fromXyxy(0, 0, 100, 100, {
+      name: "arena",
+      video,
+    });
+    const frames = [0, 1, 2, 3, 4].map((fIdx) => {
+      const inst = PredictedInstance.fromNumpy({
+        pointsData: [
+          [10 * fIdx, 20 * fIdx, 0.9],
+          [10 * fIdx + 5, 20 * fIdx + 5, 0.8],
+        ],
+        skeleton: skel,
+        score: 0.9,
+        track,
+      });
+      return new LabeledFrame({
+        video,
+        frameIdx: fIdx,
+        instances: fIdx === 2 ? [] : [inst],
+        isNegative: fIdx === 2,
+        bboxes: [
+          new UserBoundingBox({
+            x1: fIdx,
+            y1: fIdx,
+            x2: fIdx + 10,
+            y2: fIdx + 10,
+            name: `box_${fIdx}`,
+          }),
+        ],
+      });
+    });
+    const labels = new Labels({
+      labeledFrames: frames,
+      videos: [video],
+      skeletons: [skel],
+      tracks: [track],
+      rois: [staticRoi],
+    });
+
+    const bytes = await saveAnalysisH5ToBytes(labels, {
+      startFrame: 1,
+      endFrame: 4,
+      preset: "standard",
+    });
+    const { file, close } = await openH5File(bytes);
+    try {
+      expect(Number((file.get("first_frame") as any).value)).toBe(1);
+      expect(shapeOf(file.get("tracks") as any)).toEqual([3, 1, 2, 2]);
+    } finally {
+      close();
+    }
+    const loaded = await loadAnalysisH5(bytes);
+    expect(loaded.labeledFrames.map((lf) => lf.frameIdx)).toEqual([1, 2, 3]);
+    expect(loaded.labeledFrames[1].isNegative).toBe(true);
+    expect(
+      loaded.labeledFrames.flatMap((lf) => lf.bboxes).map((b) => b.name),
+    ).toEqual(["box_1", "box_2", "box_3"]);
+    expect(loaded.staticRois.length).toBe(1);
+    expect(loaded.staticRois[0].name).toBe("arena");
+  });
+
+  it("omits score datasets when includeScores=false and loads scores as NaN", async () => {
+    const bytes = await saveAnalysisH5ToBytes(simpleLabels(), {
+      includeScores: false,
+    });
+    const { file, close } = await openH5File(bytes);
+    try {
+      expect(file.get("point_scores")).toBeNull();
+      expect(file.get("instance_scores")).toBeNull();
+      expect(file.get("tracking_scores")).toBeNull();
+    } finally {
+      close();
+    }
+    const loaded = await loadAnalysisH5(bytes);
+    expect(loaded.labeledFrames.length).toBe(3);
+    const inst = loaded.labeledFrames[0].instances[0] as PredictedInstance;
+    expect(inst).toBeInstanceOf(PredictedInstance);
+    expect(Number.isNaN(inst.points[0].score)).toBe(true);
+  });
+
+  it("rejects negative startFrame and empty frame ranges (startFrame >= endFrame)", async () => {
+    const roiOnly = new Labels({
+      rois: [
+        new UserROI({
+          geometry: { type: "Point", coordinates: [1, 2] },
+          name: "r",
+        }),
+      ],
+    });
+    await expect(
+      saveAnalysisH5ToBytes(roiOnly, { startFrame: -1 }),
+    ).rejects.toThrow(/startFrame must be >= 0/);
+    await expect(
+      saveAnalysisH5ToBytes(roiOnly, { startFrame: 5, endFrame: 5 }),
+    ).rejects.toThrow(/Empty frame range/);
+    await expect(
+      saveAnalysisH5ToBytes(roiOnly, { startFrame: 6, endFrame: 3 }),
+    ).rejects.toThrow(/Empty frame range/);
+    await expect(
+      saveAnalysisH5ToBytes(simpleLabels(), { endFrame: 0 }),
+    ).rejects.toThrow(/Empty frame range/);
+    await expect(
+      saveAnalysisH5ToBytes(simpleLabels(), { startFrame: 2, endFrame: 2 }),
+    ).rejects.toThrow(/Empty frame range/);
+  });
+});
+
+describe("Analysis HDF5 v3-bridge: negative frames & record metadata", () => {
+  it("presence-guards and round-trips frame_is_negative + /frame_metadata + /instance_metadata (matlab & standard)", async () => {
+    const skel = simpleSkeleton();
+    const video = new Video({ filename: "video.mp4" });
+    const t1 = new Track("a1");
+    const t2 = new Track("a2");
+
+    const inst0a = new Instance({
+      points: [
+        [10, 20],
+        [30, 40],
+      ],
+      skeleton: skel,
+      track: t1,
+      metadata: {
+        verified_flag: true,
+        count: 7,
+        temp: 36.5,
+        label: "café_a1",
+      },
+    });
+    const inst0b = new PredictedInstance({
+      points: [
+        { xy: [50, 60], visible: true, complete: false, score: 0.9 },
+        { xy: [70, 80], visible: true, complete: false, score: 0.8 },
+      ],
+      skeleton: skel,
+      track: t2,
+      score: 0.92,
+      metadata: {
+        verified_flag: false,
+        count: 12,
+        // omit temp & label on this instance to exercise `present` mask!
+      },
+    });
+
+    const lf0 = new LabeledFrame({
+      video,
+      frameIdx: 0,
+      instances: [inst0a, inst0b],
+      metadata: {
+        good: true,
+        trial: 1,
+        gain: 2.5,
+        phase: "baseline",
+      },
+    });
+    const lf1 = new LabeledFrame({
+      video,
+      frameIdx: 1,
+      isNegative: true,
+      metadata: {
+        good: false,
+        trial: 2,
+        // omit gain & phase to exercise sparse `present` mask
+      },
+    });
+    const lf2 = new LabeledFrame({
+      video,
+      frameIdx: 2,
+      metadata: {
+        good: true,
+        trial: 3,
+        gain: 4.0,
+        phase: "stim",
+      },
+    });
+
+    const labels = new Labels({
+      labeledFrames: [lf0, lf1, lf2],
+      videos: [video],
+      skeletons: [skel],
+      tracks: [t1, t2],
+    });
+
+    for (const preset of ["matlab", "standard"] as const) {
+      const bytes = await saveAnalysisH5ToBytes(labels, { preset });
+      const { file, close } = await openH5File(bytes);
+      try {
+        expect(file.get("frame_is_negative")).not.toBeNull();
+        // `good` and `trial` are present on all 3 frames -> `present` omitted!
+        expect(file.get("frame_metadata/good/present")).toBeNull();
+        expect(file.get("frame_metadata/trial/present")).toBeNull();
+        // `gain` and `phase` are missing on frame 1 -> `present` written!
+        expect(file.get("frame_metadata/gain/present")).not.toBeNull();
+        expect(file.get("frame_metadata/phase/present")).not.toBeNull();
+        // Instance metadata present on frame 0 only (missing on frames 1 & 2).
+        expect(file.get("instance_metadata/label/values")).not.toBeNull();
+        expect(
+          dimsOf(file.get("instance_metadata/label/values") as any),
+        ).toEqual(dimsOf(file.get("instance_scores") as any));
+      } finally {
+        close();
+      }
+
+      const loaded = await loadAnalysisH5(bytes);
+      expect(loaded.labeledFrames.length).toBe(3);
+      expect(loaded.labeledFrames[0].isNegative).toBe(false);
+      expect(loaded.labeledFrames[1].isNegative).toBe(true);
+      expect(loaded.labeledFrames[0].metadata).toEqual({
+        good: true,
+        trial: 1,
+        gain: 2.5,
+        phase: "baseline",
+      });
+      expect(loaded.labeledFrames[1].metadata).toEqual({
+        good: false,
+        trial: 2,
+      });
+      expect(loaded.labeledFrames[2].metadata).toEqual({
+        good: true,
+        trial: 3,
+        gain: 4.0,
+        phase: "stim",
+      });
+
+      const rInst0a = loaded.labeledFrames[0].instances[0];
+      const rInst0b = loaded.labeledFrames[0].instances[1];
+      expect(rInst0a.metadata).toEqual({
+        verified_flag: true,
+        count: 7,
+        temp: 36.5,
+        label: "café_a1",
+      });
+      expect(rInst0b.metadata).toEqual({
+        verified_flag: false,
+        count: 12,
+      });
+    }
+  });
+
+  it("throws TypeError on mixed incompatible metadata kinds", async () => {
+    const skel = simpleSkeleton();
+    const video = new Video({ filename: "video.mp4" });
+    const labels = new Labels({
+      labeledFrames: [
+        new LabeledFrame({ video, frameIdx: 0, metadata: { k: true } }),
+        new LabeledFrame({ video, frameIdx: 1, metadata: { k: 42 } }),
+      ],
+      videos: [video],
+      skeletons: [skel],
+    });
+    await expect(saveAnalysisH5ToBytes(labels)).rejects.toThrow(TypeError);
+  });
+});
+
+describe("Analysis HDF5 v3-bridge: identities & categories", () => {
+  it("round-trips identity & category catalogs and pose 2D links (matlab & standard)", async () => {
+    const skel = simpleSkeleton();
+    const video = new Video({ filename: "video.mp4" });
+    const idA = new Identity({
+      name: "mouse_A",
+      color: "#ff0000",
+      metadata: { genotype: "WT", age: 12 },
+    });
+    const idB = new Identity({ name: "mouse_B" });
+    const t1 = new Track("t1");
+    const t2 = new Track("t2");
+
+    const inst1 = PredictedInstance.fromNumpy({
+      pointsData: [
+        [10, 20, 0.9],
+        [30, 40, 0.8],
+      ],
+      skeleton: skel,
+      score: 0.95,
+      track: t1,
+    });
+    inst1.identity = idA;
+    inst1.identityScore = 0.91;
+    inst1.category = "resident";
+    inst1.categoryScore = 0.88;
+
+    const inst2 = PredictedInstance.fromNumpy({
+      pointsData: [
+        [50, 60, 0.9],
+        [70, 80, 0.8],
+      ],
+      skeleton: skel,
+      score: 0.9,
+      track: t2,
+    });
+    inst2.identity = idB;
+    inst2.category = "intruder";
+
+    const labels = new Labels({
+      labeledFrames: [
+        new LabeledFrame({ video, frameIdx: 0, instances: [inst1, inst2] }),
+      ],
+      videos: [video],
+      skeletons: [skel],
+      tracks: [t1, t2],
+      identities: [idA, idB],
+    });
+
+    for (const preset of ["matlab", "standard"] as const) {
+      const bytes = await saveAnalysisH5ToBytes(labels, { preset });
+      const loaded = await loadAnalysisH5(bytes);
+      expect(loaded.identities.length).toBe(2);
+      expect(loaded.identities[0].name).toBe("mouse_A");
+      expect(loaded.identities[0].color).toBe("#ff0000");
+      expect(loaded.identities[0].metadata).toEqual({
+        genotype: "WT",
+        age: 12,
+      });
+      expect(loaded.identities[1].name).toBe("mouse_B");
+
+      const r1 = loaded.labeledFrames[0].instances[0];
+      const r2 = loaded.labeledFrames[0].instances[1];
+      expect(r1.identity).toBe(loaded.identities[0]);
+      expect(r1.identityScore).toBeCloseTo(0.91, 6);
+      expect(r1.category).toBe("resident");
+      expect(r1.categoryScore).toBeCloseTo(0.88, 6);
+      expect(r2.identity).toBe(loaded.identities[1]);
+      expect(r2.identityScore).toBeNull();
+      expect(r2.category).toBe("intruder");
+      expect(r2.categoryScore).toBeNull();
+    }
+  });
+});
+
+describe("Analysis HDF5 v3-bridge: standalone modalities", () => {
+  it("round-trips centroids, bboxes (+ metadata), ROIs (frame-bound + static), and instance links", async () => {
+    const skel = simpleSkeleton();
+    const video = new Video({ filename: "video.mp4" });
+    const track = new Track("animal1");
+    const id1 = new Identity({ name: "id1" });
+
+    const inst = PredictedInstance.fromNumpy({
+      pointsData: [
+        [100, 200, 0.9],
+        [150, 250, 0.85],
+      ],
+      skeleton: skel,
+      score: 0.95,
+      track,
+    });
+
+    const userCent = new UserCentroid({
+      x: 125,
+      y: 225,
+      z: 3.5,
+      track,
+      instance: inst,
+      category: "body",
+      name: "c0",
+      source: "manual",
+    });
+    userCent.identity = id1;
+    userCent.identityScore = 0.99;
+    userCent.categoryScore = 0.85;
+
+    const predCent = new PredictedCentroid({
+      x: 10,
+      y: 20,
+      score: 0.77,
+      trackingScore: 0.66,
+      source: "center_of_mass",
+    });
+
+    const userBox = new UserBoundingBox({
+      x1: 90,
+      y1: 190,
+      x2: 160,
+      y2: 260,
+      angle: 0.25,
+      track,
+      instance: inst,
+      category: "mouse",
+      name: "b0",
+      source: "manual",
+      metadata: { occluded: true, area_bin: 3, iou: 0.92, note: "tight" },
+    });
+    userBox.identity = id1;
+    userBox.identityScore = 0.95;
+
+    const predBox = new PredictedBoundingBox({
+      x1: 1,
+      y1: 2,
+      x2: 30,
+      y2: 40,
+      score: 0.81,
+      trackingScore: 0.55,
+      category: "mouse",
+      source: "yolo",
+    });
+    predBox.categoryScore = 0.83;
+
+    const frameRoi = new PredictedROI({
+      geometry: {
+        type: "Polygon",
+        coordinates: [
+          [
+            [0, 0],
+            [10, 0],
+            [10, 10],
+            [0, 10],
+            [0, 0],
+          ],
+        ],
+      },
+      name: "roi_f0",
+      category: "zone",
+      source: "sam",
+      track,
+      instance: inst,
+      score: 0.89,
+      trackingScore: 0.71,
+    });
+    frameRoi.identity = id1;
+
+    const staticRoi = new UserROI({
+      geometry: {
+        type: "MultiPolygon",
+        coordinates: [
+          [
+            [
+              [0, 0],
+              [5, 0],
+              [5, 5],
+              [0, 5],
+              [0, 0],
+            ],
+          ],
+          [
+            [
+              [10, 10],
+              [15, 10],
+              [15, 15],
+              [10, 15],
+              [10, 10],
+            ],
+          ],
+        ],
+      },
+      name: "arena_multi",
+      category: "arena",
+      source: "manual",
+      video,
+    });
+
+    const labels = new Labels({
+      labeledFrames: [
+        new LabeledFrame({
+          video,
+          frameIdx: 0,
+          instances: [inst],
+          centroids: [userCent, predCent],
+          bboxes: [userBox, predBox],
+          rois: [frameRoi],
+        }),
+      ],
+      videos: [video],
+      skeletons: [skel],
+      tracks: [track],
+      identities: [id1],
+      rois: [staticRoi],
+    });
+
+    const bytes = await saveAnalysisH5ToBytes(labels);
+    const loaded = await loadAnalysisH5(bytes);
+
+    const lf = loaded.labeledFrames[0];
+    const rInst = lf.instances[0];
+
+    // Centroids
+    expect(lf.centroids.length).toBe(2);
+    expect(lf.centroids[0] instanceof UserCentroid).toBe(true);
+    expect(lf.centroids[0].x).toBe(125);
+    expect(lf.centroids[0].y).toBe(225);
+    expect(lf.centroids[0].z).toBe(3.5);
+    expect(lf.centroids[0].track?.name).toBe("animal1");
+    expect(lf.centroids[0].instance).toBe(rInst);
+    expect(lf.centroids[0].identity?.name).toBe("id1");
+    expect(lf.centroids[0].identityScore).toBeCloseTo(0.99, 6);
+    expect(lf.centroids[0].category).toBe("body");
+    expect(lf.centroids[0].categoryScore).toBeCloseTo(0.85, 6);
+
+    expect(lf.centroids[1] instanceof PredictedCentroid).toBe(true);
+    expect((lf.centroids[1] as PredictedCentroid).score).toBeCloseTo(0.77, 6);
+    expect(lf.centroids[1].trackingScore).toBeCloseTo(0.66, 6);
+    expect(lf.centroids[1].z).toBeNull();
+
+    // Bboxes
+    expect(lf.bboxes.length).toBe(2);
+    expect(lf.bboxes[0] instanceof UserBoundingBox).toBe(true);
+    expect(lf.bboxes[0].angle).toBeCloseTo(0.25, 6);
+    expect(lf.bboxes[0].instance).toBe(rInst);
+    expect(lf.bboxes[0].identity?.name).toBe("id1");
+    expect(lf.bboxes[0].metadata).toEqual({
+      occluded: true,
+      area_bin: 3,
+      iou: 0.92,
+      note: "tight",
+    });
+    expect(lf.bboxes[1] instanceof PredictedBoundingBox).toBe(true);
+    expect((lf.bboxes[1] as PredictedBoundingBox).score).toBeCloseTo(0.81, 6);
+    expect(lf.bboxes[1].categoryScore).toBeCloseTo(0.83, 6);
+    expect(lf.bboxes[1].metadata).toEqual({});
+
+    // ROIs
+    expect(lf.rois.length).toBe(1);
+    expect(lf.rois[0] instanceof PredictedROI).toBe(true);
+    expect((lf.rois[0] as PredictedROI).score).toBeCloseTo(0.89, 6);
+    expect(lf.rois[0].instance).toBe(rInst);
+    expect(lf.rois[0].identity?.name).toBe("id1");
+    expect(lf.rois[0].geometry).toEqual(frameRoi.geometry);
+
+    expect(loaded.staticRois.length).toBe(1);
+    expect(loaded.staticRois[0] instanceof UserROI).toBe(true);
+    expect(loaded.staticRois[0].name).toBe("arena_multi");
+    expect(loaded.staticRois[0].geometry).toEqual(staticRoi.geometry);
+  });
+
+  it("round-trips uniform masks (3D /masks/data), from_predicted, and /masks/score_maps", async () => {
+    const skel = simpleSkeleton();
+    const video = new Video({ filename: "video.mp4" });
+    const track = new Track("t1");
+    const inst = PredictedInstance.fromNumpy({
+      pointsData: [
+        [1, 2, 0.9],
+        [3, 4, 0.8],
+      ],
+      skeleton: skel,
+      score: 0.9,
+      track,
+    });
+
+    const pix0 = new Uint8Array([1, 1, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0]);
+    const sm0 = new Float32Array([
+      0.9, 0.8, 0.1, 0.0, 0.85, 0.75, 0.2, 0.1, 0.0, 0.0, 0.0, 0.0,
+    ]);
+    const predMask = new PredictedSegmentationMask({
+      rleCounts: encodeRle(pix0, 3, 4),
+      height: 3,
+      width: 4,
+      score: 0.93,
+      trackingScore: 0.84,
+      track,
+      instance: inst,
+      name: "pm",
+      category: "body",
+      source: "sam2",
+      scale: [0.5, 0.5],
+      offset: [10, 20],
+      scoreMap: sm0,
+      scoreMapScale: [0.5, 0.5],
+      scoreMapOffset: [10, 20],
+    });
+    const userMask = predMask.toUser(true);
+
+    const labels = new Labels({
+      labeledFrames: [
+        new LabeledFrame({
+          video,
+          frameIdx: 0,
+          instances: [inst],
+          masks: [predMask, userMask],
+        }),
+      ],
+      videos: [video],
+      skeletons: [skel],
+      tracks: [track],
+    });
+
+    const bytes = await saveAnalysisH5ToBytes(labels);
+    const { file, close } = await openH5File(bytes);
+    try {
+      const dataDs = file.get("masks/data") as any;
+      expect("value" in dataDs).toBe(true);
+      expect(shapeOf(dataDs)).toEqual([2, 3, 4]);
+      expect(dimsOf(dataDs)).toEqual(["mask", "height", "width"]);
+
+      const smDs = file.get("masks/score_maps/data") as any;
+      expect("value" in smDs).toBe(true);
+      expect(shapeOf(smDs)).toEqual([1, 3, 4]);
+    } finally {
+      close();
+    }
+
+    const loaded = await loadAnalysisH5(bytes);
+    const rMasks = loaded.labeledFrames[0].masks;
+    expect(rMasks.length).toBe(2);
+    const rPred = rMasks[0] as PredictedSegmentationMask;
+    const rUser = rMasks[1] as UserSegmentationMask;
+    expect(rPred).toBeInstanceOf(PredictedSegmentationMask);
+    expect(rUser).toBeInstanceOf(UserSegmentationMask);
+    expect(rPred.data).toEqual(pix0);
+    expect(rPred.scale).toEqual([0.5, 0.5]);
+    expect(rPred.offset).toEqual([10, 20]);
+    expect(rPred.score).toBeCloseTo(0.93, 6);
+    expect(rPred.instance).toBe(loaded.labeledFrames[0].instances[0]);
+    expect(rPred.scoreMap).not.toBeNull();
+    expectArraysClose(rPred.scoreMap!, sm0, 1e-5);
+    expect(rPred.scoreMapScale).toEqual([0.5, 0.5]);
+    expect(rPred.scoreMapOffset).toEqual([10, 20]);
+    expect(rUser.fromPredicted).toBe(rPred);
+  });
+
+  it("round-trips mixed-size masks + mixed score_maps as groups (/masks/data/0, 1, ...)", async () => {
+    const video = new Video({ filename: "video.mp4" });
+    const m0 = SegmentationMask.fromArray(new Uint8Array([1, 0, 1, 0]), 2, 2, {
+      name: "small",
+    });
+    const m1 = new PredictedSegmentationMask({
+      rleCounts: encodeRle(new Uint8Array([0, 1, 1, 0, 1, 0]), 2, 3),
+      height: 2,
+      width: 3,
+      score: 0.88,
+      name: "wide",
+      scoreMap: new Float32Array([0.1, 0.9, 0.8, 0.2, 0.7, 0.0]),
+    });
+    const m2 = new PredictedSegmentationMask({
+      rleCounts: encodeRle(new Uint8Array(0), 0, 0),
+      height: 0,
+      width: 0,
+      score: 0.5,
+      name: "zero_sized",
+    });
+
+    const labels = new Labels({
+      labeledFrames: [
+        new LabeledFrame({ video, frameIdx: 0, masks: [m0, m1, m2] }),
+      ],
+      videos: [video],
+    });
+
+    const bytes = await saveAnalysisH5ToBytes(labels);
+    const { file, close } = await openH5File(bytes);
+    try {
+      // Mixed/0-sized -> /masks/data is a Group with datasets "0", "1", "2".
+      const dataGrp = file.get("masks/data") as any;
+      expect("value" in dataGrp).toBe(false);
+      expect(shapeOf(file.get("masks/data/0") as any)).toEqual([2, 2]);
+      expect(shapeOf(file.get("masks/data/1") as any)).toEqual([2, 3]);
+      expect(shapeOf(file.get("masks/data/2") as any)).toEqual([0, 0]);
+    } finally {
+      close();
+    }
+
+    const loaded = await loadAnalysisH5(bytes);
+    const rMasks = loaded.labeledFrames[0].masks;
+    expect(rMasks.length).toBe(3);
+    expect(rMasks[0].height).toBe(2);
+    expect(rMasks[0].width).toBe(2);
+    expect(rMasks[0].data).toEqual(new Uint8Array([1, 0, 1, 0]));
+    expect(rMasks[1].height).toBe(2);
+    expect(rMasks[1].width).toBe(3);
+    expect((rMasks[1] as PredictedSegmentationMask).scoreMap).not.toBeNull();
+    expectArraysClose(
+      (rMasks[1] as PredictedSegmentationMask).scoreMap!,
+      [0.1, 0.9, 0.8, 0.2, 0.7, 0.0],
+      1e-5,
+    );
+    expect(rMasks[2].height).toBe(0);
+    expect(rMasks[2].width).toBe(0);
+  });
+
+  it("round-trips label_images (uniform & mixed), objects table, and score_maps", async () => {
+    const skel = simpleSkeleton();
+    const video = new Video({ filename: "video.mp4" });
+    const t1 = new Track("cell1");
+    const t2 = new Track("cell2");
+    const inst = PredictedInstance.fromNumpy({
+      pointsData: [
+        [2, 2, 0.9],
+        [3, 3, 0.9],
+      ],
+      skeleton: skel,
+      score: 0.9,
+      track: t1,
+    });
+
+    const objs0 = new Map<number, LabelImageObjectInfo>([
+      [
+        1,
+        {
+          track: t1,
+          instance: inst,
+          category: "cell",
+          name: "c1",
+          score: 0.95,
+          trackingScore: 0.85,
+        },
+      ],
+      [
+        2,
+        {
+          track: t2,
+          instance: null,
+          category: "nucleus",
+          name: "c2",
+          score: 0.82,
+          trackingScore: null,
+        },
+      ],
+    ]);
+    const li0 = new PredictedLabelImage({
+      data: new Int32Array([0, 1, 1, 0, 2, 2]),
+      height: 2,
+      width: 3,
+      objects: objs0,
+      source: "cellpose",
+      score: 0.91,
+      scale: [0.5, 0.5],
+      offset: [2, 4],
+      scoreMap: new Float32Array([0.0, 0.9, 0.95, 0.1, 0.8, 0.85]),
+      scoreMapScale: [0.5, 0.5],
+      scoreMapOffset: [2, 4],
+    });
+    const li1 = new UserLabelImage({
+      data: new Int32Array([1, 0, 0, 1, 0, 0]),
+      height: 2,
+      width: 3,
+      objects: new Map([
+        [
+          1,
+          {
+            track: t1,
+            instance: null,
+            category: "cell",
+            name: "u1",
+          },
+        ],
+      ]),
+      source: "manual",
+    });
+
+    // Uniform test
+    const labelsUniform = new Labels({
+      labeledFrames: [
+        new LabeledFrame({
+          video,
+          frameIdx: 0,
+          instances: [inst],
+          labelImages: [li0],
+        }),
+        new LabeledFrame({ video, frameIdx: 1, labelImages: [li1] }),
+      ],
+      videos: [video],
+      skeletons: [skel],
+      tracks: [t1, t2],
+    });
+
+    const bytes = await saveAnalysisH5ToBytes(labelsUniform);
+    const { file, close } = await openH5File(bytes);
+    try {
+      const ds = file.get("label_images/data") as any;
+      expect("value" in ds).toBe(true);
+      expect(shapeOf(ds)).toEqual([2, 2, 3]);
+      expect(dimsOf(ds)).toEqual(["label_image", "height", "width"]);
+    } finally {
+      close();
+    }
+
+    const loaded = await loadAnalysisH5(bytes);
+    const rLi0 = loaded.labeledFrames[0].labelImages[0] as PredictedLabelImage;
+    const rLi1 = loaded.labeledFrames[1].labelImages[0] as UserLabelImage;
+    expect(rLi0).toBeInstanceOf(PredictedLabelImage);
+    expect(rLi1).toBeInstanceOf(UserLabelImage);
+    expect(rLi0.data).toEqual(new Int32Array([0, 1, 1, 0, 2, 2]));
+    expect(rLi0.score).toBeCloseTo(0.91, 6);
+    expect(rLi0.scale).toEqual([0.5, 0.5]);
+    expect(rLi0.offset).toEqual([2, 4]);
+    expect(rLi0.objects.size).toBe(2);
+    expect(rLi0.objects.get(1)?.track?.name).toBe("cell1");
+    expect(rLi0.objects.get(1)?.instance).toBe(
+      loaded.labeledFrames[0].instances[0],
+    );
+    expect(rLi0.objects.get(1)?.score).toBeCloseTo(0.95, 6);
+    expect(rLi0.objects.get(1)?.trackingScore).toBeCloseTo(0.85, 6);
+    expect(rLi0.objects.get(2)?.category).toBe("nucleus");
+    expectArraysClose(rLi0.scoreMap!, [0.0, 0.9, 0.95, 0.1, 0.8, 0.85], 1e-5);
+    expect(rLi1.objects.get(1)?.name).toBe("u1");
+
+    // Mixed sizes test
+    const liMixed = new UserLabelImage({
+      data: new Int32Array([1, 1, 0, 0]),
+      height: 2,
+      width: 2,
+    });
+    const labelsMixed = new Labels({
+      labeledFrames: [
+        new LabeledFrame({ video, frameIdx: 0, labelImages: [li0, liMixed] }),
+      ],
+      videos: [video],
+    });
+    const bytesMixed = await saveAnalysisH5ToBytes(labelsMixed);
+    const loadedMixed = await loadAnalysisH5(bytesMixed);
+    expect(loadedMixed.labeledFrames[0].labelImages.length).toBe(2);
+    expect(loadedMixed.labeledFrames[0].labelImages[1].width).toBe(2);
+    expect(loadedMixed.labeledFrames[0].labelImages[1].data).toEqual(
+      new Int32Array([1, 1, 0, 0]),
+    );
+  });
+});
+
+describe("Analysis HDF5 v3-bridge: pose-free projects", () => {
+  it("writes & detects pose-free bbox/centroid/static-ROI/negative project without tracks/skeleton", async () => {
+    const video = new Video({ filename: "detections_only.mp4" });
+    const track = new Track("obj1");
+    const box = new PredictedBoundingBox({
+      x1: 10,
+      y1: 20,
+      x2: 50,
+      y2: 60,
+      score: 0.9,
+      track,
+      category: "rat",
+    });
+    const cent = new UserCentroid({ x: 30, y: 40, track, name: "mid" });
+    const staticRoi = UserROI.fromXyxy(0, 0, 640, 480, {
+      name: "box",
+      video,
+    });
+
+    const labels = new Labels({
+      labeledFrames: [
+        new LabeledFrame({
+          video,
+          frameIdx: 2,
+          bboxes: [box],
+          centroids: [cent],
+        }),
+        new LabeledFrame({ video, frameIdx: 4, isNegative: true }),
+      ],
+      videos: [video],
+      tracks: [track],
+      rois: [staticRoi],
+    });
+
+    const bytes = await saveAnalysisH5ToBytes(labels);
+    expect(await isAnalysisH5File(bytes)).toBe(true);
+
+    const { file, close } = await openH5File(bytes);
+    try {
+      expect(file.get("tracks")).toBeNull();
+      expect(file.get("track_occupancy")).toBeNull();
+      expect(file.get("node_names")).toBeNull();
+      expect(file.get("edge_names")).toBeNull();
+      expect(file.get("edge_inds")).toBeNull();
+      expect(rootAttrString(file as any, "format")).toBe("analysis");
+      expect(file.get("track_names")).not.toBeNull();
+    } finally {
+      close();
+    }
+
+    const loaded = await loadAnalysisH5(bytes);
+    expect(loaded.skeletons.length).toBe(0);
+    expect(loaded.tracks.map((t) => t.name)).toEqual(["obj1"]);
+    expect(loaded.labeledFrames.map((lf) => lf.frameIdx)).toEqual([2, 4]);
+    expect(loaded.labeledFrames[0].bboxes[0].track?.name).toBe("obj1");
+    expect(loaded.labeledFrames[0].centroids[0].x).toBe(30);
+    expect(loaded.labeledFrames[1].isNegative).toBe(true);
+    expect(loaded.staticRois.length).toBe(1);
+    expect(loaded.staticRois[0].name).toBe("box");
+  });
+
+  it("handles static-ROI-only project with no labeled frames and no video", async () => {
+    const roi = UserROI.fromXyxy(1, 2, 3, 4, { name: "only_roi" });
+    const labels = new Labels({ rois: [roi] });
+    const bytes = await saveAnalysisH5ToBytes(labels);
+    expect(await isAnalysisH5File(bytes)).toBe(true);
+    const loaded = await loadAnalysisH5(bytes);
+    expect(loaded.labeledFrames.length).toBe(0);
+    expect(loaded.staticRois.length).toBe(1);
+    expect(loaded.staticRois[0].name).toBe("only_roi");
+  });
+});
+
+describe("Analysis HDF5 v3-bridge: 3D / RecordingSession", () => {
+  it("round-trips /cameras and 3D poses (matlab + standard + includeScores=false)", async () => {
+    const skel = simpleSkeleton();
+    const vid0 = new Video({ filename: "cam0.mp4" });
+    const vid1 = new Video({ filename: "cam1.mp4" });
+    const id0 = new Identity({ name: "animal_3d" });
+
+    const cam0 = new Camera({
+      name: "front",
+      rvec: [0.1, 0.2, 0.3],
+      tvec: [1, 2, 3],
+      matrix: [
+        [1000, 0, 320],
+        [0, 1000, 240],
+        [0, 0, 1],
+      ],
+      distortions: [0.01, -0.02, 0, 0, 0.001],
+      size: [480, 640],
+    });
+    const cam1 = new Camera({
+      name: "side",
+      rvec: [0.4, 0.5, 0.6],
+      tvec: [4, 5, 6],
+      matrix: [
+        [950, 0, 320],
+        [0, 950, 240],
+        [0, 0, 1],
+      ],
+      distortions: [0, 0, 0, 0, 0],
+      size: [480, 640],
+    });
+    const camGroup = new CameraGroup({
+      cameras: [cam0, cam1],
+      metadata: { board: "charuco" },
+    });
+    const session = new RecordingSession({
+      cameraGroup: camGroup,
+      metadata: { rig: "arena_3d" },
+    });
+    session.addVideo(vid0, cam0);
+    session.addVideo(vid1, cam1);
+
+    const inst2d = PredictedInstance.fromNumpy({
+      pointsData: [
+        [100, 200, 0.9],
+        [150, 250, 0.85],
+      ],
+      skeleton: skel,
+      score: 0.95,
+    });
+    const lf0 = new LabeledFrame({
+      video: vid0,
+      frameIdx: 0,
+      instances: [inst2d],
+    });
+
+    const pred3d = new PredictedInstance3D({
+      points: [
+        [1.5, 2.5, 3.5],
+        [4.5, 5.5, 6.5],
+      ],
+      skeleton: skel,
+      score: 0.94,
+      pointScores: [0.96, 0.92],
+    });
+    const user3d = new Instance3D({
+      points: [
+        [7.0, 8.0, 9.0],
+        [10.0, 11.0, 12.0],
+      ],
+      skeleton: skel,
+    });
+
+    session.frameGroupByFrameIdx.set(
+      0,
+      new FrameGroup({
+        frameIdx: 0,
+        instanceGroups: [
+          new InstanceGroup({ instance3d: pred3d, score: 0.94, identity: id0 }),
+          new InstanceGroup({ instance3d: user3d }),
+        ],
+        labeledFrameByCamera: new Map([[cam0, lf0]]),
+      }),
+    );
+
+    const labels = new Labels({
+      labeledFrames: [lf0],
+      videos: [vid0, vid1],
+      skeletons: [skel],
+      identities: [id0],
+      sessions: [session],
+    });
+
+    for (const preset of ["matlab", "standard"] as const) {
+      const bytes = await saveAnalysisH5ToBytes(labels, { preset });
+      const { file, close } = await openH5File(bytes);
+      try {
+        const t3d = file.get("tracks_3d") as any;
+        expect(dimsOf(t3d)).toContain("xyz");
+        const camGrp = file.get("cameras") as any;
+        expect(Number(camGrp.attrs["camera_index"].value)).toBe(0);
+      } finally {
+        close();
+      }
+
+      const loaded = await loadAnalysisH5(bytes);
+      expect(loaded.sessions.length).toBe(1);
+      const rs = loaded.sessions[0];
+      expect(rs.metadata).toEqual({ rig: "arena_3d" });
+      expect(rs.cameraGroup.metadata).toEqual({ board: "charuco" });
+      expect(rs.cameraGroup.cameras.length).toBe(2);
+      expect(rs.cameraGroup.cameras[0].name).toBe("front");
+      expect(rs.cameraGroup.cameras[0].size).toEqual([480, 640]);
+      expectArraysClose(rs.cameraGroup.cameras[0].rvec, [0.1, 0.2, 0.3]);
+      expectArraysClose(rs.cameraGroup.cameras[1].tvec, [4, 5, 6]);
+
+      const fg = rs.frameGroupByFrameIdx.get(0);
+      expect(fg).toBeDefined();
+      expect(fg!.instanceGroups.length).toBe(2);
+      const ig0 = fg!.instanceGroups[0];
+      const ig1 = fg!.instanceGroups[1];
+      expect(ig0.identity?.name).toBe("animal_3d");
+      expect(ig0.instance3d).toBeInstanceOf(PredictedInstance3D);
+      expect((ig0.instance3d as PredictedInstance3D).points).toEqual([
+        [1.5, 2.5, 3.5],
+        [4.5, 5.5, 6.5],
+      ]);
+      expect((ig0.instance3d as PredictedInstance3D).pointScores).toEqual([
+        0.96, 0.92,
+      ]);
+      expect(ig0.instance3d?.score).toBeCloseTo(0.94, 6);
+      expect(ig1.instance3d instanceof PredictedInstance3D).toBe(false);
+      expect(ig1.instance3d?.points).toEqual([
+        [7.0, 8.0, 9.0],
+        [10.0, 11.0, 12.0],
+      ]);
+    }
+
+    // includeScores=false omits 3D score arrays too
+    const bytesNoScores = await saveAnalysisH5ToBytes(labels, {
+      includeScores: false,
+    });
+    const { file, close } = await openH5File(bytesNoScores);
+    try {
+      expect(file.get("point_scores_3d")).toBeNull();
+      expect(file.get("instance_scores_3d")).toBeNull();
+    } finally {
+      close();
+    }
+  });
+});
+
+describe("Analysis HDF5 v3-bridge: opt-in embeddings & resilience", () => {
+  it("omits /embeddings by default and round-trips all 5 owner types when saveEmbeddingVectors=true", async () => {
+    const skel = simpleSkeleton();
+    const video = new Video({ filename: "video.mp4" });
+    const track = new Track("a1");
+
+    const inst = PredictedInstance.fromNumpy({
+      pointsData: [
+        [10, 20, 0.9],
+        [30, 40, 0.8],
+      ],
+      skeleton: skel,
+      score: 0.9,
+      track,
+    });
+    inst.identityEmbedding = new Embedding([0.1, 0.2, 0.3]);
+    inst.categoryEmbedding = new Embedding([1.0, 2.0]);
+
+    const cent = new UserCentroid({ x: 5, y: 6 });
+    cent.identityEmbedding = new Embedding([0.4, 0.5, 0.6]);
+
+    const mask = SegmentationMask.fromArray(new Uint8Array([1, 0, 0, 1]), 2, 2);
+    mask.identityEmbedding = new Embedding([0.7, 0.8, 0.9]);
+    mask.categoryEmbedding = new Embedding([3.0, 4.0]);
+
+    const box = new UserBoundingBox({ x1: 1, y1: 2, x2: 3, y2: 4 });
+    box.identityEmbedding = new Embedding([1.1, 1.2, 1.3]);
+
+    const roi = UserROI.fromXyxy(0, 0, 5, 5);
+    roi.identityEmbedding = new Embedding([1.4, 1.5, 1.6]);
+    roi.categoryEmbedding = new Embedding([5.0, 6.0]);
+
+    const labels = new Labels({
+      labeledFrames: [
+        new LabeledFrame({
+          video,
+          frameIdx: 3,
+          instances: [inst],
+          centroids: [cent],
+          masks: [mask],
+          bboxes: [box],
+          rois: [roi],
+        }),
+      ],
+      videos: [video],
+      skeletons: [skel],
+      tracks: [track],
+    });
+
+    // Default: opt-in OFF -> no /embeddings group
+    const bytesDefault = await saveAnalysisH5ToBytes(labels);
+    {
+      const { file, close } = await openH5File(bytesDefault);
+      try {
+        expect(file.get("embeddings")).toBeNull();
+      } finally {
+        close();
+      }
+    }
+
+    // Opt-in ON -> all 5 owner types round-trip!
+    const bytesEmb = await saveAnalysisH5ToBytes(labels, {
+      saveEmbeddingVectors: true,
+      allFrames: false,
+    });
+    const loaded = await loadAnalysisH5(bytesEmb);
+    const lf = loaded.labeledFrames[0];
+    expect(lf.frameIdx).toBe(3);
+    expectArraysClose(
+      lf.instances[0].identityEmbedding!.vector,
+      [0.1, 0.2, 0.3],
+    );
+    expectArraysClose(lf.instances[0].categoryEmbedding!.vector, [1.0, 2.0]);
+    expectArraysClose(
+      lf.centroids[0].identityEmbedding!.vector,
+      [0.4, 0.5, 0.6],
+    );
+    expect(lf.centroids[0].categoryEmbedding).toBeNull();
+    expectArraysClose(lf.masks[0].identityEmbedding!.vector, [0.7, 0.8, 0.9]);
+    expectArraysClose(lf.masks[0].categoryEmbedding!.vector, [3.0, 4.0]);
+    expectArraysClose(lf.bboxes[0].identityEmbedding!.vector, [1.1, 1.2, 1.3]);
+    expectArraysClose(lf.rois[0].identityEmbedding!.vector, [1.4, 1.5, 1.6]);
+    expectArraysClose(lf.rois[0].categoryEmbedding!.vector, [5.0, 6.0]);
+  });
+
+  it("masks URL credentials in video_path, labels_path, provenance, and video_backend_metadata", async () => {
+    const skel = simpleSkeleton();
+    const video = new Video({
+      filename: "https://alice:s3cr3t@example.com/video.mp4?token=abc123",
+    });
+    video.backendMetadata = {
+      source_url: "https://bob:pw@example.com/raw.mp4?sig=xyz",
+    };
+    const inst = PredictedInstance.fromNumpy({
+      pointsData: [
+        [1, 2, 0.9],
+        [3, 4, 0.9],
+      ],
+      skeleton: skel,
+      score: 0.9,
+    });
+    const labels = new Labels({
+      labeledFrames: [
+        new LabeledFrame({ video, frameIdx: 0, instances: [inst] }),
+      ],
+      videos: [video],
+      skeletons: [skel],
+      provenance: { url: "https://user:secret@host.test/proj.slp" },
+    });
+
+    const bytes = await saveAnalysisH5ToBytes(labels, {
+      labelsPath: "https://u:p@host.test/labels.slp",
+    });
+    const { file, close } = await openH5File(bytes);
+    try {
+      const vp = scalarString((file.get("video_path") as any).value);
+      const lp = scalarString((file.get("labels_path") as any).value);
+      const prov = scalarString((file.get("provenance") as any).value);
+      const vbm = rootAttrString(file as any, "video_backend_metadata") ?? "";
+      expect(vp).not.toContain("s3cr3t");
+      expect(vp).not.toContain("abc123");
+      expect(lp).not.toContain(":p@");
+      expect(prov).not.toContain("secret");
+      expect(vbm).not.toContain("pw");
+      expect(vbm).not.toContain("xyz");
+    } finally {
+      close();
+    }
+  });
+
+  it("ignores Python-written /events and /event_types groups cleanly on read", async () => {
+    const tmp = mkTmp();
+    try {
+      const out = path.join(tmp, "with_events.analysis.h5");
+      await saveAnalysisH5(simpleLabels(), out);
+
+      // Append /event_types and /events groups directly via h5wasm to mimic a Python file.
+      const h5wasm = (await import("h5wasm/node")).default;
+      await h5wasm.ready;
+      const rw = new h5wasm.File(out, "a");
+      try {
+        rw.create_group("event_types");
+        rw.create_dataset({ name: "event_types/name", data: ["grooming"] });
+        rw.create_group("events");
+        rw.create_dataset({
+          name: "events/start_frame",
+          data: new Int32Array([0]),
+          shape: [1],
+          dtype: "<i",
+        });
+        rw.create_dataset({
+          name: "events/end_frame",
+          data: new Int32Array([2]),
+          shape: [1],
+          dtype: "<i",
+        });
+        rw.create_dataset({
+          name: "events/type_idx",
+          data: new Int32Array([0]),
+          shape: [1],
+          dtype: "<i",
+        });
+      } finally {
+        rw.close();
+      }
+
+      expect(await isAnalysisH5File(out)).toBe(true);
+      const loaded = await loadAnalysisH5(out);
+      expect(loaded.labeledFrames.length).toBe(3);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to point_labeled when point_states is absent", async () => {
+    const tmp = mkTmp();
+    try {
+      const out = path.join(tmp, "point_labeled_only.analysis.h5");
+      const h5wasm = (await import("h5wasm/node")).default;
+      await h5wasm.ready;
+      const f = new h5wasm.File(out, "w");
+      try {
+        // 1 frame, 1 track, 3 nodes: [visible, absent, unlabeled]
+        f.create_dataset({
+          name: "tracks",
+          data: new Float64Array([
+            10,
+            20,
+            Number.NaN,
+            Number.NaN,
+            Number.NaN,
+            Number.NaN,
+          ]),
+          shape: [1, 1, 3, 2],
+          dtype: "<d",
+        });
+        (f.get("tracks") as any).create_attribute(
+          "dims",
+          JSON.stringify(["frame", "track", "node", "xy"]),
+        );
+        f.create_dataset({
+          name: "track_occupancy",
+          data: new Uint8Array([1]),
+          shape: [1, 1],
+          dtype: "<B",
+        });
+        (f.get("track_occupancy") as any).create_attribute(
+          "dims",
+          JSON.stringify(["frame", "track"]),
+        );
+        f.create_dataset({
+          name: "point_labeled",
+          data: new Uint8Array([1, 1, 0]),
+          shape: [1, 1, 3],
+          dtype: "<B",
+        });
+        (f.get("point_labeled") as any).create_attribute(
+          "dims",
+          JSON.stringify(["frame", "track", "node"]),
+        );
+        f.create_dataset({ name: "node_names", data: ["a", "b", "c"] });
+        f.create_dataset({ name: "track_names", data: ["t0"] });
+        f.create_dataset({ name: "video_path", data: "v.mp4" });
+        f.create_attribute("format", "analysis");
+      } finally {
+        f.close();
+      }
+
+      const loaded = await loadAnalysisH5(out);
+      const inst = loaded.labeledFrames[0].instances[0];
+      expect(inst instanceof PredictedInstance).toBe(true); // legacy fallback
+      expect(inst.points[0].visible).toBe(true);
+      expect(inst.points[0].labeled).toBe(true);
+      expect(inst.points[1].visible).toBe(false);
+      expect(inst.points[1].labeled).toBe(true); // ABSENT
+      expect(inst.points[2].visible).toBe(false);
+      expect(inst.points[2].labeled).toBe(false); // UNLABELED
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("saveAnalysisH5 on-disk forwards v3-bridge options cleanly", async () => {
+    const tmp = mkTmp();
+    try {
+      const out = path.join(tmp, "disk_opts.analysis.h5");
+      const labels = simpleLabels();
+      labels.labeledFrames[1].instances[0].identityEmbedding = new Embedding([
+        0.5, 0.25,
+      ]);
+      await saveAnalysisH5(labels, out, {
+        preset: "standard",
+        startFrame: 1,
+        endFrame: 3,
+        includeScores: false,
+        includeOccluded: true,
+        saveEmbeddingVectors: true,
+      });
+      const loaded = await loadAnalysisH5(out);
+      expect(loaded.labeledFrames.map((lf) => lf.frameIdx)).toEqual([1, 2]);
+      expectArraysClose(
+        loaded.labeledFrames[0].instances[0].identityEmbedding!.vector,
+        [0.5, 0.25],
+      );
+      const pred = loaded.labeledFrames[0].instances[0] as PredictedInstance;
+      expect(Number.isNaN(pred.points[0].score)).toBe(true);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

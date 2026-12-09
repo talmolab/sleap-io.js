@@ -9,9 +9,11 @@ export * from "./model/instance.js";
 export * from "./model/skeleton.js";
 export * from "./model/video.js";
 export * from "./model/suggestions.js";
+export * from "./model/preview.js";
 export * from "./model/labels-set.js";
 export * from "./model/camera.js";
 export * from "./model/identity.js";
+export * from "./model/category.js";
 export * from "./model/embedding.js";
 export * from "./model/instance3d.js";
 export * from "./model/lazy.js";
@@ -65,13 +67,59 @@ export {
   SeqVideoBackend,
   SeqHeader,
   SeqIndex,
-  BlobByteSource,
-  type ByteSource,
 } from "./video/seq-video.js";
 export {
-  createVideoBackend,
+  BlobByteSource,
+  RangeByteSource,
+  UrlByteSource,
+  MemoryByteSource,
+  openByteSource,
+  setFileByteSourceFactory,
+  hasFileByteSourceFactory,
+  createFileByteSource,
+  type ByteSource,
+  type ByteSourceInput,
+  type FileByteSourceFactory,
+} from "./video/byte-source.js";
+export {
+  TiffVideoBackend,
+  type TiffVideoOptions,
+  type TiffSource,
+} from "./video/tiff-video.js";
+export {
+  TIFF_LAYOUTS,
+  isTiffLayout,
+  detectRank3Format,
+  detectRank4Format,
+  type TiffLayout,
+  type TiffSeriesInfo,
+} from "./video/tiff/series.js";
+export {
+  TiffFile,
+  isTiffBytes,
+  type TiffPage,
+  type DecodedPage,
+} from "./video/tiff/tiff-file.js";
+export {
   UnsupportedVideoFormatError,
+  UnsupportedTiffError,
+  TiffFormatError,
+  type UnsupportedTiffFeature,
+} from "./video/errors.js";
+export {
+  rawToRgba,
+  pixelMinMax,
+  cropRawFrame,
+  selectRawChannel,
+  type DisplayRange,
+  type RawToRgbaOptions,
+} from "./video/raw-frame.js";
+export {
+  createVideoBackend,
+  IMAGE_EXTENSIONS,
+  TIFF_EXTENSIONS,
   type VideoBackendType,
+  type VideoSource,
   type CreateVideoBackendOptions,
 } from "./video/factory.js";
 // CropRect is re-exported transitively via ./transform/index.js (single source).
@@ -120,7 +168,10 @@ export {
 } from "./codecs/slp/h5-streaming.js";
 
 // Streaming SLP reader (uses Web Worker, recommended for browser)
-export { readSlpStreaming } from "./codecs/slp/read-streaming.js";
+export {
+  readSlpStreaming,
+  StreamingIncompleteError,
+} from "./codecs/slp/read-streaming.js";
 
 // Instance point-span validation on read (issue #230).
 export {
@@ -134,6 +185,37 @@ export {
   SLP_FORMAT_ID_LIMIT,
   SLP_SUPPORTED_FEATURES,
 } from "./codecs/slp/format-check.js";
+// SLP format 3.0: the choice at open time between keeping, viewing and editing
+// a 3.0 file.
+export {
+  SlpFormat3ChoiceError,
+  SlpViewOnlyError,
+  LOSSLESS_FORMAT3_ASKS,
+} from "./codecs/slp/format3.js";
+export { SlpTableError } from "./codecs/slp/format-check.js";
+// How files older than SLP format 3.0 have their points cleaned up on read.
+export { LEGACY_HIDDEN_MODES } from "./codecs/slp/legacy-points.js";
+export type {
+  LegacyHidden,
+  LegacyPointsOptions,
+} from "./codecs/slp/legacy-points.js";
+// The format 3.0 choice carried by each record (see model/source-mark.ts).
+export {
+  copySourceMark,
+  sourceMarkOf,
+  setSourceAccess,
+} from "./model/source-mark.js";
+export type {
+  Format3Access,
+  Format3Option,
+  MetadataKindsByTable,
+  Format3Summary,
+  SlpSourceFormat,
+} from "./codecs/slp/format3.js";
+export type {
+  RecordMetadata,
+  RecordMetadataValue,
+} from "./model/record-metadata.js";
 
 // Merge/matching public API (issue #90).
 // Named re-exports (not `export *`) so the underscore-prefixed internal helpers

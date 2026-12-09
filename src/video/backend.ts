@@ -35,6 +35,59 @@ export interface GetFrameOptions {
 }
 
 /**
+ * Native sample type of a backend's pixels (see {@link VideoBackend.dtype}).
+ * Backends that only produce 8-bit frames (every codec-based backend) report
+ * `"uint8"` or leave `dtype` unset.
+ */
+export type PixelDtype =
+  | "uint8"
+  | "uint16"
+  | "int16"
+  | "uint32"
+  | "int32"
+  | "int8"
+  | "float32"
+  | "float64";
+
+/** Typed array matching a {@link PixelDtype}. */
+export type PixelTypedArray =
+  | Uint8Array
+  | Uint16Array
+  | Int16Array
+  | Uint32Array
+  | Int32Array
+  | Int8Array
+  | Float32Array
+  | Float64Array;
+
+/**
+ * One frame's pixels in their native units, as returned by
+ * {@link VideoBackend.getRawFrame}: channel-interleaved (row-major HWC, i.e.
+ * `data[(y * width + x) * channels + c]`), never rescaled.
+ */
+export interface RawPixelFrame {
+  /** Pixel values; a typed array matching `dtype`. */
+  data: PixelTypedArray;
+  width: number;
+  height: number;
+  /** Values per pixel (1 = grayscale, 3 = RGB, 4 = RGBA, ...). */
+  channels: number;
+  dtype: PixelDtype;
+  /** Smallest finite value in `data` (NaN for an all-NaN float frame). */
+  min: number;
+  /** Largest finite value in `data` (NaN for an all-NaN float frame). */
+  max: number;
+}
+
+/** Per-call options for {@link VideoBackend.getRawFrame}. */
+export interface GetRawFrameOptions {
+  /** Cancellation signal; an aborted read resolves to `null`. */
+  signal?: AbortSignal;
+  /** When `false`, skip the backend's read-ahead for this call. */
+  prefetch?: boolean;
+}
+
+/**
  * A lazy, seekable byte source for a video file — the video counterpart of the
  * HDF5 streaming reader's range source. Lets a backend read only the byte ranges
  * it needs (the container index + the samples for the frames being viewed)
@@ -92,6 +145,22 @@ export interface VideoBackend {
     frameIndex: number,
     opts?: GetFrameOptions,
   ): Promise<VideoFrame | null>;
+  /**
+   * Optional: native sample type of {@link getRawFrame}'s pixels (e.g.
+   * `"uint16"` for a 16-bit TIFF stack). {@link getFrame} always returns 8-bit
+   * frames; backends with deeper data map them to 8 bits for display.
+   */
+  readonly dtype?: PixelDtype;
+  /**
+   * Optional: one frame's pixels in native units (not rescaled to 8 bits),
+   * channel-interleaved, with their min/max. `null` past the last frame or
+   * when aborted. Implemented by backends whose source can hold more than 8
+   * bits per sample (TIFF); wrappers forward it when they can do so correctly.
+   */
+  getRawFrame?(
+    frameIndex: number,
+    opts?: GetRawFrameOptions,
+  ): Promise<RawPixelFrame | null>;
   getFrameTimes?(): Promise<number[] | null>;
   /**
    * Optional cheap liveness probe: resolve to `true` if the backend can read its
@@ -136,7 +205,12 @@ export interface VideoBackend {
   getFrameBuffer?(frameNumber: number): Promise<Uint8Array | null>;
   /** Encoded format of stored blobs ("png"|"jpg"|"jpeg"|raw). Embedded only. */
   readonly embeddedFormat?: string;
-  /** Channel order of stored blobs ("RGB"|"BGR"). Embedded only. */
+  /**
+   * Channel order of stored blobs ("RGB"|"BGR"). Embedded only. A frame that
+   * {@link getFrame} returns undecoded (encoded or raw pixel bytes, as outside
+   * a browser) is in this order; decode it with this order to get RGB. A
+   * decoded frame (`ImageBitmap` / `ImageData`) is always RGB already.
+   */
   readonly embeddedChannelOrder?: string;
   /**
    * Deferred (lazyVideoMetadata) backends: fetch per-video metadata skipped at

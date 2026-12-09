@@ -21,6 +21,7 @@ import type {
   LabelTable,
 } from "./write.js";
 import type { EncodeFramePayload } from "./stream-embed.js";
+import { SlpViewOnlyError } from "./format3.js";
 
 /**
  * Options for opening a streaming HDF5 file.
@@ -195,9 +196,10 @@ export type StreamingH5Source =
   | RangeSource;
 
 /**
- * Reconstructs a TypedArray from transferred worker data.
+ * Reconstructs a TypedArray from transferred worker data. Exported for tests
+ * that run the worker's code in-process. @internal
  */
-function reconstructValue(data: unknown): unknown {
+export function reconstructValue(data: unknown): unknown {
   if (data && typeof data === "object" && "type" in data) {
     const typed = data as {
       type: string;
@@ -606,12 +608,16 @@ export class StreamingH5File {
    * Close the file and terminate the worker.
    */
   async close(): Promise<void> {
-    if (this._isOpen) {
-      await this.send("close");
-      this._isOpen = false;
+    try {
+      if (this._isOpen) {
+        this._isOpen = false;
+        await this.send("close");
+      }
+    } finally {
+      // End the worker even when the worker-side close fails.
+      this.worker.terminate();
+      this._keys = [];
     }
-    this.worker.terminate();
-    this._keys = [];
   }
 }
 
@@ -868,9 +874,9 @@ export class StreamingH5Writer {
   }
 
   /**
-   * PNG-encode (in the worker) and append one frame of the video begun with
-   * {@link beginEncodedVideo}. The frame's bitmap or buffer is transferred, so
-   * the caller must not use it afterwards.
+   * Encode (in the worker: PNG, or the entry's chosen format) and append one
+   * frame of the video begun with {@link beginEncodedVideo}. The frame's
+   * bitmap or buffer is transferred, so the caller must not use it afterwards.
    */
   async appendEncodedFrame(
     frameIdx: number,
@@ -880,7 +886,7 @@ export class StreamingH5Writer {
       frame.kind === "bitmap"
         ? [frame.bitmap]
         : [
-            (frame.kind === "png" ? frame.bytes : frame.data)
+            (frame.kind === "pixels" ? frame.data : frame.bytes)
               .buffer as ArrayBuffer,
           ];
     await this.send("appendEncodedFrame", { frameIdx, frame }, transfer);
@@ -940,54 +946,20 @@ export class StreamingH5Writer {
    * structured-cloning a nested array), which packs them into the on-disk layout
    * (flat matrix or compound record) and replaces the `/metadata` json attr when
    * `update.metadataJson` is set. Never touches any `video{i}/video` group.
+   * If it rejects, the file may be partly written: do a full save to the
+   * same target (see `writeLabelTablesInPlace`).
    */
   async updateLabelsInPlace(
     update: LabelTableUpdate,
   ): Promise<H5WorkerResponse> {
-    const tables: Array<{
-      name: string;
-      fields: string[];
-      flat: Float64Array;
-      rowCount: number;
-      colCount: number;
-      dtype: string;
-    }> = [];
-    const transfer: Transferable[] = [];
-    const push = (
-      name: string,
-      dtype: string,
-      table: LabelTable | undefined,
-    ): void => {
-      if (!table) return;
-      const rowCount = table.rows.length;
-      const colCount = table.fields.length;
-      const flat = new Float64Array(rowCount * colCount);
-      for (let i = 0; i < rowCount; i++) {
-        const row = table.rows[i];
-        const off = i * colCount;
-        for (let j = 0; j < colCount; j++) flat[off + j] = row[j];
-      }
-      tables.push({
-        name,
-        fields: table.fields,
-        flat,
-        rowCount,
-        colCount,
-        dtype,
-      });
-      transfer.push(flat.buffer);
-    };
-    push("frames", "<i8", update.frames);
-    push("instances", "<f8", update.instances);
-    push("points", "<f8", update.points);
-    push("pred_points", "<f8", update.predPoints);
-    push("negative_frames", "<i8", update.negativeFrames);
-
-    return this.send(
-      "updateLabelsInPlace",
-      { tables, metadataJson: update.metadataJson ?? null },
-      transfer,
-    );
+    // Same backstops as writeLabelTablesInPlace: labels loaded view-only are
+    // never written. A 2.x update refuses a file in the 3.0 layout, and a 3.0
+    // update one in the 2.x layout.
+    if (update.sourceFormat?.access === "view") {
+      throw new SlpViewOnlyError(update.sourceFormat);
+    }
+    const { payload, transfer } = inPlacePayload(update);
+    return this.send("updateLabelsInPlace", payload, transfer);
   }
 
   /**
@@ -1126,6 +1098,135 @@ export async function openH5Worker(
   }
 
   const file = new StreamingH5File();
-  await file.openAny(source, options);
+  try {
+    await file.openAny(source, options);
+  } catch (e) {
+    // A failed open must not leave the worker running.
+    await file.close().catch(() => {});
+    throw e;
+  }
   return file;
+}
+
+/**
+ * The message the worker's `updateLabelsInPlace` takes for `update`: each
+ * table's rows flattened to a row-major `Float64Array` (2.x), or one
+ * `Float64Array` per column with the record metadata to write or check (3.0),
+ * and the buffers to transfer.
+ */
+export function inPlacePayload(update: LabelTableUpdate): {
+  payload: Record<string, unknown>;
+  transfer: Transferable[];
+} {
+  const tables: Array<{
+    name: string;
+    fields: string[];
+    flat: Float64Array;
+    rowCount: number;
+    colCount: number;
+    dtype: string;
+  }> = [];
+  const transfer: Transferable[] = [];
+  const push = (
+    name: string,
+    dtype: string,
+    table: LabelTable | undefined,
+  ): void => {
+    if (!table) return;
+    const rowCount = table.rows.length;
+    const colCount = table.fields.length;
+    const flat = new Float64Array(rowCount * colCount);
+    for (let i = 0; i < rowCount; i++) {
+      const row = table.rows[i];
+      const off = i * colCount;
+      for (let j = 0; j < colCount; j++) flat[off + j] = row[j];
+    }
+    tables.push({
+      name,
+      fields: table.fields,
+      flat,
+      rowCount,
+      colCount,
+      dtype,
+    });
+    transfer.push(flat.buffer);
+  };
+  if (update.layout === "v3") {
+    // Format 3.0: one Float64Array per column, and the metadata to check
+    // (string values are compared, never rewritten) or write.
+    const columns: Array<{ path: string; values: Float64Array }> = [];
+    const pushColumns = (name: string, table: LabelTable): void => {
+      table.fields.forEach((field, j) => {
+        const values = Float64Array.from(table.rows, (row) => row[j]);
+        columns.push({ path: `${name}/${field}`, values });
+        transfer.push(values.buffer);
+      });
+    };
+    pushColumns("frames", update.frames);
+    pushColumns("instances", update.instances);
+    pushColumns("points", update.points);
+    pushColumns("pred_points", update.predPoints);
+    const metadataKeys: Record<string, string[]> = {};
+    const metadataStrings: Array<{
+      path: string;
+      values: string[];
+      present: number[] | null;
+    }> = [];
+    const metadataPresence: Array<{ path: string; present: boolean }> = [];
+    for (const name of ["instances", "frames"] as const) {
+      const meta = update.metadata?.[name] ?? {};
+      metadataKeys[name] = Object.keys(meta);
+      for (const [key, column] of Object.entries(meta)) {
+        const base = `${name}/metadata/${key}`;
+        const present = column.present
+          ? Array.from(column.present, Number)
+          : null;
+        metadataPresence.push({ path: `${base}/present`, present: !!present });
+        if (column.kind === "str") {
+          metadataStrings.push({
+            path: `${base}/values`,
+            values: Array.from(column.values, (v) => String(v)),
+            present,
+          });
+        } else {
+          const values = Float64Array.from(column.values, (v) =>
+            column.kind === "bool" ? (v ? 1 : 0) : Number(v),
+          );
+          columns.push({ path: `${base}/values`, values });
+          transfer.push(values.buffer);
+        }
+        if (present) {
+          const values = Float64Array.from(present);
+          columns.push({ path: `${base}/present`, values });
+          transfer.push(values.buffer);
+        }
+      }
+    }
+    return {
+      payload: {
+        layout: "v3",
+        columns,
+        metadataKeys,
+        metadataStrings,
+        metadataPresence,
+        metadataJson: update.metadataJson ?? null,
+        sourceAccess: update.sourceFormat?.access ?? null,
+      },
+      transfer,
+    };
+  }
+  push("frames", "<i8", update.frames);
+  push("instances", "<f8", update.instances);
+  push("points", "<f8", update.points);
+  push("pred_points", "<f8", update.predPoints);
+  push("negative_frames", "<i8", update.negativeFrames);
+
+  return {
+    payload: {
+      tables,
+      metadataJson: update.metadataJson ?? null,
+      sourceAccess: update.sourceFormat?.access ?? null,
+    },
+    transfer,
+  };
 }

@@ -343,11 +343,13 @@ segmentation appears behind the skeleton graphics. Set the `overlay` option on
 `renderImage`/`renderVideo`, or call the standalone draw functions
 (`drawMasks`, `drawLabelImage`, `drawBboxes`, `drawRois`) on an `ImageData`.
 
-!!! note "Node-only"
-    Overlay drawing depends on `skia-canvas` and is part of the **Node** render
-    path only. The browser entry (`index.browser.ts`) does not export these
-    functions. Browser `OffscreenCanvas` compositing and mask contour tracing
-    are tracked as follow-ups (see [issue #96](https://github.com/talmolab/sleap-io.js/issues/96)).
+!!! note "Browser vs. Node support"
+    The raster overlay compositors (`drawMasks`, `drawLabelImage`) and
+    `SegmentationMask.contours()` are **browser-safe** (pure `ImageData` /
+    data-model helpers exported from `index.browser.ts`). The vector overlays
+    (`drawBboxes`, `drawRois`, `drawCentroids`), `applyOverlay`, and the full
+    `renderImage`/`renderVideo` pipeline depend on `skia-canvas` and are
+    Node-only. See [Rendering masks in the browser](api.md#rendering-masks-in-the-browser).
 
 ### Overlay options
 
@@ -806,9 +808,11 @@ Render video with pose overlays. Requires ffmpeg.
 
 ### Overlay drawing functions
 
-Node-only helpers that draw segmentation annotations onto an `ImageData`, mutating
+Helpers that draw segmentation annotations onto an `ImageData`, mutating
 `image.data` in place and returning the same `ImageData`. Used internally by
-`renderImage` and also exported for direct use.
+`renderImage` and also exported for direct use. `drawMasks` and `drawLabelImage`
+are browser-safe (exported from `index.browser.ts`); `drawBboxes`, `drawRois`,
+`drawCentroids`, and `applyOverlay` are Node-only (`skia-canvas`).
 
 #### `drawMasks(image, masks, opts?)`
 

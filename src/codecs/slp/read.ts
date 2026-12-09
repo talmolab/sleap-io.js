@@ -1,4 +1,76 @@
+import { markNanTrackingScore } from "../../model/stored-nan.js";
+import { readPreviewH5 } from "./preview.js";
+import {
+  buildColumnCarry,
+  CARRIED_TABLES,
+  carriedColumn,
+  isCarriable,
+  isUnknownColumn,
+  METADATA_TABLES,
+  type TableMember,
+  unreadMetadataMembers,
+  unreadTableMembers,
+  POSE_TABLES,
+  sessionCarryOwners,
+  type UnknownColumns,
+} from "./carry-read.js";
+import {
+  checkPoseTables,
+  countUnlabeledPoints,
+  hasSkippedInstanceRows,
+  isColumnarTable,
+  isKnownPoseColumn,
+  skipsInstanceRow,
+  METADATA_SUBGROUP,
+  negativeFrameKeysFromFrames,
+  type PoseTableName,
+  poseTableFromColumns,
+  unknownColumns,
+} from "./columnar.js";
+import {
+  type ColumnTable,
+  FORMAT3_TABLES,
+  type Format3TableName,
+  isKnownTableColumn,
+  labelImageProblems,
+  linkProblems,
+  maskProblems,
+  reportTableProblems,
+  roiProblems,
+  scoreMapProblems,
+  sessionProblems,
+  type TableCounts,
+  TABLE_SPECS,
+  tableFromColumns,
+  tableRows,
+  unknownTableColumns,
+  unknownTableGroups,
+} from "./columnar-tables.js";
 import { checkSlpFormat } from "./format-check.js";
+import {
+  buildFormat3Summary,
+  checkFormat3Option,
+  checkMetadataColumns,
+  chooseFormat3Access,
+  type Format3Option,
+  metadataKindsOf,
+  isFormat3,
+  metadataColumn,
+  metadataKindFromH5,
+  PARTLY_READ_GROUPS,
+  type SlpSourceFormat,
+  unreadMembers,
+} from "./format3.js";
+import {
+  type MetadataColumns,
+  metadataKeys,
+  metadataRecord,
+} from "../../model/record-metadata.js";
+import {
+  markFrameSource,
+  markSessionSource,
+  markSource,
+} from "../../model/source-mark.js";
 import {
   openH5File,
   type OpenH5Options,
@@ -15,6 +87,7 @@ import {
   parseJsonEntry,
   sessionsReadError,
   reconstructColumnarFrameGroups,
+  sessionMetadataFromJson,
   type SessionData,
   type SessionPointMatrix,
   parseSkeletons,
@@ -36,6 +109,7 @@ import {
   UnsupportedVideoFormatError,
   isImageSource,
 } from "../../video/factory.js";
+import { type TiffLayout, isTiffLayout } from "../../video/tiff/series.js";
 import {
   resolveVideoSource,
   posixDirname,
@@ -56,6 +130,12 @@ import {
   RecordingSession,
 } from "../../model/camera.js";
 import { Identity } from "../../model/identity.js";
+import { linkedRowsOf, recordLinks } from "../../model/loaded-links.js";
+import type { Category } from "../../model/category.js";
+import {
+  categoriesFromCatalog,
+  categoryCatalogSignature,
+} from "./category-catalog.js";
 import { Embedding } from "../../model/embedding.js";
 import { LazyDataStore, LazyFrameList } from "../../model/lazy.js";
 import { buildVideoIdMap } from "../../model/video-id-map.js";
@@ -91,6 +171,12 @@ import {
 import type { LabelImageObjectInfo } from "../../model/label-image.js";
 import { inflate } from "pako";
 import { checkPointSpans, columnLength } from "./point-spans.js";
+import {
+  checkLegacyPointsOptions,
+  cleanLegacyPointTable,
+  type LegacyPointsOptions,
+  loadedRawLegacyPoints,
+} from "./legacy-points.js";
 
 const textDecoder = new TextDecoder();
 
@@ -145,10 +231,27 @@ export async function readSlp(
      * `console.warn`. Anything else still throws. Default `false`. See #230.
      */
     repairPointSpans?: boolean;
-  },
+    /**
+     * What a later save may do with a file in SLP format 3.0. `"keep"` (the
+     * default): load it editable, and a save keeps format 3.0; without the
+     * option, a file holding what this version does not read (the summary's
+     * `unreadTables`) throws as `"ask"` does, since a save would drop it.
+     * `"view"` loads
+     * it read-only: every SLP writer refuses the labels. `"edit"` loads it so
+     * that a save writes the 2.x layout and drops what that layout cannot
+     * store (unlabelled points become hidden points with no location; record
+     * metadata and unknown columns are not written). `"ask"` throws
+     * {@link SlpFormat3ChoiceError}, whose `summary` lists what an edit would
+     * drop. Files before 3.0 ignore it.
+     */
+    format3?: Format3Option;
+  } & LegacyPointsOptions,
 ): Promise<Labels> {
   // `total` is derived from the stage list (single source of truth) so the
   // count cannot drift from the labels. `report(i)` fires the i-th stage label.
+  // A wrong option is the caller's error: refuse it before reading anything.
+  checkFormat3Option(options?.format3);
+  const legacy = checkLegacyPointsOptions(options);
   const total = EAGER_STAGES.length;
   const onProgress = options?.onProgress;
   const report = (i: number) => onProgress?.(i, total, EAGER_STAGES[i]);
@@ -220,16 +323,33 @@ export async function readSlp(
     // `.value` when unavailable). Fetched once; null on browsers without the
     // raw surface, which is fine — normalizeStructDataset then uses `.value`.
     const emscripten = await getH5EmscriptenModule();
-    const framesData = normalizeStructDataset(file.get("frames"), emscripten);
-    const instancesData = normalizeStructDataset(
-      file.get("instances"),
+    const framesData = readPoseTable(file, "frames", emscripten, labelsPath);
+    const instancesData = readPoseTable(
+      file,
+      "instances",
       emscripten,
+      labelsPath,
     );
-    const pointsData = normalizeStructDataset(file.get("points"), emscripten);
-    const predPointsData = normalizeStructDataset(
-      file.get("pred_points"),
-      emscripten,
+    // Points of a file older than 3.0 are cleaned up as Python sleap-io
+    // does (see legacy-points.ts) before anything is built from them.
+    const pointsData = cleanLegacyPointTable(
+      readPoseTable(file, "points", emscripten, labelsPath),
+      legacy,
     );
+    const predPointsData = cleanLegacyPointTable(
+      readPoseTable(file, "pred_points", emscripten, labelsPath),
+      legacy,
+    );
+    // Format 3.0: range checks, record metadata, and the caller's choice
+    // (throws SlpFormat3ChoiceError without one) before frames are built.
+    const format3 = readFormat3(file, labelsPath, formatId, videos.length, {
+      framesData,
+      instancesData,
+      pointsData,
+      predPointsData,
+      choice: options?.format3,
+      provenanceInMetadata: !!metadataJson && "provenance" in metadataJson,
+    });
     checkPointSpans({
       framesData,
       instancesData,
@@ -241,6 +361,7 @@ export async function readSlp(
       labelsPath,
     });
 
+    const instanceRows = new Map<number, Instance | PredictedInstance>();
     const labeledFrames = buildLabeledFrames({
       framesData,
       instancesData,
@@ -250,11 +371,36 @@ export async function readSlp(
       tracks,
       videos,
       formatId,
+      instanceMetadata: format3?.instanceMetadata,
+      frameMetadata: format3?.frameMetadata,
+      instanceRows,
     });
+    // The frames built from `/frames` rows, before annotation-only frames.
+    const poseFrames = labeledFrames.slice();
+    // Links to instances (box and centroid `instance`, identity and category
+    // owners) are `/instances` rows. When the reader skipped rows (a 3.0
+    // instance type other than user or predicted), index by row, with a hole
+    // for each skipped one; otherwise the frames' instances in order are the
+    // rows, as before.
+    const instancesByRow = (): Array<Instance | PredictedInstance> =>
+      hasSkippedInstanceRows(instancesData)
+        ? Array.from(
+            { length: (instancesData.instance_type ?? []).length },
+            (_, row) => instanceRows.get(row) as Instance | PredictedInstance,
+          )
+        : labeledFrames.flatMap((f) => f.instances);
 
     // Read negative frames (video ids resolved like /frames', see helper)
+    // Format 3.0 keeps the flag as a `/frames` column.
     const negativeFramesDs = file.get("negative_frames");
-    if (negativeFramesDs) {
+    if (framesData.is_negative) {
+      markNegativeFrames(
+        labeledFrames,
+        negativeFrameKeysFromFrames(framesData),
+        framesData,
+        videos,
+      );
+    } else if (negativeFramesDs) {
       markNegativeFrames(
         labeledFrames,
         negativeFrameKeys(normalizeStructDataset(negativeFramesDs)),
@@ -266,34 +412,41 @@ export async function readSlp(
     report(5); // Reading identities
     const identities = readIdentityCatalog(file);
     report(6); // Reading sessions
+    const tables = tableContext(file, labelsPath, videos, tracks, {
+      framesData,
+      instancesData,
+    });
     const sessions = readSessions(
       file.get("sessions_json"),
       videos,
       skeletons,
       identities,
       options?.rawSessions ?? false,
-      readSessionDataEager(file, emscripten),
+      readSessionDataEager(file, labelsPath, tables.nFrames, emscripten),
     );
     report(7); // Reading annotations
-    const allInstances = labeledFrames.flatMap((f) => f.instances);
+    const allInstances = instancesByRow();
     const { rois: roiTuples, bboxes: bboxTuples } = readRoisAndBboxes(
       file,
       videos,
       tracks,
+      tables,
       allInstances,
+      format3?.bboxMetadata,
     );
-    const maskTuples = readMasks(file, videos, tracks);
+    const maskTuples = readMasks(file, videos, tracks, tables);
     const centroidTuples = readCentroids(file, videos, tracks);
     const labelImageTuples = readLabelImages(
       file,
       videos,
       tracks,
+      tables,
       allInstances,
     );
 
     // Per-detection re-ID identity (SLP 2.5) + category (SLP 2.7): attach onto each
     // modality's ordered detection list (index == owner_id). No-op on older files.
-    const pdMaps = readPerDetectionMaps(file, emscripten);
+    const pdMaps = readPerDetectionMaps(file, labelsPath, emscripten);
     attachOwnerType(pdMaps, 0, allInstances, identities);
     attachOwnerType(
       pdMaps,
@@ -370,7 +523,7 @@ export async function readSlp(
     // Mirrors Labels.materialize() for eager mode so bboxes/centroids/masks/
     // labelImages get their .instance set on read (ROIs are already resolved
     // in readRoisWithMigration since it receives `instances`).
-    const allInstancesFlat = labeledFrames.flatMap((lf) => lf.instances);
+    const allInstancesFlat = instancesByRow();
     const resolveInstanceRef = (ann: {
       _instanceIdx: number | null;
       instance: Instance | null;
@@ -378,7 +531,8 @@ export async function readSlp(
       if (
         ann._instanceIdx !== null &&
         ann._instanceIdx >= 0 &&
-        ann._instanceIdx < allInstancesFlat.length
+        ann._instanceIdx < allInstancesFlat.length &&
+        allInstancesFlat[ann._instanceIdx]
       ) {
         ann.instance = allInstancesFlat[ann._instanceIdx];
         ann._instanceIdx = null;
@@ -393,7 +547,12 @@ export async function readSlp(
         if (li._objectInstanceIdxs) {
           for (const [labelId, instIdx] of li._objectInstanceIdxs) {
             const obj = li.objects.get(labelId);
-            if (obj && instIdx >= 0 && instIdx < allInstancesFlat.length) {
+            if (
+              obj &&
+              instIdx >= 0 &&
+              instIdx < allInstancesFlat.length &&
+              allInstancesFlat[instIdx]
+            ) {
               obj.instance = allInstancesFlat[instIdx];
             }
           }
@@ -401,6 +560,8 @@ export async function readSlp(
         }
       }
     }
+
+    const previewFrames = readPreviewH5(file, videos);
 
     onProgress?.(total, total, "Finalizing");
     const labels = new Labels({
@@ -411,9 +572,59 @@ export async function readSlp(
       suggestions,
       sessions,
       identities,
+      categories: pdMaps.categories,
       provenance: (metadataJson?.provenance as Record<string, unknown>) ?? {},
       rois: staticRois,
+      previewFrames,
     });
+    labels._loadedCategories = categoryCatalogSignature(labels.categories);
+    labels._linkedRows = linkedRowsOf(
+      labels.labeledFrames.flatMap((f) => f.instances),
+    );
+    labels.sourceFormat = format3?.sourceFormat ?? null;
+    labels._rawLegacyPoints = loadedRawLegacyPoints(formatId, legacy);
+    labels._sourceFormatId = formatId;
+    if (format3) {
+      // Unknown columns, kept to write back on a format 3.0 save.
+      const nFrameRows = (framesData.frame_idx ?? []).length;
+      const nInstanceRows = (instancesData.instance_type ?? []).length;
+      const labelImages = labelImageTuples.map((t) => t[0]);
+      labels._carriedColumns = buildColumnCarry(readUnknownColumnsH5(file), {
+        frames: poseFrames.length === nFrameRows ? poseFrames : undefined,
+        instances: Array.from({ length: nInstanceRows }, (_, row) =>
+          instanceRows.get(row),
+        ),
+        instanceRows: {
+          type: instancesData.instance_type ?? [],
+          start: instancesData.point_id_start ?? [],
+          end: instancesData.point_id_end ?? [],
+        },
+        nPoints: columnLength(pointsData),
+        nPredPoints: columnLength(predPointsData),
+        pointsOf: (inst) => (inst as Instance)._xy,
+        rois: roiTuples.map((t) => t[0]),
+        bboxes: bboxTuples.map((t) => t[0]),
+        masks: maskTuples.map((t) => t[0]),
+        maskScoreMapOwners: columnH5(file, "masks/score_maps/mask_idx"),
+        labelImages,
+        labelImageObjects: labelImages.flatMap((li) => [
+          ...li.objects.values(),
+        ]),
+        labelImageScoreMapOwners: columnH5(
+          file,
+          "label_images/score_maps/li_idx",
+        ),
+        identityLinks: linkKeysH5(file, "identity/links"),
+        categoryLinks: linkKeysH5(file, "categories/links"),
+        sessions: sessionOwnersH5(file, sessions),
+      });
+    }
+    // Every record carries the open-time choice wherever it goes.
+    for (const frame of labels.labeledFrames) {
+      markFrameSource(frame, format3?.sourceFormat);
+    }
+    for (const roi of staticRois) markSource(roi, format3?.sourceFormat);
+    markSessionSource(sessions, format3?.sourceFormat);
     // Sessions are read before the frame store exists; wire the lazy frame
     // resolver now so ref-backed grouping resolves against labels.labeledFrames.
     injectSessionFrameResolver(labels);
@@ -476,10 +687,27 @@ export async function readSlpLazy(
      * `console.warn`. Anything else still throws. Default `false`. See #230.
      */
     repairPointSpans?: boolean;
-  },
+    /**
+     * What a later save may do with a file in SLP format 3.0. `"keep"` (the
+     * default): load it editable, and a save keeps format 3.0; without the
+     * option, a file holding what this version does not read (the summary's
+     * `unreadTables`) throws as `"ask"` does, since a save would drop it.
+     * `"view"` loads
+     * it read-only: every SLP writer refuses the labels. `"edit"` loads it so
+     * that a save writes the 2.x layout and drops what that layout cannot
+     * store (unlabelled points become hidden points with no location; record
+     * metadata and unknown columns are not written). `"ask"` throws
+     * {@link SlpFormat3ChoiceError}, whose `summary` lists what an edit would
+     * drop. Files before 3.0 ignore it.
+     */
+    format3?: Format3Option;
+  } & LegacyPointsOptions,
 ): Promise<Labels> {
   // `total` is derived from the stage list (single source of truth) so the
   // count cannot drift from the labels. `report(i)` fires the i-th stage label.
+  // A wrong option is the caller's error: refuse it before reading anything.
+  checkFormat3Option(options?.format3);
+  const legacy = checkLegacyPointsOptions(options);
   const total = LAZY_STAGES.length;
   const onProgress = options?.onProgress;
   const report = (i: number) => onProgress?.(i, total, LAZY_STAGES[i]);
@@ -546,16 +774,33 @@ export async function readSlpLazy(
     // Read raw data but don't build frames yet. Use the fast columnar compound
     // read (falls back to `.value`); see normalizeStructDataset / h5-compound.ts.
     const emscripten = await getH5EmscriptenModule();
-    const framesData = normalizeStructDataset(file.get("frames"), emscripten);
-    const instancesData = normalizeStructDataset(
-      file.get("instances"),
+    const framesData = readPoseTable(file, "frames", emscripten, labelsPath);
+    const instancesData = readPoseTable(
+      file,
+      "instances",
       emscripten,
+      labelsPath,
     );
-    const pointsData = normalizeStructDataset(file.get("points"), emscripten);
-    const predPointsData = normalizeStructDataset(
-      file.get("pred_points"),
-      emscripten,
+    // Points of a file older than 3.0 are cleaned up as Python sleap-io
+    // does (see legacy-points.ts) before anything is built from them.
+    const pointsData = cleanLegacyPointTable(
+      readPoseTable(file, "points", emscripten, labelsPath),
+      legacy,
     );
+    const predPointsData = cleanLegacyPointTable(
+      readPoseTable(file, "pred_points", emscripten, labelsPath),
+      legacy,
+    );
+    // Format 3.0: range checks, record metadata, and the caller's choice
+    // (throws SlpFormat3ChoiceError without one) before the store is built.
+    const format3 = readFormat3(file, labelsPath, formatId, videos.length, {
+      framesData,
+      instancesData,
+      pointsData,
+      predPointsData,
+      choice: options?.format3,
+      provenanceInMetadata: !!metadataJson && "provenance" in metadataJson,
+    });
     checkPointSpans({
       framesData,
       instancesData,
@@ -568,10 +813,13 @@ export async function readSlpLazy(
     });
 
     // Read negative frames (raw video ids; the store resolves them per frame)
+    // Format 3.0 keeps the flag as a `/frames` column.
     const negativeFramesDs = file.get("negative_frames");
-    const negativeFrames = negativeFramesDs
-      ? negativeFrameKeys(normalizeStructDataset(negativeFramesDs))
-      : new Set<string>();
+    const negativeFrames = framesData.is_negative
+      ? negativeFrameKeysFromFrames(framesData)
+      : negativeFramesDs
+        ? negativeFrameKeys(normalizeStructDataset(negativeFramesDs))
+        : new Set<string>();
 
     const store = new LazyDataStore({
       framesData,
@@ -583,6 +831,9 @@ export async function readSlpLazy(
       videos,
       formatId,
       negativeFrames,
+      instanceMetadata: format3?.instanceMetadata,
+      frameMetadata: format3?.frameMetadata,
+      sourceFormat: format3?.sourceFormat,
     });
 
     const lazyFrames = new LazyFrameList(store);
@@ -592,29 +843,36 @@ export async function readSlpLazy(
     report(5); // Reading identities
     const identities = readIdentityCatalog(file);
     report(6); // Reading sessions
+    const tables = tableContext(file, labelsPath, videos, tracks, {
+      framesData,
+      instancesData,
+    });
     const sessions = readSessions(
       file.get("sessions_json"),
       videos,
       skeletons,
       identities,
       options?.rawSessions ?? false,
-      readSessionDataEager(file, emscripten),
+      readSessionDataEager(file, labelsPath, tables.nFrames, emscripten),
     );
     report(7); // Reading annotations
     const { rois: roiTuples, bboxes: bboxTuples } = readRoisAndBboxes(
       file,
       videos,
       tracks,
+      tables,
+      undefined,
+      format3?.bboxMetadata,
     );
-    const maskTuples = readMasks(file, videos, tracks);
+    const maskTuples = readMasks(file, videos, tracks, tables);
     const centroidTuples = readCentroids(file, videos, tracks);
-    const labelImageTuples = readLabelImages(file, videos, tracks);
+    const labelImageTuples = readLabelImages(file, videos, tracks, tables);
 
     // Per-detection identity (SLP 2.5) + category (SLP 2.7). Instances materialize
     // lazily, so the OWNER_INSTANCE maps + catalogs are handed to the store and
     // attached in materializeFrame; the other modalities are concrete and attached
     // now.
-    const pdMaps = readPerDetectionMaps(file, emscripten);
+    const pdMaps = readPerDetectionMaps(file, labelsPath, emscripten);
     store.identities = identities;
     store._instanceIdentityLinks = pdMaps.idLinks.get(0);
     store._instanceEmbeddings = pdMaps.idEmbs.get(0);
@@ -665,6 +923,17 @@ export async function readSlpLazy(
       return { byFrame, undistributed };
     };
 
+    // Every record carries the open-time choice wherever it goes; the store
+    // marks frames and instances as they materialize.
+    for (const tuples of [
+      centroidTuples,
+      bboxTuples,
+      maskTuples,
+      roiTuples,
+      labelImageTuples,
+    ] as Array<Array<[object, number, number]>>) {
+      for (const [ann] of tuples) markSource(ann, format3?.sourceFormat);
+    }
     const cResult = buildAnnByFrame(centroidTuples);
     const bResult = buildAnnByFrame(bboxTuples);
     const mResult = buildAnnByFrame(maskTuples);
@@ -682,6 +951,39 @@ export async function readSlpLazy(
     store._undistributedMasks = mResult.undistributed;
     store._undistributedRois = rResult.undistributed;
     store._undistributedLabelImages = liResult.undistributed;
+
+    if (format3) {
+      // Unknown columns: the pose tables' are written back with the raw rows;
+      // the others' while the annotations are the ones loaded.
+      const unknown = readUnknownColumnsH5(file);
+      const pose: NonNullable<LazyDataStore["unknownColumns"]> = {};
+      for (const table of POSE_TABLES) {
+        if (unknown[table]) pose[table] = unknown[table];
+      }
+      store.unknownColumns = Object.keys(pose).length > 0 ? pose : null;
+      const labelImages = labelImageTuples.map((t) => t[0]);
+      store.annotationCarry = buildColumnCarry(
+        unknown,
+        {
+          rois: roiTuples.map((t) => t[0]),
+          bboxes: bboxTuples.map((t) => t[0]),
+          masks: maskTuples.map((t) => t[0]),
+          maskScoreMapOwners: columnH5(file, "masks/score_maps/mask_idx"),
+          labelImages,
+          labelImageObjects: labelImages.flatMap((li) => [
+            ...li.objects.values(),
+          ]),
+          labelImageScoreMapOwners: columnH5(
+            file,
+            "label_images/score_maps/li_idx",
+          ),
+          identityLinks: linkKeysH5(file, "identity/links"),
+          categoryLinks: linkKeysH5(file, "categories/links"),
+          sessions: sessionOwnersH5(file, sessions),
+        },
+        ["bboxes", ...FORMAT3_TABLES],
+      );
+    }
 
     // Check for annotation-only frames not in /frames (e.g., TrackMate SLPs)
     const frameKeys = new Set<string>();
@@ -709,19 +1011,21 @@ export async function readSlpLazy(
       const vidIdx = Number(vidIdxStr);
       const fidx = Number(fidxStr);
       if (vidIdx >= 0 && vidIdx < videos.length) {
-        lazyFrames._supplementary.push(
-          new LabeledFrame({
-            video: videos[vidIdx],
-            frameIdx: fidx,
-            centroids: store._centroidByFrame.get(key) ?? [],
-            bboxes: store._bboxByFrame.get(key) ?? [],
-            masks: store._maskByFrame.get(key) ?? [],
-            labelImages: store._labelImageByFrame.get(key) ?? [],
-            rois: store._roiByFrame.get(key) ?? [],
-          }),
-        );
+        const frame = new LabeledFrame({
+          video: videos[vidIdx],
+          frameIdx: fidx,
+          centroids: store._centroidByFrame.get(key) ?? [],
+          bboxes: store._bboxByFrame.get(key) ?? [],
+          masks: store._maskByFrame.get(key) ?? [],
+          labelImages: store._labelImageByFrame.get(key) ?? [],
+          rois: store._roiByFrame.get(key) ?? [],
+        });
+        markFrameSource(frame, format3?.sourceFormat);
+        lazyFrames._supplementary.push(frame);
       }
     }
+
+    const previewFrames = readPreviewH5(file, videos);
 
     // Don't pass annotations to Labels — they live on the store
     const labels = new Labels({
@@ -731,12 +1035,24 @@ export async function readSlpLazy(
       suggestions,
       sessions,
       identities,
+      categories: pdMaps.categories,
       provenance: (metadataJson?.provenance as Record<string, unknown>) ?? {},
+      previewFrames,
     });
 
+    markSessionSource(sessions, format3?.sourceFormat);
+    store.sourceSessionCount = sessions.length;
+    store.rawLegacyPoints = loadedRawLegacyPoints(formatId, legacy);
     // Replace the eager labeledFrames with lazy proxy
     labels._lazyFrameList = lazyFrames;
     labels._lazyDataStore = store;
+    labels._loadedCategories = categoryCatalogSignature(labels.categories);
+    labels._linkedRows = linkedRowsOf(
+      labels.labeledFrames.flatMap((f) => f.instances),
+    );
+    labels.sourceFormat = format3?.sourceFormat ?? null;
+    labels._rawLegacyPoints = loadedRawLegacyPoints(formatId, legacy);
+    labels._sourceFormatId = formatId;
 
     // Wire the lazy frame resolver AFTER _lazyFrameList is attached so ref-backed
     // grouping resolves a single frame on demand (never the full table).
@@ -919,7 +1235,22 @@ async function readVideos(
     // embedded videos — the dataset itself only holds a subset (e.g. labeled
     // frames), but downstream consumers (seekbar, re-embed) need the source
     // range. Falls back to JSON shape[0] when absent.
-    let format = backendMeta.format as string | undefined;
+    // `backend.format` means two different things: the embedded image format
+    // (png/jpg) of an HDF5 video, and the frame layout of a Python `TiffVideo`
+    // (multi_page/HWT/THW/THWC/CHWT). A TiffVideo entry, or any external
+    // .tif/.tiff source, gets it as the TIFF layout instead.
+    const isTiffEntry =
+      backendMeta.type === "TiffVideo" ||
+      (!embedded &&
+        typeof filename === "string" &&
+        /\.tiff?$/i.test(filename.split(/[?#]/)[0] ?? ""));
+    const tiffFormat =
+      isTiffEntry && isTiffLayout(backendMeta.format)
+        ? (backendMeta.format as TiffLayout)
+        : undefined;
+    let format = isTiffEntry
+      ? undefined
+      : (backendMeta.format as string | undefined);
     let channelOrderFromAttrs: string | undefined;
     let frameCountFromAttrs: number | undefined;
     let heightFromAttrs: number | undefined;
@@ -1035,6 +1366,7 @@ async function readVideos(
             frameNumbers,
             frameSizes: readFrameSizes(file, datasetPath),
             format,
+            tiffFormat,
             channelOrder,
             shape,
             fps: backendMeta.fps,
@@ -1322,15 +1654,31 @@ interface IdentityBearingRead {
  */
 function readLinksTable(
   file: any,
-  path: string,
+  path: "identity/links" | "categories/links",
   idxField: string,
   scoreField: string,
+  labelsPath: string,
   emscripten?: unknown,
 ): Map<number, Map<number, [number, number | null]>> {
   const result = new Map<number, Map<number, [number, number | null]>>();
-  const ds = file.get(path);
-  if (!ds) return result;
-  const cols = normalizeStructDataset(ds, emscripten);
+  // Format 3.0: a group of columns, whose catalog indices must name an entry
+  // of the catalog beside it.
+  let cols: Record<string, any> | null = readColumnTable(
+    file,
+    path,
+    labelsPath,
+  );
+  if (cols) {
+    const catalog = path.split("/")[0];
+    const names = h5Members(file, catalog, "Dataset").includes("name")
+      ? (file.get(`${catalog}/name`).shape?.[0] ?? 0)
+      : null;
+    reportTableProblems(labelsPath, linkProblems(path, cols, names));
+  } else {
+    const ds = file.get(path);
+    if (!ds) return result;
+    cols = normalizeStructDataset(ds, emscripten);
+  }
   const ot = cols.owner_type ?? [];
   const oid = cols.owner_id ?? [];
   const idx = cols[idxField] ?? [];
@@ -1349,21 +1697,31 @@ function readLinksTable(
   return result;
 }
 
-const readIdentityLinks = (file: any, emscripten?: unknown) =>
+const readIdentityLinks = (
+  file: any,
+  labelsPath: string,
+  emscripten?: unknown,
+) =>
   readLinksTable(
     file,
     "identity/links",
     "identity_idx",
     "identity_score",
+    labelsPath,
     emscripten,
   );
 
-const readCategoryLinks = (file: any, emscripten?: unknown) =>
+const readCategoryLinks = (
+  file: any,
+  labelsPath: string,
+  emscripten?: unknown,
+) =>
   readLinksTable(
     file,
     "categories/links",
     "category_idx",
     "category_score",
+    labelsPath,
     emscripten,
   );
 
@@ -1371,7 +1729,25 @@ const readCategoryLinks = (file: any, emscripten?: unknown) =>
 function readCategoryCatalog(file: any): string[] {
   const ds = file.get("categories/name");
   if (!ds) return [];
-  return (ds.value ?? []).map(decodeStr);
+  // Array.from: a numeric dataset reads as its values' text (Python's str()).
+  return Array.from(ds.value ?? [], decodeStr);
+}
+
+/**
+ * Read the `/categories` group (SLP 2.7) as `Labels.categories`: the `name`
+ * catalog with the optional entity-attribute-value metadata
+ * (`meta_owner`/`meta_key`/`meta_val`), as Python's `read_categories`. The
+ * same in every layout. Empty when the group is absent.
+ */
+function readCategoryGroup(file: any): Category[] {
+  const names = readCategoryCatalog(file);
+  const owners = file.get("categories/meta_owner");
+  if (!owners) return categoriesFromCatalog(names);
+  return categoriesFromCatalog(names, {
+    owners: Array.from(owners.value ?? [], Number),
+    keys: Array.from(file.get("categories/meta_key")?.value ?? [], decodeStr),
+    values: Array.from(file.get("categories/meta_val")?.value ?? [], decodeStr),
+  });
 }
 
 /**
@@ -1487,18 +1863,22 @@ interface PerDetectionMaps {
   catLinks: Map<number, Map<number, [number, number | null]>>;
   catEmbs: Map<number, Map<number, Embedding>>;
   categoryCatalog: string[];
+  /** The catalog with each category's metadata (`Labels.categories`). */
+  categories: Category[];
 }
 
 function readPerDetectionMaps(
   file: any,
+  labelsPath: string,
   emscripten?: unknown,
 ): PerDetectionMaps {
   return {
-    idLinks: readIdentityLinks(file, emscripten),
+    idLinks: readIdentityLinks(file, labelsPath, emscripten),
     idEmbs: readEmbeddings(file),
-    catLinks: readCategoryLinks(file, emscripten),
+    catLinks: readCategoryLinks(file, labelsPath, emscripten),
     catEmbs: readCategoryEmbeddings(file),
     categoryCatalog: readCategoryCatalog(file),
+    categories: readCategoryGroup(file),
   };
 }
 
@@ -1521,6 +1901,15 @@ function attachOwnerType(
     maps.catLinks.get(ownerType),
     maps.catEmbs.get(ownerType),
   );
+  // Instances: the links as read, for the in-place save's check.
+  if (ownerType === 0) {
+    for (const links of [maps.idLinks.get(0), maps.catLinks.get(0)]) {
+      for (const ownerId of links?.keys() ?? []) {
+        const owner = owners[ownerId];
+        if (owner) recordLinks(owner, ownerId);
+      }
+    }
+  }
 }
 
 /**
@@ -1533,11 +1922,29 @@ function attachOwnerType(
  */
 function readSessionDataEager(
   file: any,
+  labelsPath: string,
+  nFrames: number | null,
   emscripten?: unknown,
 ): SessionData | null {
   if (!file.get("session_data")) return null;
-  const struct = (name: string): Record<string, any[]> | null => {
-    const ds = file.get(`session_data/${name}`);
+  // Format 3.0 stores the three tables as groups of columns (a missing one is
+  // empty, as in Python sleap-io); before, as compound datasets.
+  const names = [
+    "frame_groups",
+    "instance_groups",
+    "instance_group_members",
+  ] as const;
+  const columnar = names.some((name) =>
+    isH5Group(file, `session_data/${name}`),
+  );
+  const struct = (name: (typeof names)[number]): Record<string, any> | null => {
+    const table = `session_data/${name}` as const;
+    if (columnar) {
+      return (
+        readColumnTable(file, table, labelsPath) ?? emptyColumnTable(table)
+      );
+    }
+    const ds = file.get(table);
     return ds ? normalizeStructDataset(ds, emscripten) : null;
   };
   const frameGroups = struct("frame_groups");
@@ -1565,15 +1972,51 @@ function readSessionDataEager(
     return v != null ? Array.from(v as ArrayLike<unknown>) : null;
   };
 
+  const points3d = matrix("points_3d", 3);
+  const predPoints3d = matrix("pred_points_3d", 4);
+  if (columnar) {
+    const identityNames = h5Members(file, "identity", "Dataset").includes(
+      "name",
+    )
+      ? (file.get("identity/name").shape?.[0] ?? 0)
+      : 0;
+    reportTableProblems(
+      labelsPath,
+      sessionProblems({
+        frameGroups,
+        instanceGroups,
+        members,
+        nPoints3d: matrixRows(points3d),
+        nPredPoints3d: matrixRows(predPoints3d),
+        nIdentities: identityNames,
+        nFrames,
+      }),
+    );
+  }
   return {
     frameGroups,
     instanceGroups,
     members,
-    points3d: matrix("points_3d", 3),
-    predPoints3d: matrix("pred_points_3d", 4),
+    points3d,
+    predPoints3d,
     frameGroupMeta: meta("frame_group_meta"),
     instanceGroupMeta: meta("instance_group_meta"),
   };
+}
+
+/** Rows of a `points_3d` / `pred_points_3d` matrix (0 when absent). */
+function matrixRows(matrix: SessionPointMatrix | null): number {
+  if (!matrix || matrix.ncols <= 0) return 0;
+  return Math.floor(matrix.flat.length / matrix.ncols);
+}
+
+/** An empty table of one of the format 3.0 tables. */
+function emptyColumnTable(table: Format3TableName): ColumnTable {
+  return tableFromColumns(
+    table,
+    Object.fromEntries(TABLE_SPECS[table].numbers.map((c) => [c, []])),
+    "",
+  );
 }
 
 function readSessions(
@@ -1623,7 +2066,7 @@ function readSessions(
 
     const session = new RecordingSession({
       cameraGroup,
-      metadata: (parsed.metadata as Record<string, unknown> | undefined) ?? {},
+      metadata: sessionMetadataFromJson(parsed),
     });
     // Optionally retain the verbatim parsed sessions_json dict (deprecated,
     // opt-in via `rawSessions`). Deep-cloned so it is an INDEPENDENT snapshot:
@@ -1844,15 +2287,18 @@ function readRoisAndBboxes(
   file: any,
   videos: Video[],
   tracks: Track[],
+  ctx: TableContext,
   instances?: Array<Instance | PredictedInstance>,
+  bboxMetadata?: MetadataColumns | null,
 ): { rois: [ROI, number, number][]; bboxes: [BoundingBox, number, number][] } {
   const { rois, migratedBboxes } = readRoisWithMigration(
     file,
     videos,
     tracks,
+    ctx,
     instances,
   );
-  let bboxes = readBboxes(file, videos, tracks);
+  let bboxes = readBboxes(file, videos, tracks, bboxMetadata);
   if (bboxes.length === 0 && migratedBboxes.length > 0) {
     bboxes = migratedBboxes;
   }
@@ -1863,33 +2309,52 @@ function readRoisWithMigration(
   file: any,
   videos: Video[],
   tracks: Track[],
+  ctx: TableContext,
   instances?: Array<Instance | PredictedInstance>,
 ): {
   rois: [ROI, number, number][];
   migratedBboxes: [BoundingBox, number, number][];
 } {
-  const roisDs = file.get("rois");
-  if (!roisDs) return { rois: [], migratedBboxes: [] };
-  const roisData = normalizeStructDataset(roisDs);
+  const none = { rois: [], migratedBboxes: [] };
+  let roisData: Record<string, any>;
+  let wkbFlat: Uint8Array;
+  let categories: string[];
+  let names: string[];
+  let sources: string[];
+  // Format 3.0: a group of columns holding its strings and `wkb` buffer.
+  const columnar = readColumnTable(file, "rois", ctx.labelsPath);
+  if (columnar) {
+    if (tableRows(columnar) === 0) return none;
+    roisData = columnar;
+    wkbFlat = bufferBytes(tableBuffer(file, "rois"));
+    reportTableProblems(
+      ctx.labelsPath,
+      roiProblems(columnar, wkbFlat.length, ctx.counts),
+    );
+    categories = columnar.category;
+    names = columnar.name;
+    sources = columnar.source;
+  } else {
+    const roisDs = file.get("rois");
+    if (!roisDs) return none;
+    roisData = normalizeStructDataset(roisDs);
+    if (!(roisData.annotation_type ?? []).length) return none;
+
+    const wkbDs = file.get("roi_wkb");
+    if (!wkbDs) return none;
+    wkbFlat = bufferBytes(wkbDs);
+
+    // v1.9+: string datasets; fallback to JSON attrs
+    categories = readStringMetadata(
+      file,
+      "roi_categories",
+      roisDs,
+      "categories",
+    );
+    names = readStringMetadata(file, "roi_names", roisDs, "names");
+    sources = readStringMetadata(file, "roi_sources", roisDs, "sources");
+  }
   const annotationTypes = roisData.annotation_type ?? [];
-  if (!annotationTypes.length) return { rois: [], migratedBboxes: [] };
-
-  const wkbDs = file.get("roi_wkb");
-  if (!wkbDs) return { rois: [], migratedBboxes: [] };
-  const wkbFlat: Uint8Array =
-    wkbDs.value instanceof Uint8Array
-      ? wkbDs.value
-      : new Uint8Array(wkbDs.value ?? []);
-
-  // v1.9+: string datasets; fallback to JSON attrs
-  const categories = readStringMetadata(
-    file,
-    "roi_categories",
-    roisDs,
-    "categories",
-  );
-  const names = readStringMetadata(file, "roi_names", roisDs, "names");
-  const sources = readStringMetadata(file, "roi_sources", roisDs, "sources");
 
   const videoIndices = roisData.video ?? [];
   const frameIndices = roisData.frame_idx ?? [];
@@ -1924,7 +2389,7 @@ function readRoisWithMigration(
     const annotType = Number(annotationTypes[i]);
 
     const isPred =
-      isPredictedCol.length > i ? Number(isPredictedCol[i]) === 1 : false;
+      isPredictedCol.length > i ? Number(isPredictedCol[i]) !== 0 : false;
 
     const roiTsVal =
       trackingScoresCol.length > i ? Number(trackingScoresCol[i]) : Number.NaN;
@@ -2018,6 +2483,7 @@ function readBboxes(
   file: any,
   _videos: Video[],
   tracks: Track[],
+  metadata?: MetadataColumns | null,
 ): [BoundingBox, number, number][] {
   // Layouts (see bboxes.ts): Python / current JS write a `/bboxes` GROUP with one
   // child dataset per field; older JS wrote a flat matrix + `field_names` attr
@@ -2069,7 +2535,14 @@ function readBboxes(
     sources = readStringMetadata(file, "bbox_sources", bboxesDs, "sources");
   }
 
-  return buildBboxTuples(data, categories, names, sources, tracks);
+  const tuples = buildBboxTuples(data, categories, names, sources, tracks);
+  // Format 3.0 record metadata, by `/bboxes` row (one tuple per row).
+  if (metadata) {
+    tuples.forEach(([bbox], row) => {
+      bbox.metadata = metadataRecord(metadata, row);
+    });
+  }
+  return tuples;
 }
 
 /**
@@ -2096,34 +2569,59 @@ function readStringMetadata(
   return readAttrString(dataset, attrName);
 }
 
+/** A score map read from a score map index and its buffer. */
+interface ScoreMapEntry {
+  scoreMap: Float32Array;
+  height: number;
+  width: number;
+  scale: [number, number];
+  offset: [number, number];
+}
+
 /**
  * Read score maps from index + data datasets.
- * Returns a Map from annotation index to { scoreMap, height, width }.
+ * Returns a Map from annotation index to its score map, size, and the score
+ * map's scale and offset (format 2.1+; 1 and 0 when not stored).
  */
 function readScoreMaps(
   file: any,
-  indexPath: string,
-  dataPath: string,
-): Map<number, { scoreMap: Float32Array; height: number; width: number }> {
-  const result = new Map<
-    number,
-    { scoreMap: Float32Array; height: number; width: number }
-  >();
-  const indexDs = file.get(indexPath);
-  const dataDs = file.get(dataPath);
-  if (!indexDs || !dataDs) return result;
-
-  const indexData = normalizeStructDataset(indexDs);
+  table: "masks/score_maps" | "label_images/score_maps",
+  nOwners: number,
+  labelsPath: string,
+): Map<number, ScoreMapEntry> {
+  const result = new Map<number, ScoreMapEntry>();
+  let indexData: Record<string, any>;
+  let dataFlat: Uint8Array;
+  // Format 3.0: a group of columns inside the owning table, with its `data`
+  // buffer. Before: an index dataset and a buffer at the root.
+  const columnar = readColumnTable(file, table, labelsPath);
+  if (columnar) {
+    indexData = columnar;
+    dataFlat = bufferBytes(tableBuffer(file, table));
+    reportTableProblems(
+      labelsPath,
+      scoreMapProblems(table, columnar, nOwners, dataFlat.length),
+    );
+  } else {
+    const [indexPath, dataPath] =
+      table === "masks/score_maps"
+        ? ["mask_score_map_index", "mask_score_maps"]
+        : ["label_image_score_map_index", "label_image_score_maps"];
+    const indexDs = file.get(indexPath);
+    const dataDs = file.get(dataPath);
+    if (!indexDs || !dataDs) return result;
+    indexData = normalizeStructDataset(indexDs);
+    dataFlat = bufferBytes(dataDs);
+  }
   const idxCol = indexData.mask_idx ?? indexData.li_idx ?? [];
   const starts = indexData.data_start ?? [];
   const ends = indexData.data_end ?? [];
   const smHeights = indexData.height ?? [];
   const smWidths = indexData.width ?? [];
-
-  const dataFlat: Uint8Array =
-    dataDs.value instanceof Uint8Array
-      ? dataDs.value
-      : new Uint8Array(dataDs.value ?? []);
+  const spatial = (name: string, i: number, fallback: number): number => {
+    const column = indexData[name];
+    return column && column.length > i ? Number(column[i]) : fallback;
+  };
 
   for (let i = 0; i < idxCol.length; i++) {
     const annotIdx = Number(idxCol[i]);
@@ -2147,7 +2645,13 @@ function readScoreMaps(
       ),
     );
 
-    result.set(annotIdx, { scoreMap, height: h, width: w });
+    result.set(annotIdx, {
+      scoreMap,
+      height: h,
+      width: w,
+      scale: [spatial("scale_x", i, 1), spatial("scale_y", i, 1)],
+      offset: [spatial("offset_x", i, 0), spatial("offset_y", i, 0)],
+    });
   }
   return result;
 }
@@ -2156,29 +2660,47 @@ function readMasks(
   file: any,
   _videos: Video[],
   tracks: Track[],
+  ctx: TableContext,
 ): [SegmentationMask, number, number][] {
-  const masksDs = file.get("masks");
-  if (!masksDs) return [];
-  const masksData = normalizeStructDataset(masksDs);
+  let masksData: Record<string, any>;
+  let rleFlat: Uint8Array;
+  let categories: string[];
+  let names: string[];
+  let sources: string[];
+  // Format 3.0: a group of columns holding its strings and `rle` buffer.
+  const columnar = readColumnTable(file, "masks", ctx.labelsPath);
+  if (columnar) {
+    if (tableRows(columnar) === 0) return [];
+    masksData = columnar;
+    rleFlat = bufferBytes(tableBuffer(file, "masks"));
+    reportTableProblems(
+      ctx.labelsPath,
+      maskProblems(columnar, rleFlat.length, ctx.counts),
+    );
+    categories = columnar.category;
+    names = columnar.name;
+    sources = columnar.source;
+  } else {
+    const masksDs = file.get("masks");
+    if (!masksDs) return [];
+    masksData = normalizeStructDataset(masksDs);
+    if (!(masksData.height ?? []).length) return [];
+
+    const rleDs = file.get("mask_rle");
+    if (!rleDs) return [];
+    rleFlat = bufferBytes(rleDs);
+
+    // v1.9+: string datasets at root level; fallback to JSON attrs on mask dataset
+    categories = readStringMetadata(
+      file,
+      "mask_categories",
+      masksDs,
+      "categories",
+    );
+    names = readStringMetadata(file, "mask_names", masksDs, "names");
+    sources = readStringMetadata(file, "mask_sources", masksDs, "sources");
+  }
   const heights = masksData.height ?? [];
-  if (!heights.length) return [];
-
-  const rleDs = file.get("mask_rle");
-  if (!rleDs) return [];
-  const rleFlat: Uint8Array =
-    rleDs.value instanceof Uint8Array
-      ? rleDs.value
-      : new Uint8Array(rleDs.value ?? []);
-
-  // v1.9+: string datasets at root level; fallback to JSON attrs on mask dataset
-  const categories = readStringMetadata(
-    file,
-    "mask_categories",
-    masksDs,
-    "categories",
-  );
-  const names = readStringMetadata(file, "mask_names", masksDs, "names");
-  const sources = readStringMetadata(file, "mask_sources", masksDs, "sources");
 
   const widths = masksData.width ?? [];
   const videoIndices = masksData.video ?? [];
@@ -2204,8 +2726,9 @@ function readMasks(
   // Read score maps if present
   const scoreMaps = readScoreMaps(
     file,
-    "mask_score_map_index",
-    "mask_score_maps",
+    "masks/score_maps",
+    heights.length,
+    ctx.labelsPath,
   );
 
   const masks: [SegmentationMask, number, number][] = [];
@@ -2264,16 +2787,20 @@ function readMasks(
 
     // Determine if predicted based on is_predicted column or NaN score fallback
     const isPred =
-      isPredictedCol.length > i ? Number(isPredictedCol[i]) === 1 : false;
+      isPredictedCol.length > i ? Number(isPredictedCol[i]) !== 0 : false;
     let mask: SegmentationMask;
 
     if (isPred) {
-      const scoreVal = scoreCol.length > i ? Number(scoreCol[i]) : 0;
+      // A missing score (NaN) reads as 0, as in Python sleap-io.
+      const rawScore = scoreCol.length > i ? Number(scoreCol[i]) : 0;
+      const scoreVal = Number.isNaN(rawScore) ? 0 : rawScore;
       const sm = scoreMaps.get(i);
       mask = new PredictedSegmentationMask({
         ...baseOptions,
         score: scoreVal,
         scoreMap: sm?.scoreMap ?? null,
+        scoreMapScale: sm?.scale,
+        scoreMapOffset: sm?.offset,
       });
     } else {
       mask = new UserSegmentationMask(baseOptions);
@@ -2314,14 +2841,67 @@ function readLabelImages(
   file: any,
   _videos: Video[],
   tracks: Track[],
+  ctx: TableContext,
   instances?: Array<Instance | PredictedInstance>,
 ): [LabelImage, number, number][] {
-  const liDs = file.get("label_images");
-  if (!liDs) return [];
-  const liData = normalizeStructDataset(liDs);
+  let liData: Record<string, any>;
+  let sources: string[];
+  let dataDs: any;
+  let objData: Record<string, any> | null = null;
+  let objCategories: string[] = [];
+  let objNames: string[] = [];
+  // Format 3.0: a group of columns holding `source`, the pixel `data` and the
+  // `objects/` table (with its own strings).
+  const columnar = readColumnTable(file, "label_images", ctx.labelsPath);
+  if (columnar) {
+    if (tableRows(columnar) === 0) return [];
+    liData = columnar;
+    sources = columnar.source;
+    dataDs = tableBuffer(file, "label_images");
+    const objects =
+      readColumnTable(file, "label_images/objects", ctx.labelsPath) ??
+      emptyColumnTable("label_images/objects");
+    reportTableProblems(
+      ctx.labelsPath,
+      labelImageProblems(
+        columnar,
+        objects,
+        dataDs ? ((dataDs.shape ?? []) as number[]) : null,
+        ctx.counts,
+      ),
+    );
+    objData = objects;
+    objCategories = objects.category;
+    objNames = objects.name;
+  } else {
+    const liDs = file.get("label_images");
+    if (!liDs) return [];
+    liData = normalizeStructDataset(liDs);
+    if (!(liData.video ?? []).length) return [];
+    // v1.9+: string datasets; fallback to JSON attrs
+    sources = readStringMetadata(file, "label_image_sources", liDs, "sources");
+    dataDs = file.get("label_image_data");
+    if (!dataDs) return [];
+    // Objects table (may not exist if all label images have 0 objects)
+    const objDs = file.get("label_image_objects");
+    if (objDs) {
+      objData = normalizeStructDataset(objDs);
+      // v1.9+: string datasets at root level
+      objCategories = readStringMetadata(
+        file,
+        "label_image_obj_categories",
+        objDs,
+        "categories",
+      );
+      objNames = readStringMetadata(
+        file,
+        "label_image_obj_names",
+        objDs,
+        "names",
+      );
+    }
+  }
   const videoIndices = liData.video ?? [];
-  if (!videoIndices.length) return [];
-
   const frameIndices = liData.frame_idx ?? [];
   const heights = liData.height ?? [];
   const widths = liData.width ?? [];
@@ -2329,14 +2909,6 @@ function readLabelImages(
   const objectsStarts = liData.objects_start ?? [];
   const dataStarts = liData.data_start ?? [];
   const dataEnds = liData.data_end ?? [];
-
-  // v1.9+: string datasets; fallback to JSON attrs
-  const sources = readStringMetadata(
-    file,
-    "label_image_sources",
-    liDs,
-    "sources",
-  );
 
   // v1.9+ columns (may not exist in older files)
   const isPredictedCol = liData.is_predicted ?? [];
@@ -2349,8 +2921,6 @@ function readLabelImages(
   const liOffsetYCol = liData.offset_y ?? [];
 
   // Read pixel data: either blob (1D, v1.8-v2.1) or chunked (3D, v2.2+)
-  const dataDs = file.get("label_image_data");
-  if (!dataDs) return [];
   const dataShape = dataDs.shape ?? [];
   const isChunked = dataShape.length === 3;
   // For blob format: flat Uint8Array of concatenated zlib-compressed frames
@@ -2360,49 +2930,21 @@ function readLabelImages(
   if (isChunked) {
     dataChunked = dataDs.value; // 3D array or flat typed array with shape metadata
   } else {
-    dataFlat =
-      dataDs.value instanceof Uint8Array
-        ? dataDs.value
-        : new Uint8Array(dataDs.value ?? []);
+    dataFlat = bufferBytes(dataDs);
   }
 
-  // Read objects table (may not exist if all label images have 0 objects)
-  let objLabelIds: any[] = [];
-  let objTrackIndices: any[] = [];
-  let objInstanceIndices: any[] = [];
-  let objCategories: string[] = [];
-  let objNames: string[] = [];
-  let objScoreCol: any[] = [];
-  let objTrackingScoreCol: any[] = [];
-
-  const objDs = file.get("label_image_objects");
-  if (objDs) {
-    const objData = normalizeStructDataset(objDs);
-    objLabelIds = objData.label_id ?? [];
-    objTrackIndices = objData.track ?? [];
-    objInstanceIndices = objData.instance ?? [];
-    // v1.9+: string datasets at root level
-    objCategories = readStringMetadata(
-      file,
-      "label_image_obj_categories",
-      objDs,
-      "categories",
-    );
-    objNames = readStringMetadata(
-      file,
-      "label_image_obj_names",
-      objDs,
-      "names",
-    );
-    objScoreCol = objData.score ?? [];
-    objTrackingScoreCol = objData.tracking_score ?? [];
-  }
+  const objLabelIds: any[] = objData?.label_id ?? [];
+  const objTrackIndices: any[] = objData?.track ?? [];
+  const objInstanceIndices: any[] = objData?.instance ?? [];
+  const objScoreCol: any[] = objData?.score ?? [];
+  const objTrackingScoreCol: any[] = objData?.tracking_score ?? [];
 
   // Read score maps if present
   const liScoreMaps = readScoreMaps(
     file,
-    "label_image_score_map_index",
-    "label_image_score_maps",
+    "label_images/score_maps",
+    videoIndices.length,
+    ctx.labelsPath,
   );
 
   const labelImages: [LabelImage, number, number][] = [];
@@ -2490,7 +3032,7 @@ function readLabelImages(
 
     // Determine if predicted
     const isPred =
-      isPredictedCol.length > i ? Number(isPredictedCol[i]) === 1 : false;
+      isPredictedCol.length > i ? Number(isPredictedCol[i]) !== 0 : false;
 
     // v2.1+: spatial metadata
     const liScaleX = liScaleXCol.length > i ? Number(liScaleXCol[i]) : 1;
@@ -2502,7 +3044,9 @@ function readLabelImages(
 
     let li: LabelImage;
     if (isPred) {
-      const liScore = liScoreCol.length > i ? Number(liScoreCol[i]) : 0;
+      // A missing score (NaN) reads as 0, as in Python sleap-io.
+      const rawLiScore = liScoreCol.length > i ? Number(liScoreCol[i]) : 0;
+      const liScore = Number.isNaN(rawLiScore) ? 0 : rawLiScore;
       const sm = liScoreMaps.get(i);
       li = new PredictedLabelImage({
         data: pixelData,
@@ -2512,6 +3056,8 @@ function readLabelImages(
         source: sources[i] ?? "",
         score: liScore,
         scoreMap: sm?.scoreMap ?? null,
+        scoreMapScale: sm?.scale,
+        scoreMapOffset: sm?.offset,
         scale: liScale,
         offset: liOffset,
       });
@@ -2534,6 +3080,424 @@ function readLabelImages(
     labelImages.push([li, videoIdx, frameIdxVal]);
   }
   return labelImages;
+}
+
+/**
+ * Whether `path` is a group, and so is each of its parents. h5wasm hands back a
+ * bogus truthy group for a path under a dataset (`masks/score_maps` when
+ * `/masks` is a 2.x dataset), so every level is checked.
+ */
+function isH5Group(
+  // biome-ignore lint/suspicious/noExplicitAny: h5wasm File
+  file: any,
+  path: string,
+): boolean {
+  let prefix = "";
+  for (const part of path.split("/")) {
+    prefix = prefix ? `${prefix}/${part}` : part;
+    try {
+      if (file.get(prefix)?.type !== "Group") return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * The unknown columns of a format 3.0 file's tables (see carry-read.ts), to
+ * write them back on a format 3.0 save.
+ */
+function readUnknownColumnsH5(
+  // biome-ignore lint/suspicious/noExplicitAny: h5wasm File
+  file: any,
+): UnknownColumns {
+  const out: UnknownColumns = {};
+  for (const table of CARRIED_TABLES) {
+    if (!isH5Group(file, table)) continue;
+    for (const name of h5Members(file, table, "Dataset")) {
+      if (!isUnknownColumn(table, name)) continue;
+      const ds = file.get(`${table}/${name}`);
+      const md = ds?.metadata;
+      const column = carriedColumn(
+        md ? { ...md, shape: ds.shape } : null,
+        md && isCarriable({ ...md, shape: ds.shape }) ? ds.value : null,
+      );
+      if (column) {
+        out[table] ??= {};
+        out[table][name] = column;
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * What a format 3.0 save would not write back, as paths for the summary's
+ * `unreadTables`: groups inside the pose tables and `/bboxes`, unknown
+ * columns that cannot be carried, and members of `metadata/` groups the
+ * readers do not read (see carry-read.ts).
+ */
+function uncarriedMembersH5(
+  // biome-ignore lint/suspicious/noExplicitAny: h5wasm File
+  file: any,
+  metadata: Record<string, MetadataColumns | null>,
+): string[] {
+  const out: string[] = [];
+  for (const table of CARRIED_TABLES) {
+    if (!isH5Group(file, table)) continue;
+    const members: TableMember[] = h5Members(file, table).map((name) => {
+      const node = file.get(`${table}/${name}`);
+      return node?.type === "Group"
+        ? { name, group: true }
+        : {
+            name,
+            group: false,
+            info: node ? { ...node.metadata, shape: node.shape } : null,
+          };
+    });
+    out.push(...unreadTableMembers(table, members));
+  }
+  for (const table of METADATA_TABLES) {
+    const base = `${table}/${METADATA_SUBGROUP}`;
+    if (!isH5Group(file, base)) continue;
+    out.push(
+      ...unreadMetadataMembers(
+        table,
+        h5Members(file, base),
+        metadataKeys(metadata[table]),
+      ),
+    );
+  }
+  return out;
+}
+
+/** The `(owner_type, owner_id, catalog index)` of each 3.0 link row. */
+function linkKeysH5(
+  // biome-ignore lint/suspicious/noExplicitAny: h5wasm File
+  file: any,
+  table: "identity/links" | "categories/links",
+): number[][] | undefined {
+  if (!isH5Group(file, table)) return undefined;
+  const index = table === "identity/links" ? "identity_idx" : "category_idx";
+  const read = (name: string): ArrayLike<unknown> =>
+    file.get(`${table}/${name}`)?.value ?? [];
+  const type = read("owner_type");
+  const owner = read("owner_id");
+  const idx = read(index);
+  return Array.from({ length: type.length }, (_, i) => [
+    Number(type[i]),
+    Number(owner[i]),
+    Number(idx[i]),
+  ]);
+}
+
+/** The records owning the rows of a 3.0 file's session tables. */
+function sessionOwnersH5(
+  // biome-ignore lint/suspicious/noExplicitAny: h5wasm File
+  file: any,
+  sessions: RecordingSession[],
+) {
+  if (!isH5Group(file, "session_data/frame_groups")) return undefined;
+  return sessionCarryOwners(sessions, {
+    nFrameGroups:
+      columnH5(file, "session_data/frame_groups/frame_idx")?.length ?? 0,
+    memberStart:
+      columnH5(file, "session_data/instance_groups/member_start") ?? [],
+    memberEnd: columnH5(file, "session_data/instance_groups/member_end") ?? [],
+    camera: columnH5(file, "session_data/instance_group_members/camera") ?? [],
+  });
+}
+
+/** A column of a 3.0 table as numbers, or none when absent. */
+function columnH5(
+  // biome-ignore lint/suspicious/noExplicitAny: h5wasm File
+  file: any,
+  path: string,
+): number[] | undefined {
+  try {
+    const ds = file.get(path);
+    if (!ds || ds.type === "Group") return undefined;
+    return Array.from(ds.value as ArrayLike<unknown>, Number);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Read one of the format 3.0 tables other than the pose tables when it is
+ * stored as a group of columns, or `null` when it is not (absent, or a 2.x
+ * dataset). Only the columns this version knows are read; the others are
+ * listed as unknown in the summary (see readFormat3).
+ *
+ * @throws {SlpTableError} When a required column is missing or the columns
+ *   differ in length.
+ */
+function readColumnTable(
+  file: any,
+  table: Format3TableName,
+  labelsPath: string,
+): ColumnTable | null {
+  if (!isH5Group(file, table)) return null;
+  const columns: Record<string, ArrayLike<unknown>> = {};
+  const unknownLengths: Record<string, number> = {};
+  for (const name of h5Members(file, table, "Dataset")) {
+    const dataset = file.get(`${table}/${name}`);
+    if (isKnownTableColumn(table, name)) {
+      columns[name] = dataset.value as ArrayLike<unknown>;
+    } else if (name !== TABLE_SPECS[table].buffer && dataset.shape?.length) {
+      unknownLengths[name] = dataset.shape[0];
+    }
+  }
+  return tableFromColumns(table, columns, labelsPath, unknownLengths);
+}
+
+/** The bytes of a flat `uint8` buffer dataset, or none when it is absent. */
+function bufferBytes(dataset: any): Uint8Array {
+  if (!dataset) return new Uint8Array(0);
+  const value = dataset.value;
+  return value instanceof Uint8Array ? value : new Uint8Array(value ?? []);
+}
+
+/** The buffer member of a 3.0 table group, or `null` when it has none. */
+function tableBuffer(file: any, table: Format3TableName): any {
+  const name = TABLE_SPECS[table].buffer;
+  if (!name || !h5Members(file, table, "Dataset").includes(name)) return null;
+  return file.get(`${table}/${name}`);
+}
+
+/** What the readers of the format 3.0 tables check links against. */
+interface TableContext {
+  labelsPath: string;
+  counts: TableCounts;
+  /** Rows of `/frames`, or `null` when the file has no frame table. */
+  nFrames: number | null;
+}
+
+/** The counts the format 3.0 tables' links are checked against. */
+function tableContext(
+  file: any,
+  labelsPath: string,
+  videos: Video[],
+  tracks: Track[],
+  pose: { framesData: Record<string, any>; instancesData: Record<string, any> },
+): TableContext {
+  return {
+    labelsPath,
+    counts: {
+      nVideos: videos.length,
+      nTracks: tracks.length,
+      nInstances: columnLength(pose.instancesData),
+    },
+    nFrames: file.get("frames") ? columnLength(pose.framesData) : null,
+  };
+}
+
+/**
+ * Read one pose table in either layout: a compound dataset (formats 1.x and
+ * 2.x) or a group with one dataset per column (format 3.0, see columnar.ts).
+ */
+function readPoseTable(
+  // biome-ignore lint/suspicious/noExplicitAny: h5wasm File
+  file: any,
+  table: PoseTableName,
+  module: unknown,
+  labelsPath: string,
+  // biome-ignore lint/suspicious/noExplicitAny: matches normalizeStructDataset
+): Record<string, any[]> {
+  const node = file.get(table);
+  if (node && node.type === "Group") {
+    const columns: Record<string, ArrayLike<unknown>> = {};
+    for (const name of node.keys() as string[]) {
+      // Only the columns this version knows are read; the others are listed
+      // as unknown (see readFormat3) and would be dropped by a save anyway.
+      if (!isKnownPoseColumn(table, name)) continue;
+      const child = file.get(`${table}/${name}`);
+      if (!child || child.type === "Group") continue;
+      columns[name] = child.value as ArrayLike<unknown>;
+    }
+    return poseTableFromColumns(table, columns, labelsPath);
+  }
+  return normalizeStructDataset(node, module);
+}
+
+/** The members of an HDF5 group, or none when `path` is absent or a dataset. */
+function h5Members(
+  // biome-ignore lint/suspicious/noExplicitAny: h5wasm File
+  file: any,
+  path: string,
+  type?: "Group" | "Dataset",
+): string[] {
+  try {
+    const node = file.get(path);
+    if (!node || node.type !== "Group") return [];
+    const names = node.keys() as string[];
+    if (!type) return names;
+    return names.filter((name) => file.get(`${path}/${name}`)?.type === type);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Read the record metadata of a format 3.0 table
+ * (`<table>/metadata/<key>/{values,present}`). Members that are not a group
+ * with a 1-D `values` dataset of a supported kind (bool, integer, float or
+ * string) are ignored, as in Python sleap-io.
+ *
+ * @throws {Error} When a key does not have one row per record.
+ */
+function readMetadataColumns(
+  // biome-ignore lint/suspicious/noExplicitAny: h5wasm File
+  file: any,
+  table: string,
+  rows: number,
+  labelsPath: string,
+): MetadataColumns | null {
+  const base = `${table}/${METADATA_SUBGROUP}`;
+  const columns: MetadataColumns = {};
+  for (const key of h5Members(file, base, "Group")) {
+    const datasets = h5Members(file, `${base}/${key}`, "Dataset");
+    if (!datasets.includes("values")) continue;
+    const values = file.get(`${base}/${key}/values`);
+    let kindAttr: unknown;
+    try {
+      kindAttr = values.attrs?.kind?.value;
+    } catch {
+      kindAttr = undefined;
+    }
+    const column = metadataColumn(
+      metadataKindFromH5(values.metadata, kindAttr),
+      values.value,
+      datasets.includes("present")
+        ? file.get(`${base}/${key}/present`).value
+        : null,
+    );
+    if (column) columns[key] = column;
+  }
+  checkMetadataColumns(table, columns, rows, labelsPath);
+  return Object.keys(columns).length > 0 ? columns : null;
+}
+
+/** What the readers keep from the format 3.0 parts of a file. */
+interface Format3Read {
+  sourceFormat: SlpSourceFormat;
+  instanceMetadata: MetadataColumns | null;
+  frameMetadata: MetadataColumns | null;
+  bboxMetadata: MetadataColumns | null;
+}
+
+/**
+ * For a file in format 3.0: run the range checks over its pose tables, read
+ * its record metadata and unknown column names, and apply the caller's
+ * `format3` choice. Returns `null` for files before 3.0.
+ *
+ * @throws {SlpFormat3ChoiceError} When the caller gave no choice.
+ * @throws {Error} When the 3.0 pose tables are inconsistent.
+ */
+function readFormat3(
+  // biome-ignore lint/suspicious/noExplicitAny: h5wasm File
+  file: any,
+  labelsPath: string,
+  formatId: number,
+  nVideos: number,
+  tables: {
+    // biome-ignore lint/suspicious/noExplicitAny: matches readPoseTable
+    framesData: Record<string, any>;
+    // biome-ignore lint/suspicious/noExplicitAny: matches readPoseTable
+    instancesData: Record<string, any>;
+    // biome-ignore lint/suspicious/noExplicitAny: matches readPoseTable
+    pointsData: Record<string, any>;
+    // biome-ignore lint/suspicious/noExplicitAny: matches readPoseTable
+    predPointsData: Record<string, any>;
+    choice: Format3Option | undefined;
+    /** Whether `/metadata`'s `json` attribute holds the provenance. */
+    provenanceInMetadata?: boolean;
+  },
+): Format3Read | null {
+  if (!isFormat3(formatId)) return null;
+  const { framesData, instancesData, pointsData, predPointsData } = tables;
+  if (isColumnarTable(framesData) && isColumnarTable(instancesData)) {
+    checkPoseTables({
+      frames: framesData,
+      instances: instancesData,
+      nPoints: columnLength(pointsData),
+      nPredPoints: columnLength(predPointsData),
+      nVideos,
+      labelsPath,
+    });
+  }
+  const instanceMetadata = readMetadataColumns(
+    file,
+    "instances",
+    (instancesData.instance_type ?? []).length,
+    labelsPath,
+  );
+  const frameMetadata = readMetadataColumns(
+    file,
+    "frames",
+    (framesData.frame_idx ?? []).length,
+    labelsPath,
+  );
+  const bboxColumns = h5Members(file, "bboxes", "Dataset");
+  const bboxMetadata = bboxColumns.includes("x1")
+    ? readMetadataColumns(
+        file,
+        "bboxes",
+        file.get("bboxes/x1")?.shape?.[0] ?? 0,
+        labelsPath,
+      )
+    : null;
+  const summary = buildFormat3Summary({
+    formatId,
+    unreadTables: [
+      ...unreadMembers({
+        root: file.keys() as string[],
+        groups: Object.fromEntries(
+          PARTLY_READ_GROUPS.map((g) => [g, h5Members(file, g)]),
+        ),
+        provenanceInMetadata: tables.provenanceInMetadata ?? false,
+      }),
+      ...FORMAT3_TABLES.flatMap((table) =>
+        isH5Group(file, table)
+          ? unknownTableGroups(table, h5Members(file, table, "Group"))
+          : [],
+      ),
+      ...uncarriedMembersH5(file, {
+        instances: instanceMetadata,
+        frames: frameMetadata,
+        bboxes: bboxMetadata,
+      }),
+    ],
+    unlabeledUserPoints: countUnlabeledPoints(pointsData),
+    unlabeledPredictedPoints: countUnlabeledPoints(predPointsData),
+    metadataKeys: {
+      instances: metadataKeys(instanceMetadata),
+      frames: metadataKeys(frameMetadata),
+      bboxes: metadataKeys(bboxMetadata),
+    },
+    unknownColumns: [
+      ...(["frames", "instances", "points", "pred_points"] as const).flatMap(
+        (table) => unknownColumns(table, h5Members(file, table, "Dataset")),
+      ),
+      ...unknownColumns("bboxes", bboxColumns),
+      ...FORMAT3_TABLES.flatMap((table) =>
+        isH5Group(file, table)
+          ? unknownTableColumns(table, h5Members(file, table, "Dataset"))
+          : [],
+      ),
+    ],
+  });
+  return {
+    sourceFormat: chooseFormat3Access(labelsPath, summary, tables.choice, {
+      instances: metadataKindsOf(instanceMetadata),
+      frames: metadataKindsOf(frameMetadata),
+      bboxes: metadataKindsOf(bboxMetadata),
+    }),
+    instanceMetadata,
+    frameMetadata,
+    bboxMetadata,
+  };
 }
 
 function normalizeStructDataset(
@@ -2670,6 +3634,10 @@ function buildLabeledFrames(options: {
   tracks: Track[];
   videos: Video[];
   formatId: number;
+  instanceMetadata?: MetadataColumns | null;
+  frameMetadata?: MetadataColumns | null;
+  /** Filled with each built instance, keyed by its `/instances` row. */
+  instanceRows?: Map<number, Instance | PredictedInstance>;
 }): LabeledFrame[] {
   const frames: LabeledFrame[] = [];
   const {
@@ -2681,10 +3649,13 @@ function buildLabeledFrames(options: {
     tracks,
     videos,
     formatId,
+    instanceMetadata,
+    frameMetadata,
   } = options;
   const frameIds = framesData.frame_id ?? [];
   const videoIdToIndex = buildVideoIdMap(framesData, videos);
-  const instanceById = new Map<number, Instance | PredictedInstance>();
+  const instanceById =
+    options.instanceRows ?? new Map<number, Instance | PredictedInstance>();
   const fromPredictedPairs: Array<[number, number]> = [];
 
   for (let frameIdx = 0; frameIdx < frameIds.length; frameIdx += 1) {
@@ -2698,6 +3669,8 @@ function buildLabeledFrames(options: {
 
     const instances: Array<Instance | PredictedInstance> = [];
     for (let instIdx = instStart; instIdx < instEnd; instIdx += 1) {
+      // A 3.0 row of another instance type is skipped, as in Python.
+      if (skipsInstanceRow(instancesData, instIdx)) continue;
       const instanceType = Number(instancesData.instance_type?.[instIdx] ?? 0);
       const skeletonId = Number(instancesData.skeleton?.[instIdx] ?? 0);
       const trackId = Number(instancesData.track?.[instIdx] ?? -1);
@@ -2708,14 +3681,17 @@ function buildLabeledFrames(options: {
         formatId < 1.2
           ? 0
           : Number(instancesData.tracking_score?.[instIdx] ?? 0);
-      const trackingScore = Number.isNaN(rawTrackingScore)
-        ? 0
-        : rawTrackingScore;
+      // NaN means "no score". Files before 3.0 have always read it as 0;
+      // from 3.0 it stays NaN, as Python sleap-io's None, so a save writes it
+      // back as NaN.
+      const trackingScore =
+        Number.isNaN(rawTrackingScore) && formatId < 3 ? 0 : rawTrackingScore;
       const fromPredicted = Number(
         instancesData.from_predicted?.[instIdx] ?? -1,
       );
       const skeleton = skeletons[skeletonId] ?? skeletons[0];
       const track = trackId >= 0 ? tracks[trackId] : null;
+      const metadata = metadataRecord(instanceMetadata, instIdx);
 
       let instance: Instance | PredictedInstance;
       if (instanceType === 0) {
@@ -2727,6 +3703,7 @@ function buildLabeledFrames(options: {
           skeleton,
           track,
           trackingScore,
+          metadata,
         });
         if (formatId < 1.1) {
           instance.points.forEach((point) => {
@@ -2745,6 +3722,7 @@ function buildLabeledFrames(options: {
           track,
           score,
           trackingScore,
+          metadata,
         });
         if (formatId < 1.1) {
           instance.points.forEach((point) => {
@@ -2754,10 +3732,20 @@ function buildLabeledFrames(options: {
       }
 
       instanceById.set(instIdx, instance);
+      if (Number.isNaN(rawTrackingScore) && formatId < 3) {
+        markNanTrackingScore(instance);
+      }
       instances.push(instance);
     }
 
-    frames.push(new LabeledFrame({ video, frameIdx: frameIndex, instances }));
+    frames.push(
+      new LabeledFrame({
+        video,
+        frameIdx: frameIndex,
+        instances,
+        metadata: metadataRecord(frameMetadata, frameIdx),
+      }),
+    );
   }
 
   for (const [instanceId, fromPredictedId] of fromPredictedPairs) {
