@@ -22,6 +22,7 @@ import {
 } from "../codecs/slp/format3.js";
 import {
   createVideoBackend,
+  type VideoBackendCacheOptions,
   type VideoBackendType,
   type VideoSource,
 } from "../video/factory.js";
@@ -132,6 +133,13 @@ export async function loadSlp(
     repairPointSpans?: boolean;
     onProgress?: (current: number, total: number, message?: string) => void;
     format3?: Format3Option;
+    /**
+     * Frame-cache sizes and a shared `FrameCacheBudget` for the video
+     * backends `loadSlp` opens itself (see `VideoBackendCacheOptions`). The
+     * browser streaming reader opens only embedded videos, which keep no
+     * decoded-frame cache, so there it has no effect.
+     */
+    videoCache?: VideoBackendCacheOptions;
   } & LegacyPointsOptions,
 ): Promise<Labels> {
   // A wrong option is the caller's error: refuse it before reading anything.
@@ -195,6 +203,7 @@ export async function loadSlp(
       onProgress: options?.onProgress,
       repairPointSpans: options?.repairPointSpans,
       format3: options?.format3,
+      videoCache: options?.videoCache,
       ...legacyPoints,
     });
   }
@@ -204,6 +213,7 @@ export async function loadSlp(
     onProgress: options?.onProgress,
     repairPointSpans: options?.repairPointSpans,
     format3: options?.format3,
+    videoCache: options?.videoCache,
     ...legacyPoints,
   });
 }
@@ -479,6 +489,8 @@ export async function loadSlpSet(
     openVideos?: boolean;
     h5?: OpenH5Options;
     format3?: Format3Option;
+    /** See `loadSlp`: one budget passed here is shared by every file's videos. */
+    videoCache?: VideoBackendCacheOptions;
   } & LegacyPointsOptions,
 ): Promise<LabelsSet> {
   // Refuse a wrong option before any file is read.
@@ -564,8 +576,11 @@ export async function saveSlpSet(
   await Promise.all(promises);
 }
 
-/** Options for {@link loadVideo}. */
-export interface LoadVideoOptions {
+/**
+ * Options for {@link loadVideo}. The frame-cache sizes and `cacheBudget` of
+ * {@link VideoBackendCacheOptions} are forwarded to the backend.
+ */
+export interface LoadVideoOptions extends VideoBackendCacheOptions {
   /** HDF5 dataset path for embedded videos. */
   dataset?: string;
   /** Whether to open the backend (default: true). */
@@ -628,6 +643,14 @@ export async function loadVideo(
     fileOrder: options?.fileOrder,
     grayscale: options?.grayscale,
     headers: options?.headers,
+    cacheSize: options?.cacheSize,
+    lookahead: options?.lookahead,
+    bytesCacheBytes: options?.bytesCacheBytes,
+    decodedCacheBytes: options?.decodedCacheBytes,
+    prefetchAhead: options?.prefetchAhead,
+    prefetchBehind: options?.prefetchBehind,
+    cacheBytes: options?.cacheBytes,
+    cacheBudget: options?.cacheBudget,
   });
   // The frames of a File[] are not the files as given (see `fileOrder`).
   if (Array.isArray(source) && source.some((s) => typeof s !== "string")) {

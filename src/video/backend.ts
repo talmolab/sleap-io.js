@@ -37,7 +37,8 @@ export interface GetFrameOptions {
 /**
  * Cache and read-ahead sizes of the backends, under the names their
  * constructors take. {@link VideoBackend.setCacheOptions} changes them on an
- * open backend. Each backend uses the ones that apply to it and ignores the rest,
+ * open backend; `createVideoBackend`, `loadVideo` and `loadSlp` forward them
+ * (with a shared `FrameCacheBudget`) to the backends they build. Each backend uses the ones that apply to it and ignores the rest,
  * so one object can carry an application's settings for every kind of video.
  * Values must be finite and not negative; frame counts are rounded down.
  */

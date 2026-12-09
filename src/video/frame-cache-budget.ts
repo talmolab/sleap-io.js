@@ -197,6 +197,23 @@ export class FrameCacheShare {
   }
 }
 
+/**
+ * Await `run` (a backend's async setup after it joined a budget) and leave
+ * the budget if it fails, so a backend that is never handed out does not stay
+ * a member.
+ */
+export async function leaveOnFailure<T>(
+  share: FrameCacheShare | null,
+  run: Promise<T>,
+): Promise<T> {
+  try {
+    return await run;
+  } catch (err) {
+    share?.leave();
+    throw err;
+  }
+}
+
 function checkBudget(maxBytes: number): number {
   if (
     typeof maxBytes !== "number" ||

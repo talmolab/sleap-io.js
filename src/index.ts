@@ -133,6 +133,7 @@ export {
   type VideoBackendType,
   type VideoSource,
   type CreateVideoBackendOptions,
+  type VideoBackendCacheOptions,
 } from "./video/factory.js";
 // CropRect is re-exported transitively via ./transform/index.js (single source).
 export {

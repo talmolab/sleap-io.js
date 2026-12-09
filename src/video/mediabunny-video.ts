@@ -40,6 +40,7 @@ import {
   type FrameCacheBudget,
   type FrameCacheShare,
   bitmapBytes,
+  leaveOnFailure,
 } from "./frame-cache-budget.js";
 
 /** MIME types of MediaBunny's ISOBMFF formats (MP4, MOV), which have edit lists. */
@@ -106,7 +107,7 @@ export class MediaBunnyVideoBackend implements VideoBackend {
       source: new UrlSource(url, requestInit ? { requestInit } : undefined),
       formats: ALL_FORMATS,
     });
-    await backend.initialize();
+    await leaveOnFailure(backend.share, backend.initialize());
     return backend;
   }
 
@@ -120,7 +121,7 @@ export class MediaBunnyVideoBackend implements VideoBackend {
       source: new BlobSource(blob),
       formats: ALL_FORMATS,
     });
-    await backend.initialize();
+    await leaveOnFailure(backend.share, backend.initialize());
     return backend;
   }
 
@@ -147,7 +148,7 @@ export class MediaBunnyVideoBackend implements VideoBackend {
       }),
       formats: ALL_FORMATS,
     });
-    await backend.initialize();
+    await leaveOnFailure(backend.share, backend.initialize());
     return backend;
   }
 

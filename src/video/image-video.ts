@@ -30,6 +30,7 @@ import { checkCacheOptions, frameCount } from "./frame-cache.js";
 import {
   type FrameCacheBudget,
   type FrameCacheShare,
+  leaveOnFailure,
   reportTo,
 } from "./frame-cache-budget.js";
 import { decodeEncoded } from "./image-decode.js";
@@ -314,7 +315,10 @@ export class ImageVideoBackend implements VideoBackend {
     // Seed the cache with frame 0 (decoded up front when no shape was given).
     if (seedBytes) {
       be.bytesCache.set(0, seedBytes);
-      const seedFrame = await be.decodeFrame(0, seedBytes);
+      const seedFrame = await leaveOnFailure(
+        be.share,
+        be.decodeFrame(0, seedBytes),
+      );
       be.decodedCache.set(0, seedFrame);
       be.shape = [
         frames,

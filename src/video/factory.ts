@@ -1,8 +1,11 @@
 import {
   type RangeSource,
   type VideoBackend,
+  type VideoCacheOptions,
   isRangeSource,
 } from "./backend.js";
+import { checkCacheOptions } from "./frame-cache.js";
+import type { FrameCacheBudget } from "./frame-cache-budget.js";
 import { GrayscaleVideoBackend } from "./grayscale-backend.js";
 import { Hdf5VideoBackend } from "./hdf5-video.js";
 import { MediaVideoBackend } from "./media-video.js";
@@ -98,7 +101,19 @@ export type VideoSource =
   | Blob[]
   | RangeSource;
 
-export interface CreateVideoBackendOptions {
+/**
+ * Frame-cache settings {@link createVideoBackend} (and `loadVideo` /
+ * `loadSlp`) hand to the backend they build: the sizes of
+ * {@link VideoCacheOptions}, under the backends' own option names (each
+ * backend takes the ones that apply to it), and a {@link FrameCacheBudget}
+ * shared with other videos. Left out, every backend keeps its defaults.
+ */
+export interface VideoBackendCacheOptions extends VideoCacheOptions {
+  /** Memory budget shared with other videos' frame caches. */
+  cacheBudget?: FrameCacheBudget;
+}
+
+export interface CreateVideoBackendOptions extends VideoBackendCacheOptions {
   dataset?: string;
   embedded?: boolean;
   frameNumbers?: number[];
@@ -157,6 +172,40 @@ export interface CreateVideoBackendOptions {
   grayscale?: boolean | null;
 }
 
+/** Cache options for the mp4box backend. */
+function mp4CacheOptions(o?: VideoBackendCacheOptions) {
+  return {
+    cacheSize: o?.cacheSize,
+    lookahead: o?.lookahead,
+    cacheBudget: o?.cacheBudget,
+  };
+}
+
+/** Cache options for the MediaBunny and AVI backends. */
+function bitmapCacheOptions(o?: VideoBackendCacheOptions) {
+  return { cacheSize: o?.cacheSize, cacheBudget: o?.cacheBudget };
+}
+
+/** Cache options for {@link ImageVideoBackend}. */
+function imageCacheOptions(o?: VideoBackendCacheOptions) {
+  return {
+    bytesCacheBytes: o?.bytesCacheBytes,
+    decodedCacheBytes: o?.decodedCacheBytes,
+    prefetchAhead: o?.prefetchAhead,
+    prefetchBehind: o?.prefetchBehind,
+    cacheBudget: o?.cacheBudget,
+  };
+}
+
+/** Cache options for {@link TiffVideoBackend}. */
+function tiffCacheOptions(o?: VideoBackendCacheOptions) {
+  return {
+    cacheBytes: o?.cacheBytes,
+    prefetchAhead: o?.prefetchAhead,
+    cacheBudget: o?.cacheBudget,
+  };
+}
+
 /**
  * Build a {@link VideoBackend} for `source`, auto-selecting the concrete
  * backend by file extension/environment (see the branches below), then
@@ -168,6 +217,7 @@ export async function createVideoBackend(
   source: VideoSource,
   options?: CreateVideoBackendOptions,
 ): Promise<VideoBackend> {
+  if (options) checkCacheOptions(options);
   const backend = await createConcreteVideoBackend(source, options);
   if (options?.grayscale === undefined) return backend;
   return GrayscaleVideoBackend.wrap({
@@ -223,6 +273,7 @@ async function createConcreteVideoBackend(
         filename: source as string[],
         shape: options?.shape,
         displayRange: options?.displayRange,
+        ...imageCacheOptions(options),
       });
     }
     if (
@@ -234,6 +285,7 @@ async function createConcreteVideoBackend(
         fileOrder: options?.fileOrder,
         shape: options?.shape,
         displayRange: options?.displayRange,
+        ...imageCacheOptions(options),
       });
     }
     throw new TypeError(
@@ -254,6 +306,7 @@ async function createConcreteVideoBackend(
         shape: options?.shape,
         fps: options?.fps,
         displayRange: options?.displayRange,
+        ...tiffCacheOptions(options),
       });
     }
     if (ext === "seq")
@@ -262,6 +315,7 @@ async function createConcreteVideoBackend(
       return new Mp4BoxVideoBackend(source, {
         filename: name,
         headers: options?.headers,
+        ...mp4CacheOptions(options),
       });
     }
     throw new UnsupportedVideoFormatError(
@@ -318,6 +372,7 @@ async function createConcreteVideoBackend(
       fps: options?.fps,
       headers,
       displayRange: options?.displayRange,
+      ...tiffCacheOptions(options),
     });
   }
 
@@ -332,6 +387,7 @@ async function createConcreteVideoBackend(
       files: isBlob ? [source as Blob] : undefined,
       shape: options?.shape,
       displayRange: options?.displayRange,
+      ...imageCacheOptions(options),
     });
   }
 
@@ -347,12 +403,22 @@ async function createConcreteVideoBackend(
   // User-specified backend override
   if (options?.backend === "mediabunny") {
     if (isBlob)
-      return MediaBunnyVideoBackend.fromBlob(source as Blob, filename);
-    return MediaBunnyVideoBackend.fromUrl(videoUrl, { headers });
+      return MediaBunnyVideoBackend.fromBlob(
+        source as Blob,
+        filename,
+        bitmapCacheOptions(options),
+      );
+    return MediaBunnyVideoBackend.fromUrl(videoUrl, {
+      headers,
+      ...bitmapCacheOptions(options),
+    });
   }
   if (options?.backend === "mp4box") {
-    if (isBlob) return new Mp4BoxVideoBackend(source);
-    return new Mp4BoxVideoBackend(videoUrl, { headers });
+    if (isBlob) return new Mp4BoxVideoBackend(source, mp4CacheOptions(options));
+    return new Mp4BoxVideoBackend(videoUrl, {
+      headers,
+      ...mp4CacheOptions(options),
+    });
   }
   if (options?.backend === "media") {
     if (isBlob)
@@ -360,8 +426,13 @@ async function createConcreteVideoBackend(
     return new MediaVideoBackend(videoUrl);
   }
   if (options?.backend === "avi") {
-    if (isBlob) return AviVideoBackend.fromBlob(source as Blob, filename);
-    return AviVideoBackend.fromUrl(videoUrl);
+    if (isBlob)
+      return AviVideoBackend.fromBlob(
+        source as Blob,
+        filename,
+        bitmapCacheOptions(options),
+      );
+    return AviVideoBackend.fromUrl(videoUrl, bitmapCacheOptions(options));
   }
 
   // Formats no web backend can decode: fail loudly with a clean, catchable
@@ -387,30 +458,52 @@ async function createConcreteVideoBackend(
     const nativeOk = await ensureNativeH264Probe();
     if (!nativeOk) {
       if (isBlob)
-        return MediaBunnyVideoBackend.fromBlob(source as Blob, filename);
-      return MediaBunnyVideoBackend.fromUrl(videoUrl, { headers });
+        return MediaBunnyVideoBackend.fromBlob(
+          source as Blob,
+          filename,
+          bitmapCacheOptions(options),
+        );
+      return MediaBunnyVideoBackend.fromUrl(videoUrl, {
+        headers,
+        ...bitmapCacheOptions(options),
+      });
     }
   }
 
   // MP4: prefer Mp4Box (better sequential performance)
   if (supportsWebCodecs && ext === "mp4") {
-    if (isBlob) return new Mp4BoxVideoBackend(source);
-    return new Mp4BoxVideoBackend(videoUrl, { headers });
+    if (isBlob) return new Mp4BoxVideoBackend(source, mp4CacheOptions(options));
+    return new Mp4BoxVideoBackend(videoUrl, {
+      headers,
+      ...mp4CacheOptions(options),
+    });
   }
 
   // Non-MP4 video formats: use MediaBunny
   if (supportsWebCodecs && MEDIABUNNY_EXTENSIONS.includes(ext)) {
     if (isBlob)
-      return MediaBunnyVideoBackend.fromBlob(source as Blob, filename);
-    return MediaBunnyVideoBackend.fromUrl(videoUrl, { headers });
+      return MediaBunnyVideoBackend.fromBlob(
+        source as Blob,
+        filename,
+        bitmapCacheOptions(options),
+      );
+    return MediaBunnyVideoBackend.fromUrl(videoUrl, {
+      headers,
+      ...bitmapCacheOptions(options),
+    });
   }
 
   // AVI/WMV: demux with web-demuxer, decode via WebCodecs (H.264/…) or
   // ImageDecoder (MJPEG). Requires WebCodecs; undecodable payloads (Xvid/DivX,
   // WMV3/VC-1) throw a transcode message from the backend's initialize().
   if (supportsWebCodecs && AVI_EXTENSIONS.includes(ext)) {
-    if (isBlob) return AviVideoBackend.fromBlob(source as Blob, filename);
-    return AviVideoBackend.fromUrl(videoUrl);
+    if (isBlob)
+      return AviVideoBackend.fromBlob(
+        source as Blob,
+        filename,
+        bitmapCacheOptions(options),
+      );
+    return AviVideoBackend.fromUrl(videoUrl, bitmapCacheOptions(options));
   }
 
   // Fallback: HTML5 video element

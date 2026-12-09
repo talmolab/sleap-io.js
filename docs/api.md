@@ -85,6 +85,7 @@ const labels = await loadSlp("/data/session.slp", {
 - `options.h5.stream`: `"auto" | "range" | "download"` (browser URL streaming).
 - `options.h5.filenameHint`: helps name temporary files.
 - `options.lazy` (default `false`): use lazy loading for on-demand frame materialization.
+- `options.videoCache` (`VideoBackendCacheOptions`): frame-cache sizes and a shared `FrameCacheBudget` for the video backends `loadSlp` opens (see [Frame caches and memory](#frame-caches-and-memory)). The browser streaming reader opens only embedded videos, which keep no decoded-frame cache, so it applies to the main-thread reader (Node, `h5.stream: "download"`, or a browser without workers). `loadSlpSet` takes it too, sharing one budget across every file's videos.
 - `options.format3`: what a later save may do with an SLP format 3.0 file: `"keep"` (default) loads it editable and saves keep format 3.0; `"view"` marks it view-only, so every SLP writer refuses it; `"edit"` saves it in the 2.x layout, dropping what that layout cannot store; `"ask"` throws `SlpFormat3ChoiceError` with a summary of the file, for applications that ask the user first. Without the option, a file holding content this version does not read (the summary's `unreadTables`) throws as `"ask"` does. Ignored for files before 3.0; any other value throws a `TypeError`. See "Opening a format 3.0 file" in the usage guide.
 - `options.cleanLegacyPoints`: whether to clean up the points of a file older than SLP format 3.0, as Python sleap-io's `clean_legacy_points` (default `true`): hidden points get NaN coordinates and stay labelled (absent), and visible points without coordinates become hidden. `false` keeps the stored points as they are. Files in format 3.0 are never changed.
 - `options.legacyHidden`: how hidden points in a file older than 3.0 are read, as Python's `legacy_hidden`: `"absent"` (default) or `"unlabeled"` (not labelled). `"unlabeled"` with `cleanLegacyPoints: false` throws a `TypeError`, as does any other value of either option, before anything is read. The same two options are taken by `loadSlpSet`, `readSlp`, `readSlpLazy` and `readSlpStreaming`. See "Hidden points in files older than format 3.0" in the usage guide.
@@ -169,6 +170,7 @@ const video = await loadVideo(fileInput.files[0]);
 - `options.tiffFormat`: TIFF frame layout to use instead of detecting it.
 - `options.fileOrder`: frame order of a `File[]` image sequence: `"name"` (default) sorts by file name in plain character order, as Python sleap-io does, so labels made there on the same folder match (`img1`, `img10`, `img2`); `"natural"` compares numbers as numbers (`img1`, `img2`, `img10`); `"given"` keeps the order of the list. Files without an image extension and hidden files are left out, unless no file has one, when the list is used as given.
 - `options.shape`, `options.fps`, `options.displayRange`, `options.grayscale`, `options.headers`: forwarded to the backend (see `CreateVideoBackendOptions`).
+- `options.cacheSize`, `lookahead`, `bytesCacheBytes`, `decodedCacheBytes`, `prefetchAhead`, `prefetchBehind`, `cacheBytes`, `cacheBudget` (`VideoBackendCacheOptions`): frame-cache sizes and a shared `FrameCacheBudget`, forwarded to the backend; each backend takes the ones that apply to it (see [Frame caches and memory](#frame-caches-and-memory)). `createVideoBackend` takes the same options; a negative or non-finite size rejects with a `RangeError`.
 
 ## Video Backends
 
@@ -286,6 +288,9 @@ Backends keep decoded frames in a cache for as long as they are open:
   `ImageData`, decoded TIFF pixels and read image bytes. `close()` and
   `clearCache()` give a video's bytes back. Members: `maxBytes`,
   `totalBytes`, `memberCount`, `setMaxBytes(n)`.
+- `createVideoBackend`, `loadVideo` and `loadSlp` (`options.videoCache`)
+  forward all of the above (`VideoBackendCacheOptions`: the
+  `VideoCacheOptions` sizes plus `cacheBudget`) to the backends they build.
 - **Lifetime of a returned frame.** `getFrame` returns the cached object
   itself: don't close or modify it. An `ImageBitmap` stays open until your
   code next yields (an `await`), unless you call `clearCache()`,

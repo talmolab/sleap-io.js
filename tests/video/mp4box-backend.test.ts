@@ -1064,4 +1064,33 @@ describe("Mp4BoxVideoBackend", () => {
       expect(budget.memberCount).toBe(0);
     });
   });
+
+  it("createVideoBackend forwards cacheSize, lookahead and cacheBudget (#311)", async () => {
+    const { createVideoBackend } = await import("../../src/video/factory.js");
+    const { FrameCacheBudget } = await import(
+      "../../src/video/frame-cache-budget.js"
+    );
+    const cacheBudget = new FrameCacheBudget(1 << 30);
+    const tuned = (await createVideoBackend("https://example.com/video.mp4", {
+      cacheSize: 7,
+      lookahead: 3,
+      cacheBudget,
+      headers: { Authorization: "Bearer t" },
+    })) as any;
+    expect(tuned.cacheSize).toBe(7);
+    expect(tuned.lookahead).toBe(3);
+    expect(tuned.headers).toEqual({ Authorization: "Bearer t" });
+    expect(cacheBudget.memberCount).toBe(1);
+    tuned.close();
+    expect(cacheBudget.memberCount).toBe(0);
+
+    const plain = (await createVideoBackend(
+      new File([new Uint8Array(16)], "v.mp4"),
+    )) as any;
+    expect(plain.cacheSize).toBe(120);
+    expect(plain.lookahead).toBe(60);
+    expect(plain.share).toBeNull();
+    await plain.getFrameTimes();
+    plain.close();
+  });
 });

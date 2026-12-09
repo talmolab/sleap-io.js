@@ -47,6 +47,7 @@ import {
   type FrameCacheBudget,
   type FrameCacheShare,
   bitmapBytes,
+  leaveOnFailure,
 } from "./frame-cache-budget.js";
 
 // ── Configuration seam (set by the app) ──────────────────────────────────────
@@ -135,7 +136,7 @@ export class AviVideoBackend implements VideoBackend {
       typeof File !== "undefined" && blob instanceof File
         ? blob
         : new File([blob], filename);
-    await backend.initialize(file);
+    await leaveOnFailure(backend.share, backend.initialize(file));
     return backend;
   }
 
@@ -144,7 +145,7 @@ export class AviVideoBackend implements VideoBackend {
     options?: AviVideoOptions,
   ): Promise<AviVideoBackend> {
     const backend = new AviVideoBackend(url, options);
-    await backend.initialize(url);
+    await leaveOnFailure(backend.share, backend.initialize(url));
     return backend;
   }
 
@@ -161,7 +162,10 @@ export class AviVideoBackend implements VideoBackend {
   ): Promise<AviVideoBackend> {
     const backend = new AviVideoBackend(filename, options);
     const bytes = await rangeSource.readRange(0, rangeSource.size);
-    await backend.initialize(new File([bytes as BlobPart], filename));
+    await leaveOnFailure(
+      backend.share,
+      backend.initialize(new File([bytes as BlobPart], filename)),
+    );
     return backend;
   }
 
