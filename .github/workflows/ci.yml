@@ -18,12 +18,12 @@ jobs:
         os: [ubuntu-latest, windows-latest]
         # The Python cross-checks run against pinned sleap-io versions, not
         # whatever `uv` resolves: the last 0.9 release on both systems, and the
-        # 0.10 line (its release branch until 0.10 is published) on Linux.
+        # 0.10 line (sleap-io's main branch until 0.10 is published) on Linux.
         sleap-io: ["sleap-io==0.9.5"]
         include:
           - os: ubuntu-latest
-            sleap-io: "sleap-io @ git+https://github.com/talmolab/sleap-io@release/0.10"
-            extra: "0.10 branch"
+            sleap-io: "sleap-io @ git+https://github.com/talmolab/sleap-io@main"
+            extra: "main"
     runs-on: ${{ matrix.os }}
     env:
       SLEAP_IO_REQUIREMENT: ${{ matrix.sleap-io }}
