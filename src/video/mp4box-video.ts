@@ -19,6 +19,7 @@ import {
   pickEvictionVictim,
   viewedFrameCapacity,
 } from "./mp4-decode-core.js";
+import { closeBitmap, readAcrossClears } from "./frame-cache.js";
 
 // Environment/capability probes, evaluated at call time rather than captured in
 // module-level consts. A module-level capture is frozen at first import, which
@@ -135,6 +136,8 @@ export class Mp4BoxVideoBackend implements VideoBackend {
   private aheadScheduled: boolean;
   /** Extra HTTP headers (e.g. Authorization) applied to every byte fetch. */
   private headers: Record<string, string>;
+  /** Bumped by {@link clearCache}; lets a read notice its frame was closed. */
+  private cacheEpoch = 0;
 
   constructor(
     source: string | File | Blob | RangeSource,
@@ -200,7 +203,24 @@ export class Mp4BoxVideoBackend implements VideoBackend {
     if (frameIndex < 0) return null;
     frameIndex += this.hiddenLeadingFrames;
     if (frameIndex < 0 || frameIndex >= this.samples.length) return null;
+    const index = frameIndex;
+    // A clearCache() while the decode runs can close the frame before it is
+    // returned: decode it again unless a newer read took over.
+    return readAcrossClears(
+      () => this.readFrame(index, opts),
+      () => this.cacheEpoch,
+      (frame) => this.cache.get(index) === frame,
+      () =>
+        !opts?.signal?.aborted &&
+        (opts?.pinned === true || this.latestRequestedFrame === index),
+    );
+  }
 
+  /** One attempt of {@link getFrame}, for a `samples` index. */
+  private async readFrame(
+    frameIndex: number,
+    opts?: GetFrameOptions,
+  ): Promise<ImageBitmap | null> {
     if (this.cache.has(frameIndex)) {
       return this.takeFromCache(frameIndex, opts);
     }
@@ -353,6 +373,23 @@ export class Mp4BoxVideoBackend implements VideoBackend {
       Math.min(frameIndex + hidden, this.samples.length - 1),
     );
     return Math.max(0, this.findKeyframeBefore(clamped) - hidden);
+  }
+
+  /**
+   * Close and drop every cached frame, keeping the parsed sample table, the
+   * decoder config and the byte source (see {@link VideoBackend.clearCache}).
+   * Decode-ahead in flight is cancelled; a demand decode in flight caches the
+   * frames it still produces, and its {@link getFrame} decodes its frame again
+   * if this closed it.
+   */
+  clearCache(): void {
+    this.aheadAbort?.abort();
+    this.cacheEpoch += 1;
+    this.cache.forEach((bitmap) => {
+      closeBitmap(bitmap);
+    });
+    this.cache.clear();
+    this.viewed.clear();
   }
 
   close(): void {

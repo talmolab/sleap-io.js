@@ -324,6 +324,15 @@ export class CropVideoBackend implements VideoBackend {
   }
 
   /**
+   * Forward to the wrapped backend's `clearCache` (a no-op when it has
+   * none). An inner shared by several crops (`shareDecode`) is cleared for
+   * all of them.
+   */
+  clearCache(): void {
+    this.inner.clearCache?.();
+  }
+
+  /**
    * Release this wrapper's handle and the inner's, if owned.
    *
    * Cascades to `inner.close()` only when {@link ownsInner} (a shared-decode

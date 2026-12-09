@@ -195,4 +195,62 @@ describe("AviVideoBackend", () => {
     backend.close();
     expect(await backend.getFrame(0)).toBeNull(); // frameCount reset → out of range
   });
+
+  describe("clearCache (#311)", () => {
+    type TrackedBitmap = { width: number; closed: boolean; close(): void };
+    function trackBitmaps(onMake?: (count: number) => void) {
+      const made: TrackedBitmap[] = [];
+      (globalThis as any).createImageBitmap = async () => {
+        const bitmap: TrackedBitmap = {
+          width: 384,
+          closed: false,
+          close() {
+            this.closed = true;
+          },
+        };
+        made.push(bitmap);
+        onMake?.(made.length);
+        return bitmap;
+      };
+      return made;
+    }
+
+    it("closes cached frames and keeps the backend usable", async () => {
+      const made = trackBitmaps();
+      const { AviVideoBackend } = await loadBackend();
+      const backend = await AviVideoBackend.fromBlob(
+        new Blob(["x"]),
+        "clip.avi",
+      );
+      await backend.getFrame(3);
+      expect(made.length).toBeGreaterThan(1);
+      backend.clearCache();
+      expect(made.every((b) => b.closed)).toBe(true);
+      const again = (await backend.getFrame(3)) as unknown as TrackedBitmap;
+      expect(again.closed).toBe(false);
+      backend.close();
+    });
+
+    it("a clear during a decode leaks nothing and the read gets an open frame", async () => {
+      let backend: any;
+      let cleared = false;
+      // getFrame(3) decodes 3..9; frame 3 is the first bitmap. Clear at the
+      // 5th, after it was cached.
+      const made = trackBitmaps((count) => {
+        if (count === 5 && !cleared) {
+          cleared = true;
+          backend.clearCache();
+        }
+      });
+      const { AviVideoBackend } = await loadBackend();
+      backend = await AviVideoBackend.fromBlob(new Blob(["x"]), "clip.avi");
+      const frame = (await backend.getFrame(3)) as TrackedBitmap;
+      expect(cleared).toBe(true);
+      expect(frame).not.toBeNull();
+      expect(frame.closed).toBe(false);
+      const cached = new Set(backend.cache.values());
+      expect(made.every((b) => b.closed || cached.has(b))).toBe(true);
+      backend.close();
+    });
+  });
 });

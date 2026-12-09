@@ -225,6 +225,30 @@ const back = view.toSourceCoords(local); // add (x1, y1)
 - Standalone primitives: `cropPoints`, `uncropPoints`, `cropFrame`, and the
   `CropVideoBackend` class are all exported (browser-safe).
 
+### Frame caches and memory
+
+Backends keep decoded frames in a cache for as long as they are open:
+`Mp4BoxVideoBackend`, `WorkerMp4BoxBackend`, `MediaBunnyVideoBackend` and
+`AviVideoBackend` up to `cacheSize` frames (default 120) as `ImageBitmap`s,
+`ImageVideoBackend` up to `bytesCacheBytes` (128 MB) of read bytes plus
+`decodedCacheBytes` (64 MB) of decoded frames, and `TiffVideoBackend` up to
+`cacheBytes` (256 MB).
+
+- `backend.clearCache?.()` frees a backend's decoded frames (closing its
+  `ImageBitmap`s) without closing it: the parsed index, decoder setup and byte
+  source stay, so the next `getFrame` decodes again. Use it for a video that is
+  not being viewed. Read-ahead in flight is cancelled; a `getFrame` in flight
+  still resolves to its frame. `CropVideoBackend` and `GrayscaleVideoBackend`
+  forward it to the backend they wrap. Backends without a frame cache
+  (`.seq`, HDF5, `MediaVideoBackend`) don't have it.
+- **Lifetime of a returned frame.** `getFrame` returns the cached object
+  itself: don't close or modify it. An `ImageBitmap` stays open until your
+  code next yields (an `await`), unless you call `clearCache()` or `close()` on
+  that backend before then; after that any call into the backend may close
+  it, so copy it (e.g. `drawImage` onto your own canvas) before your next
+  `await` if you need it longer. `ImageData` frames (image sequences, TIFF)
+  are never closed.
+
 ### `Mp4BoxVideoBackend`
 Browser-only backend for `.mp4` with WebCodecs + mp4box. Supports range requests when the server honors `Range` and falls back to full download.
 

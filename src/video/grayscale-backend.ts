@@ -306,6 +306,14 @@ export class GrayscaleVideoBackend implements VideoBackend {
     return detectGrayscale(readable);
   }
 
+  /**
+   * Forward to the wrapped backend's `clearCache` (a no-op when it has
+   * none).
+   */
+  clearCache(): void {
+    this.inner.clearCache?.();
+  }
+
   /** Release this wrapper's handle by releasing the inner's (always cascades). */
   close(): void {
     this.inner.close();

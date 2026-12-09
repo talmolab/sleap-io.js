@@ -24,6 +24,7 @@ import {
   ensureNativeH264Probe,
   isLibavDecoderConfigured,
 } from "./libav-h264-decoder.js";
+import { closeBitmap, readAcrossClears } from "./frame-cache.js";
 
 /** MIME types of MediaBunny's ISOBMFF formats (MP4, MOV), which have edit lists. */
 const ISOBMFF_MIME_TYPES = new Set(["video/mp4", "video/quicktime"]);
@@ -56,6 +57,8 @@ export class MediaBunnyVideoBackend implements VideoBackend {
   private cacheSize: number;
   private frameCount: number = 0;
   private decodingPromise: Promise<void> | null = null;
+  /** Bumped by {@link clearCache}; lets a read notice its frame was closed. */
+  private cacheEpoch = 0;
 
   constructor(filename: string | string[], options: MediaBunnyOptions = {}) {
     this.filename = filename;
@@ -204,7 +207,17 @@ export class MediaBunnyVideoBackend implements VideoBackend {
     if (frameIndex < 0 || frameIndex >= this.frameCount) {
       return null;
     }
+    // A clearCache() while the read runs can close its frame: read it again.
+    return readAcrossClears(
+      () => this.readFrame(frameIndex),
+      () => this.cacheEpoch,
+      (frame) => this.cache.get(frameIndex) === frame,
+      () => this.sink !== null,
+    );
+  }
 
+  /** One attempt of {@link getFrame}. */
+  private async readFrame(frameIndex: number): Promise<ImageBitmap | null> {
     const cached = this.cache.get(frameIndex);
     if (cached) {
       this.cache.delete(frameIndex);
@@ -224,7 +237,7 @@ export class MediaBunnyVideoBackend implements VideoBackend {
 
   private async decodeSingleFrame(
     frameIndex: number,
-  ): Promise<VideoFrame | null> {
+  ): Promise<ImageBitmap | null> {
     if (!this.sink) throw new Error("Backend not initialized");
 
     const timestamp = this._frameTimes[frameIndex];
@@ -336,6 +349,19 @@ export class MediaBunnyVideoBackend implements VideoBackend {
 
   get numFrames(): number {
     return this.frameCount;
+  }
+
+  /**
+   * Close and drop every cached frame, keeping the demuxer, the sample sink
+   * and the frame time index (see {@link VideoBackend.clearCache}). Frames a
+   * {@link prefetch} in flight still decodes are cached as usual.
+   */
+  clearCache(): void {
+    this.cacheEpoch += 1;
+    this.cache.forEach((bitmap) => {
+      closeBitmap(bitmap);
+    });
+    this.cache.clear();
   }
 
   close(): void {

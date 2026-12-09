@@ -144,4 +144,36 @@ describe("MediaBunnyVideoBackend", () => {
     expect(typeof backend.close).toBe("function");
     backend.close();
   });
+
+  it("clearCache closes cached frames and keeps the backend usable (#311)", async () => {
+    const made: Array<{ closed: boolean; close(): void }> = [];
+    (globalThis as any).createImageBitmap = async () => {
+      const bitmap = {
+        closed: false,
+        close() {
+          this.closed = true;
+        },
+      };
+      made.push(bitmap);
+      return bitmap;
+    };
+    const { MediaBunnyVideoBackend } = await import(
+      "../../src/video/mediabunny-video.js"
+    );
+    const backend = await MediaBunnyVideoBackend.fromUrl("test.webm");
+    await backend.prefetch(0, 2);
+    expect(made).toHaveLength(3);
+
+    backend.clearCache();
+    expect(made.every((b) => b.closed)).toBe(true);
+    expect(backend.numFrames).toBe(3);
+
+    const calls = mockGetSample.mock.calls.length;
+    const frame = (await backend.getFrame(1)) as unknown as {
+      closed: boolean;
+    };
+    expect(mockGetSample.mock.calls.length).toBe(calls + 1);
+    expect(frame.closed).toBe(false);
+    backend.close();
+  });
 });

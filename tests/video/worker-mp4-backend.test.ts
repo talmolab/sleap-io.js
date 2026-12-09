@@ -414,3 +414,105 @@ describe("WorkerMp4BoxBackend edit-list hidden frames", () => {
     expect(backend.nearestKeyframe(10)).toBe(0);
   });
 });
+
+describe("WorkerMp4BoxBackend clearCache (#311)", () => {
+  it("closes cached bitmaps and decodes again on the next read", async () => {
+    const { fake, backend } = await makeReadyBackend();
+    const gp = backend.getFrame(50);
+    await tick();
+    const reqId = fake.lastOfType("decode")?.reqId as number;
+    const f50 = fakeBitmap("f50");
+    const f51 = fakeBitmap("f51");
+    fake.emit({ type: "bitmap", reqId, frame: 50, bitmap: f50 });
+    fake.emit({ type: "bitmap", reqId, frame: 51, bitmap: f51 });
+    fake.emit({ type: "decodeDone", reqId, aborted: false });
+    await gp;
+
+    backend.clearCache();
+    expect((f50 as unknown as FakeBitmap).closed).toBe(true);
+    expect((f51 as unknown as FakeBitmap).closed).toBe(true);
+    expect(fake.terminated).toBe(false);
+
+    const before = fake.countOfType("decode");
+    const again = backend.getFrame(51);
+    await tick();
+    expect(fake.countOfType("decode")).toBe(before + 1);
+    const req2 = fake.lastOfType("decode")?.reqId as number;
+    const g51 = fakeBitmap("g51");
+    fake.emit({ type: "bitmap", reqId: req2, frame: 51, bitmap: g51 });
+    await expect(again).resolves.toBe(g51);
+  });
+
+  it("a read whose bitmap a clear closed before it returned reads it again", async () => {
+    const { fake, backend } = await makeReadyBackend();
+    const gp = backend.getFrame(50);
+    await tick();
+    const reqId = fake.lastOfType("decode")?.reqId as number;
+    const first = fakeBitmap("first");
+    fake.emit({ type: "bitmap", reqId, frame: 50, bitmap: first });
+    // The pending read is settled with `first`, but the caller has not got it
+    // yet: a clear now closes it.
+    backend.clearCache();
+    expect((first as unknown as FakeBitmap).closed).toBe(true);
+    await tick();
+    const retry = fake.lastOfType("decode") as Record<string, number>;
+    expect(retry.reqId).not.toBe(reqId);
+    expect(retry.target).toBe(50);
+    const second = fakeBitmap("second");
+    fake.emit({
+      type: "bitmap",
+      reqId: retry.reqId,
+      frame: 50,
+      bitmap: second,
+    });
+    const frame = await gp;
+    expect(frame).toBe(second);
+    expect((second as unknown as FakeBitmap).closed).toBe(false);
+  });
+
+  it("bitmaps arriving after a clear are cached, and the pending read gets its frame", async () => {
+    const { fake, backend } = await makeReadyBackend();
+    const gp = backend.getFrame(50);
+    await tick();
+    const reqId = fake.lastOfType("decode")?.reqId as number;
+    backend.clearCache();
+    const f50 = fakeBitmap("f50");
+    const f51 = fakeBitmap("f51");
+    fake.emit({ type: "bitmap", reqId, frame: 50, bitmap: f50 });
+    fake.emit({ type: "bitmap", reqId, frame: 51, bitmap: f51 });
+    fake.emit({ type: "decodeDone", reqId, aborted: false });
+    await expect(gp).resolves.toBe(f50);
+    expect((f51 as unknown as FakeBitmap).closed).toBe(false);
+    // Cached, not leaked: the next clear closes it.
+    backend.clearCache();
+    expect((f51 as unknown as FakeBitmap).closed).toBe(true);
+  });
+
+  it("a superseded read is not re-issued after a clear", async () => {
+    const { fake, backend } = await makeReadyBackend();
+    const gp1 = backend.getFrame(50);
+    await tick();
+    const req1 = fake.lastOfType("decode")?.reqId as number;
+    const f50 = fakeBitmap("f50");
+    fake.emit({ type: "bitmap", reqId: req1, frame: 50, bitmap: f50 });
+    backend.clearCache();
+    const gp2 = backend.getFrame(500);
+    await tick();
+    // Only the newer read is decoded; the old one resolves null instead of
+    // stealing the worker from it.
+    expect(fake.lastOfType("decode")?.target).toBe(500);
+    await expect(gp1).resolves.toBeNull();
+    const req2 = fake.lastOfType("decode")?.reqId as number;
+    const f500 = fakeBitmap("f500");
+    fake.emit({ type: "bitmap", reqId: req2, frame: 500, bitmap: f500 });
+    await expect(gp2).resolves.toBe(f500);
+  });
+
+  it("aborts decode-ahead in flight", async () => {
+    const { fake, backend } = await makeReadyBackend();
+    backend.decodeAhead(10);
+    const aheadReq = fake.lastOfType("decode")?.reqId as number;
+    backend.clearCache();
+    expect(fake.lastOfType("abort")).toMatchObject({ reqId: aheadReq });
+  });
+});

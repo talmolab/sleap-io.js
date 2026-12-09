@@ -591,6 +591,21 @@ export class TiffVideoBackend implements VideoBackend {
   }
 
   /**
+   * Drop the decoded frames (native and display tiers, and a whole-stack
+   * array kept for HWT/CHWT layouts), keeping the open source, the parsed
+   * page index and the display range (see {@link VideoBackend.clearCache}).
+   * Read-ahead stops; decodes already in flight still land in the cache.
+   * Frames returned earlier stay usable (`ImageData` is never closed).
+   */
+  clearCache(): void {
+    if (this.closed) return;
+    this.prefetchGen++;
+    this.rawCache.clear();
+    this.rgbaCache.clear();
+    this.fullArray = null;
+  }
+
+  /**
    * Release the source. Reads still in flight resolve `null` (like the
    * worker MP4 backend's pending reads) and cache nothing; later reads return
    * `null`.
@@ -782,13 +797,17 @@ export class TiffVideoBackend implements VideoBackend {
       return out;
     })();
     this.fullArray = p;
+    // Only forget this decode: a clearCache() may have started another.
     p.then(
       (arr) => {
-        if (!arr || arr.byteLength > this.fullArrayBudget)
+        if (
+          this.fullArray === p &&
+          (!arr || arr.byteLength > this.fullArrayBudget)
+        )
           this.fullArray = null;
       },
       () => {
-        this.fullArray = null;
+        if (this.fullArray === p) this.fullArray = null;
       },
     );
     return p;

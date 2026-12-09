@@ -31,6 +31,7 @@
 
 import { WebDemuxer, AVSeekFlag } from "web-demuxer";
 import type { RangeSource, VideoBackend, VideoFrame } from "./backend.js";
+import { closeBitmap, readAcrossClears } from "./frame-cache.js";
 
 // ── Configuration seam (set by the app) ──────────────────────────────────────
 
@@ -90,6 +91,8 @@ export class AviVideoBackend implements VideoBackend {
   private decodeQueue: Promise<unknown> = Promise.resolve();
   /** Newest requested frame — lets an in-flight decode bail during a scrub. */
   private latestRequested = -1;
+  /** Bumped by {@link clearCache}; lets a read notice its frame was closed. */
+  private cacheEpoch = 0;
 
   constructor(filename: string | string[], options: AviVideoOptions = {}) {
     this.filename = filename;
@@ -213,7 +216,24 @@ export class AviVideoBackend implements VideoBackend {
     opts?: { signal?: AbortSignal; pinned?: boolean },
   ): Promise<VideoFrame | null> {
     if (frameIndex < 0 || frameIndex >= this.frameCount) return null;
+    // A clearCache() while the decode runs can close (or never store) its
+    // frame: decode it again unless a newer read took over.
+    return readAcrossClears(
+      () => this.readFrame(frameIndex, opts),
+      () => this.cacheEpoch,
+      (frame) => this.cache.get(frameIndex) === frame,
+      () =>
+        this.demuxer !== null &&
+        !opts?.signal?.aborted &&
+        (opts?.pinned === true || this.latestRequested === frameIndex),
+    );
+  }
 
+  /** One attempt of {@link getFrame}. */
+  private async readFrame(
+    frameIndex: number,
+    opts?: { signal?: AbortSignal; pinned?: boolean },
+  ): Promise<ImageBitmap | null> {
     const cached = this.cache.get(frameIndex);
     if (cached) {
       // LRU touch.
@@ -247,7 +267,7 @@ export class AviVideoBackend implements VideoBackend {
   private async decodeMjpegFrame(
     frameIndex: number,
     signal?: AbortSignal,
-  ): Promise<VideoFrame | null> {
+  ): Promise<ImageBitmap | null> {
     if (!this.demuxer) throw new Error("Backend not initialized");
     if (signal?.aborted) return null;
     if (this.cache.has(frameIndex)) return this.cache.get(frameIndex) ?? null;
@@ -269,7 +289,7 @@ export class AviVideoBackend implements VideoBackend {
     target: number,
     signal?: AbortSignal,
     pinned = false,
-  ): Promise<VideoFrame | null> {
+  ): Promise<ImageBitmap | null> {
     if (!this.demuxer || !this.decoderConfig) {
       throw new Error("Backend not initialized");
     }
@@ -334,6 +354,20 @@ export class AviVideoBackend implements VideoBackend {
 
   get numFrames(): number {
     return this.frameCount;
+  }
+
+  /**
+   * Close and drop every cached frame, keeping the demuxer and decoder
+   * config (see {@link VideoBackend.clearCache}). A decode in flight caches
+   * the frames it still produces, and its {@link getFrame} decodes its frame
+   * again if this closed it.
+   */
+  clearCache(): void {
+    this.cacheEpoch += 1;
+    this.cache.forEach((bitmap) => {
+      closeBitmap(bitmap);
+    });
+    this.cache.clear();
   }
 
   close(): void {

@@ -33,6 +33,7 @@ import {
   type WorkerOutMessage,
   createDecodeWorker,
 } from "./mp4box-decode-worker.js";
+import { closeBitmap, readAcrossClears } from "./frame-cache.js";
 
 const DEFAULT_CACHE_SIZE = 120;
 const DEFAULT_LOOKAHEAD = 60;
@@ -111,6 +112,10 @@ export class WorkerMp4BoxBackend implements VideoBackend {
   private aheadReqId: number | null;
   private aheadInFlight: boolean;
   private closed: boolean;
+  /** Bumped by {@link clearCache}; lets a read notice its frame was closed. */
+  private cacheEpoch = 0;
+  /** `samples` index of the newest non-pinned read that missed the cache. */
+  private latestDemand: number | null = null;
 
   /** Resolves once the worker reports `ready`; rejects on `unsupported`. */
   readonly ready: Promise<void>;
@@ -234,6 +239,25 @@ export class WorkerMp4BoxBackend implements VideoBackend {
     frameIndex: number,
     opts?: GetFrameOptions,
   ): Promise<VideoFrame | null> {
+    const index = frameIndex + this.hiddenLeadingFrames;
+    // A clearCache() between the target bitmap's arrival and this read
+    // returning closes it: read it again unless a newer read took over.
+    return readAcrossClears(
+      () => this.readFrame(frameIndex, opts),
+      () => this.cacheEpoch,
+      (frame) => this.cache.get(index) === frame,
+      () =>
+        !this.closed &&
+        !opts?.signal?.aborted &&
+        (opts?.pinned === true || this.latestDemand === index),
+    );
+  }
+
+  /** One attempt of {@link getFrame} (public frame index). */
+  private async readFrame(
+    frameIndex: number,
+    opts?: GetFrameOptions,
+  ): Promise<VideoFrame | null> {
     await this.ready;
     // Public frame index → samples index (skips edit-list-hidden frames, #274).
     if (frameIndex < 0) return null;
@@ -245,6 +269,7 @@ export class WorkerMp4BoxBackend implements VideoBackend {
       return this.noteReturned(frameIndex, this.cache.get(frameIndex), opts);
     }
 
+    if (!opts?.pinned) this.latestDemand = frameIndex;
     // A demand read preempts speculative decode-ahead (frees the worker queue).
     if (this.aheadInFlight && this.aheadReqId != null) {
       this.worker.postMessage({ type: "abort", reqId: this.aheadReqId });
@@ -452,6 +477,26 @@ export class WorkerMp4BoxBackend implements VideoBackend {
       }
     }
     this.cache.set(frameIndex, bitmap);
+  }
+
+  /**
+   * Close and drop every cached frame; the worker keeps its decoder and byte
+   * source (see {@link VideoBackend.clearCache}). Decode-ahead in flight is
+   * aborted. Bitmaps the worker still sends for reads in flight are cached
+   * as usual, and a pending {@link getFrame} whose frame this closed reads it
+   * again.
+   */
+  clearCache(): void {
+    if (this.closed) return;
+    if (this.aheadInFlight && this.aheadReqId != null) {
+      this.worker.postMessage({ type: "abort", reqId: this.aheadReqId });
+    }
+    this.cacheEpoch += 1;
+    this.cache.forEach((bitmap) => {
+      closeBitmap(bitmap);
+    });
+    this.cache.clear();
+    this.viewed.clear();
   }
 
   close(): void {

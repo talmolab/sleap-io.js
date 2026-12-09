@@ -551,6 +551,18 @@ export class ImageVideoBackend implements VideoBackend {
     }
   }
 
+  /**
+   * Drop both cache tiers (read bytes and decoded frames), keeping the file
+   * list and reader (see {@link VideoBackend.clearCache}). Read-ahead stops
+   * starting new reads; reads already in flight still land in the bytes tier.
+   * Frames returned earlier stay usable (`ImageData` is never closed).
+   */
+  clearCache(): void {
+    this.prefetchGen++;
+    this.bytesCache.clear();
+    this.decodedCache.clear();
+  }
+
   close(): void {
     this.bytesCache.clear();
     this.decodedCache.clear();

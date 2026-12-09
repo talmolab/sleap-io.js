@@ -141,6 +141,19 @@ export interface VideoBackend {
    * nothing is hidden. See issue #274.
    */
   hiddenLeadingFrames?: number;
+  /**
+   * Read frame `frameIndex`, from the backend's cache or by decoding it.
+   *
+   * **Lifetime of the returned frame.** Backends that cache decoded frames
+   * return the cached object itself, so the caller must not close or modify
+   * it. An `ImageBitmap` (the mp4, MediaBunny and AVI backends) stays open
+   * until the caller's code next yields (an `await`, or returning to the event
+   * loop), unless the caller itself calls {@link clearCache} or {@link close}
+   * on this backend before then; after that, any call into the backend may
+   * close it. Copy it (e.g. `drawImage` onto your own canvas) before your
+   * next `await` if you need it longer. `ImageData` frames (image sequences,
+   * TIFF) are never closed, only dropped from the cache.
+   */
   getFrame(
     frameIndex: number,
     opts?: GetFrameOptions,
@@ -235,5 +248,17 @@ export interface VideoBackend {
    * this. See scrub-proxy v2 keyframe-preview.
    */
   nearestKeyframe?(frameIndex: number): number;
+  /**
+   * Optional: release every decoded frame this backend caches (closing
+   * `ImageBitmap`s) while keeping it open: the parsed index, decoder setup and
+   * byte source stay, so the next {@link getFrame} decodes again. Use it to
+   * free the memory of a video that is not being viewed without paying a
+   * reopen when the user comes back to it. Frames returned earlier may be
+   * closed (see {@link getFrame}). Read-ahead in flight is cancelled; a
+   * demand read in flight still resolves to its frame, decoding it again if
+   * this call closed it. Backends without a frame cache omit this; wrappers
+   * forward it to the backend they wrap.
+   */
+  clearCache?(): void;
   close(): void;
 }

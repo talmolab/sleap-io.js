@@ -859,4 +859,96 @@ describe("Mp4BoxVideoBackend", () => {
     expect(backend.shape?.[0]).toBe(30);
     backend.close();
   });
+
+  describe("clearCache (#311)", () => {
+    type TrackedBitmap = { closed: boolean; close(): void };
+    // createImageBitmap that records every bitmap it makes and runs `onMake`
+    // with the running count (to clear the cache mid-decode).
+    function trackBitmaps(onMake?: (count: number) => void) {
+      const made: TrackedBitmap[] = [];
+      (globalThis as any).createImageBitmap = async () => {
+        const bitmap: TrackedBitmap = {
+          closed: false,
+          close() {
+            this.closed = true;
+          },
+        };
+        made.push(bitmap);
+        onMake?.(made.length);
+        return bitmap;
+      };
+      return made;
+    }
+
+    it("closes cached frames and decodes again without reopening", async () => {
+      (globalThis as any).MP4Box = createMp4BoxMockWithSamples(
+        makeSamples(100),
+      );
+      const made = trackBitmaps();
+      const { Mp4BoxVideoBackend } = await import(
+        "../../src/video/mp4box-video.js"
+      );
+      const backend = new Mp4BoxVideoBackend(new Blob([new Uint8Array(16)]));
+      await backend.getFrame(20);
+      expect(made.length).toBeGreaterThan(1);
+
+      backend.clearCache();
+      expect(made.every((b) => b.closed)).toBe(true);
+      expect((backend as any).cache.size).toBe(0);
+      expect((backend as any).config).not.toBeNull();
+
+      const frame = (await backend.getFrame(20)) as unknown as TrackedBitmap;
+      expect(frame.closed).toBe(false);
+      expect((backend as any).cache.get(20)).toBe(frame);
+      backend.close();
+    });
+
+    it("a clear during a demand decode leaks nothing and the read gets an open frame", async () => {
+      (globalThis as any).MP4Box = createMp4BoxMockWithSamples(
+        makeSamples(100),
+      );
+      let backend: any;
+      let cleared = false;
+      // getFrame(20): keyframe 15, window 15..80. Frame 20 is the 6th bitmap;
+      // clear at the 30th, after it was cached.
+      const made = trackBitmaps((count) => {
+        if (count === 30 && !cleared) {
+          cleared = true;
+          backend.clearCache();
+        }
+      });
+      const { Mp4BoxVideoBackend } = await import(
+        "../../src/video/mp4box-video.js"
+      );
+      backend = new Mp4BoxVideoBackend(new Blob([new Uint8Array(16)]));
+      const frame = (await backend.getFrame(20)) as TrackedBitmap;
+      expect(cleared).toBe(true);
+      expect(frame).not.toBeNull();
+      expect(frame.closed).toBe(false);
+      expect(backend.cache.get(20)).toBe(frame);
+      // Every bitmap made is either in the cache or closed.
+      const cached = new Set(backend.cache.values());
+      expect(made.every((b) => b.closed || cached.has(b))).toBe(true);
+      backend.close();
+    });
+
+    it("cancels decode-ahead in flight", async () => {
+      (globalThis as any).MP4Box = createMp4BoxMockWithSamples(
+        makeSamples(100),
+      );
+      const { Mp4BoxVideoBackend } = await import(
+        "../../src/video/mp4box-video.js"
+      );
+      const backend = new Mp4BoxVideoBackend(new Blob([new Uint8Array(16)]));
+      await backend.getFrameTimes();
+      backend.decodeAhead(10);
+      const aheadAbort = (backend as any).aheadAbort as AbortController;
+      backend.clearCache();
+      expect(aheadAbort.signal.aborted).toBe(true);
+      await (backend as any).decodeQueue;
+      // The aborted ahead task never ran, so nothing was cached.
+      expect((backend as any).cache.size).toBe(0);
+      backend.close();
+    });
+  });
 });
