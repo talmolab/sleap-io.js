@@ -3951,9 +3951,11 @@ export async function writeSlp(
  * `nodes` keys, as a 2.x file stores them. With `omitSkeletons: true` it
  * leaves those keys out, as a file with the `/skeletons_json` dataset (every
  * format 3.0 file this version writes) stores it; the skeletons are then
- * {@link buildSkeletonsJson}. The in-place writers drop the two keys
- * themselves when the file has the dataset, so the file never holds two
- * copies of its skeletons.
+ * {@link buildSkeletonsJson}. For an in-place save of a file with the
+ * dataset, pass the metadata with `omitSkeletons: true`, or pass the full form
+ * together with `skeletonsJson` (the writers then drop the two keys, so the
+ * file never holds two copies of its skeletons); the full form without
+ * `skeletonsJson` is refused, since the skeletons in it would be lost.
  */
 export function buildMetadataJson(
   labels: Labels,
@@ -7327,8 +7329,10 @@ export function writeLabelTablesInPlace(
   update: LabelTableUpdate,
 ): void {
   refuseViewOnly(update);
-  // Before anything is written: skeletons that don't fit the dataset.
+  // Before anything is written: skeletons that don't fit the dataset, and
+  // skeletons carried only in the metadata of a file that keeps them in it.
   checkSkeletonsJsonFits(file, update.skeletonsJson);
+  checkSkeletonsCarried(file, update);
   if (update.layout === "v3") {
     writeLabelColumnsInPlace(file, update);
     writeSkeletonsJsonInPlace(file, update.skeletonsJson);
@@ -7478,6 +7482,44 @@ function readMetadataKeysInPlace(file: any, table: string): string[] {
 }
 
 /**
+ * Whether a metadata JSON holds skeletons: the legacy `skeletons` or `nodes`
+ * key of the full form (see {@link buildMetadataJson}).
+ */
+function metadataHoldsSkeletons(json: string): boolean {
+  try {
+    const parsed = JSON.parse(json);
+    return (
+      !!parsed &&
+      typeof parsed === "object" &&
+      !Array.isArray(parsed) &&
+      ("skeletons" in parsed || "nodes" in parsed)
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Throw if the file keeps its skeletons in `/skeletons_json` but the update
+ * carries them only in `metadataJson` (full form, no `skeletonsJson`), as a
+ * caller that doesn't know the dataset builds it: writing the metadata
+ * without its skeleton keys and leaving the dataset as it is would drop a
+ * skeleton edit with no error.
+ */
+function checkSkeletonsCarried(file: any, update: LabelTableUpdate): void {
+  if (
+    update.metadataJson !== undefined &&
+    update.skeletonsJson === undefined &&
+    skeletonsDatasetOf(file) &&
+    metadataHoldsSkeletons(update.metadataJson)
+  ) {
+    throw new Error(
+      "in-place save: this file stores its skeletons in the /skeletons_json dataset, but update.metadataJson holds skeletons (its skeletons/nodes keys) and update.skeletonsJson is not set, so a skeleton edit would be lost; pass skeletonsJson (buildSkeletonsJson(labels)) with the update, or build the metadata with buildMetadataJson(labels, { omitSkeletons: true }) — nothing was written",
+    );
+  }
+}
+
+/**
  * Throw if the update carries skeletons longer than the file's
  * `/skeletons_json` dataset can hold (the gate refuses that first).
  */
@@ -7513,7 +7555,8 @@ function writeSkeletonsJsonInPlace(file: any, skeletonsJson?: string): void {
 /**
  * Replace the `/metadata` `json` attribute, when the update carries it. In a
  * file with `/skeletons_json` the legacy `skeletons` and `nodes` keys are left
- * out, so the file never holds two copies of its skeletons.
+ * out, so the file never holds two copies of its skeletons (the update then
+ * carries them in `skeletonsJson`, see {@link checkSkeletonsCarried}).
  */
 function writeMetadataJsonInPlace(file: any, metadataJson?: string): void {
   if (metadataJson !== undefined) {

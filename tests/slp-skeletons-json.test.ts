@@ -565,6 +565,75 @@ describe("in-place updates of /skeletons_json", () => {
     });
   }
 
+  /** Write `update` into `file` directly (no gate), as a caller would. */
+  function writeDirect(
+    file: string,
+    update: LabelTableUpdate,
+    where: "main thread" | "worker",
+  ): void {
+    if (where === "worker") {
+      updateInWorker(file, update);
+      return;
+    }
+    const h5 = new H5File(file, "a");
+    try {
+      writeLabelTablesInPlace(h5, update);
+    } finally {
+      h5.close();
+    }
+  }
+
+  for (const where of ["main thread", "worker"] as const) {
+    it(`refuses full-form metadata without skeletonsJson, writing nothing (${where})`, async () => {
+      // A caller that doesn't know /skeletons_json: it compares and passes
+      // the full legacy form only.
+      const file = await save(awkwardLabels(), "v3");
+      const labels = await readSlp(file, KEEP);
+      renameFirstNode(labels, "x");
+      labels.labeledFrames[0].instances[0].points[0].xy = [70, 80];
+      const update = buildLabelTableUpdate(labels, {
+        metadataJson: buildMetadataJson(labels),
+      });
+      const bytes = new Uint8Array(readFileSync(file));
+      expect(() => writeDirect(file, update, where)).toThrow(
+        /stores its skeletons in the \/skeletons_json dataset.*skeletonsJson.*omitSkeletons: true.*nothing was written/,
+      );
+      expect(new Uint8Array(readFileSync(file))).toEqual(bytes);
+    });
+
+    it(`writes metadata built with omitSkeletons alone (${where})`, async () => {
+      const file = await save(awkwardLabels(), "v3");
+      const before = await inspect(file);
+      const labels = await readSlp(file, KEEP);
+      labels.provenance = { ...labels.provenance, note: "edited" };
+      const metadataJson = buildMetadataJson(labels, { omitSkeletons: true });
+      writeDirect(file, buildLabelTableUpdate(labels, { metadataJson }), where);
+      const after = await inspect(file);
+      expect(JSON.stringify(after.metadata)).toBe(metadataJson);
+      expect(after.metadata.provenance.note).toBe("edited");
+      expect(after.skeletons).toEqual(before.skeletons);
+    });
+
+    it(`writes full-form metadata with skeletonsJson, dropping its skeleton keys (${where})`, async () => {
+      const file = await save(awkwardLabels(), "v3");
+      const labels = await readSlp(file, KEEP);
+      renameFirstNode(labels, "x");
+      writeDirect(
+        file,
+        buildLabelTableUpdate(labels, {
+          metadataJson: buildMetadataJson(labels),
+          skeletonsJson: buildSkeletonsJson(labels),
+        }),
+        where,
+      );
+      const after = await inspect(file);
+      expect(JSON.stringify(after.metadata)).toBe(
+        buildMetadataJson(labels, { omitSkeletons: true }),
+      );
+      expect(after.skeletons?.value).toBe(buildSkeletonsJson(labels));
+    });
+  }
+
   it("refuses changed skeletons that the update doesn't carry", async () => {
     const file = await save(awkwardLabels(), "v3");
     const labels = await readSlp(file, KEEP);

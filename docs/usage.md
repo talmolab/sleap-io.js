@@ -893,11 +893,14 @@ them as `buildLabelTableUpdate(labels, { skeletonsJson: buildSkeletonsJson(label
 update doesn't carry. h5wasm cannot delete a dataset, so the writers overwrite
 its value in place, padded with NUL bytes to the dataset's size: skeletons
 whose JSON is longer than that are refused (the reason says they grew), and
-the caller does a full save. In such a file the writers drop the `skeletons`
-and `nodes` keys from `update.metadataJson`, so passing
-`buildMetadataJson(labels)` there never stores the skeletons twice. A file
-without the dataset keeps its skeletons in the `/metadata` attribute, carried
-by `metadataJson` as before.
+the caller does a full save. For such a file, pass `update.metadataJson` built
+with `buildMetadataJson(labels, { omitSkeletons: true })`, or the full form
+together with `skeletonsJson` (the writers then drop its `skeletons` and
+`nodes` keys, so the skeletons are never stored twice). The full form without
+`skeletonsJson`, as a caller that doesn't know the dataset passes it, is
+refused before anything is written, since writing it would lose a skeleton
+edit. A file without the dataset keeps its skeletons in the `/metadata`
+attribute, carried by `metadataJson` as before.
 
 **If an in-place write throws, the file may be partly written: the caller
 must then do a full save to the same target.** `checkInPlaceWritable` and the
