@@ -736,6 +736,51 @@ describe("Mp4BoxVideoBackend", () => {
     backend.close();
   });
 
+  // Open-GOP HEVC: the leading pictures stored after a keyframe are dropped by
+  // the decoder when decode starts at that keyframe. Fewer frames come out than
+  // samples went in, and the decode must still finish.
+  it("decodeRange finishes when the decoder drops frames", async () => {
+    (globalThis as any).MP4Box = createMp4BoxMockWithSamples(makeSamples(100));
+    let decodeCalls = 0;
+    class DroppingDecoder {
+      static async isConfigSupported() {
+        return { supported: true };
+      }
+      private outputCb: ((frame: any) => void) | null = null;
+      constructor(options: any) {
+        this.outputCb = options?.output ?? null;
+      }
+      configure() {}
+      decode(chunk: any) {
+        decodeCalls += 1;
+        // Drop the 2nd through 5th fed samples.
+        if (decodeCalls >= 2 && decodeCalls <= 5) return;
+        this.outputCb?.({ timestamp: chunk?.timestamp ?? 0, close() {} });
+      }
+      flush() {
+        return Promise.resolve();
+      }
+      close() {}
+    }
+    globalThis.VideoDecoder = DroppingDecoder as any;
+
+    const { Mp4BoxVideoBackend } = await import(
+      "../../src/video/mp4box-video.js"
+    );
+    const backend = new Mp4BoxVideoBackend(new Blob([new Uint8Array(16)]));
+    await backend.getFrameTimes();
+
+    const outcome = await Promise.race([
+      (backend as any).decodeRange(0, 29, 20).then(() => "done"),
+      new Promise((resolve) => setTimeout(() => resolve("timeout"), 1000)),
+    ]);
+
+    expect(outcome).toBe("done");
+    expect(decodeCalls).toBeGreaterThanOrEqual(30);
+    expect((backend as any).cache.has(20)).toBe(true);
+    backend.close();
+  });
+
   it("rejects instead of hanging forever when EOF is reached without a moov box", async () => {
     // Simulates non-MP4 bytes (e.g. HTML or truncated data) where mp4box never
     // fires onReady or onError after all bytes are appended.

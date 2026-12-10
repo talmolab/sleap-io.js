@@ -33,6 +33,11 @@ import {
   type FrameCacheShare,
   bitmapBytes,
 } from "./frame-cache-budget.js";
+import {
+  createFrameSnapshotter,
+  type FrameSnapshotter,
+  frameSnapshotStrategy,
+} from "./frame-snapshot.js";
 
 // Environment/capability probes, evaluated at call time rather than captured in
 // module-level consts. A module-level capture is frozen at first import, which
@@ -127,6 +132,7 @@ export class Mp4BoxVideoBackend implements VideoBackend {
   private cacheSize: number;
   private lookahead: number;
   private decoder: VideoDecoder | null;
+  private snapshotFrame: FrameSnapshotter | null = null;
   private config: VideoDecoderConfig | null;
   private fileSize: number;
   private supportsRangeRequests: boolean;
@@ -772,7 +778,18 @@ export class Mp4BoxVideoBackend implements VideoBackend {
       this.cacheSize,
     );
 
-    let decodedCount = 0;
+    // Complete when the decoder has flushed AND every bitmap started in the
+    // output callback has settled, NOT after one output per fed sample: a
+    // decoder drops frames it cannot decode. Open-GOP HEVC stores a keyframe's
+    // leading pictures after it, and they are dropped whenever decode starts at
+    // that keyframe; waiting for them would hang this decode and every later
+    // one queued behind it.
+    const snapshot = this.frameSnapshotter();
+    let flushed = false;
+    let bitmapsPending = 0;
+    const settle = () => {
+      if (flushed && bitmapsPending === 0) resolveComplete();
+    };
     let resolveComplete: () => void;
     let rejectComplete: (error: Error) => void;
     const completionPromise = new Promise<void>((resolve, reject) => {
@@ -795,12 +812,6 @@ export class Mp4BoxVideoBackend implements VideoBackend {
           }
         }
 
-        const handleClose = () => {
-          frame.close();
-          decodedCount += 1;
-          if (decodedCount >= toFeed.length) resolveComplete();
-        };
-
         // Skip frames already cached (e.g. a step back re-decodes a range
         // that overlaps the last window): a second ImageBitmap of the same
         // frame is wasted work — expensive at 1080p — and would leak the first.
@@ -810,14 +821,19 @@ export class Mp4BoxVideoBackend implements VideoBackend {
           frameIndex <= cacheEnd &&
           !this.cache.has(frameIndex)
         ) {
-          createImageBitmap(frame)
+          const finish = () => {
+            frame.close();
+            bitmapsPending -= 1;
+            settle();
+          };
+          bitmapsPending += 1;
+          snapshot(frame)
             .then((bitmap) => {
               this.addToCache(frameIndex as number, bitmap);
-              handleClose();
             })
-            .catch(handleClose);
+            .then(finish, finish);
         } else {
-          handleClose();
+          frame.close();
         }
       },
       error: (error) => {
@@ -863,7 +879,21 @@ export class Mp4BoxVideoBackend implements VideoBackend {
     }
 
     await this.decoder.flush();
+    flushed = true;
+    settle();
     await completionPromise;
+  }
+
+  /**
+   * How decoded frames become cached bitmaps on this engine (see
+   * frame-snapshot.ts). Built on first use so it reads the globals of the
+   * moment, like the backend's other capability probes.
+   */
+  private frameSnapshotter(): FrameSnapshotter {
+    this.snapshotFrame ??= createFrameSnapshotter(
+      frameSnapshotStrategy(globalThis.navigator?.userAgent, false),
+    );
+    return this.snapshotFrame;
   }
 
   private addToCache(frameIndex: number, bitmap: ImageBitmap): void {
