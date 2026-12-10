@@ -111,6 +111,12 @@ import {
 } from "../../model/source-mark.js";
 import { hadNanTrackingScore } from "../../model/stored-nan.js";
 import {
+  datasetValueToString,
+  recodeAsciiCharset,
+  SKELETONS_JSON_DATASET,
+  serializeSkeletonsJson,
+} from "./parsers.js";
+import {
   checkEmbedImageFormat,
   assertByteFrame,
   embedQuality,
@@ -948,7 +954,10 @@ function labelsLayoutFacts(labels: Labels): LayoutFacts {
     remembered: labels._slpLayout ?? null,
     editChoice: access === "edit",
     keep: access === "keep" || losses.keep || sessionsKeep(labels.sessions),
-    reasons: () => contentReasons(losses, carried),
+    reasons: () => [
+      ...contentReasons(losses, carried),
+      ...skeletonReasons(labels.skeletons),
+    ],
   };
 }
 
@@ -986,7 +995,10 @@ function storeLayoutFacts(store: LazyDataStore): LayoutFacts {
     remembered: null,
     editChoice: store.sourceFormat?.access === "edit",
     keep: losses.keep,
-    reasons: () => contentReasons(losses, storeCarriedTables(store)),
+    reasons: () => [
+      ...contentReasons(losses, storeCarriedTables(store)),
+      ...skeletonReasons(store.skeletons),
+    ],
   };
 }
 
@@ -1081,8 +1093,9 @@ function decideLayout(
  *    were since saved to their source in the 2.x layout;
  * 5. format 3.0 when the labels hold what only format 3.0 can store: points
  *    marked as not labelled, occluded estimates (hidden points with
- *    coordinates), metadata on instances, frames or bounding boxes, or unknown
- *    columns kept from a newer file. This warns once (`console.warn`), naming
+ *    coordinates), metadata on instances, frames or bounding boxes, unknown
+ *    columns kept from a newer file, or skeletons too large for the 2.x
+ *    layout's `/metadata` attribute. This warns once (`console.warn`), naming
  *    the content;
  * 6. the 2.x layout otherwise.
  *
@@ -3290,7 +3303,7 @@ export async function openSlpWriter(
         keep:
           sourceFormat?.access === "keep" ||
           sessionsKeep(header.sessions ?? []),
-        reasons: () => [],
+        reasons: () => skeletonReasons(header.skeletons),
       },
     ],
     options?.slpVersion,
@@ -3933,13 +3946,27 @@ export async function writeSlp(
  * The caller decides WHEN metadata actually changed and passes this into
  * {@link buildLabelTableUpdate}'s `metadataJson` option; a value-only pose edit
  * leaves it unset so the attribute is untouched.
+ *
+ * By default the JSON holds the skeletons in the legacy `skeletons` and
+ * `nodes` keys, as a 2.x file stores them. With `omitSkeletons: true` it
+ * leaves those keys out, as a file with the `/skeletons_json` dataset (every
+ * format 3.0 file this version writes) stores it; the skeletons are then
+ * {@link buildSkeletonsJson}. For an in-place save of a file with the
+ * dataset, pass the metadata with `omitSkeletons: true`, or pass the full form
+ * together with `skeletonsJson` (the writers then drop the two keys, so the
+ * file never holds two copies of its skeletons); the full form without
+ * `skeletonsJson` is refused, since the skeletons in it would be lost.
  */
-export function buildMetadataJson(labels: Labels): string {
-  const { skeletons, nodes } = serializeSkeletons(labels.skeletons);
+export function buildMetadataJson(
+  labels: Labels,
+  options?: { omitSkeletons?: boolean },
+): string {
+  const legacy = options?.omitSkeletons
+    ? null
+    : serializeSkeletons(labels.skeletons);
   const metadata = {
     version: "2.0.0",
-    skeletons,
-    nodes,
+    ...(legacy ? { skeletons: legacy.skeletons, nodes: legacy.nodes } : {}),
     videos: [],
     tracks: [],
     suggestions: [],
@@ -3949,12 +3976,88 @@ export function buildMetadataJson(labels: Labels): string {
   return JSON.stringify(metadata);
 }
 
+/**
+ * Build the exact text of the `/skeletons_json` dataset that
+ * {@link writeMetadata} writes for a format 3.0 file: one
+ * `{name, nodes, edges, symmetries}` object per skeleton, in skeleton order,
+ * serialized as Python sleap-io serializes it. The in-place saver passes it
+ * as {@link LabelTableUpdate}'s `skeletonsJson` when the skeletons changed.
+ */
+export function buildSkeletonsJson(labels: Labels): string {
+  return serializeSkeletonsJson(labels.skeletons);
+}
+
+/** Python `METADATA_ATTR_SIZE_LIMIT`: the HDF5 64 KB attribute ceiling. */
+const METADATA_ATTR_SIZE_LIMIT = 64000;
+
+/** The feature a file with the `/skeletons_json` dataset requires. */
+const SKELETONS_JSON_FEATURE = "skeletons_json";
+
+/**
+ * How many bytes the skeletons take in the `/metadata` `json` attribute of
+ * the 2.x layout (the `version`, `skeletons` and `nodes` keys, which can't be
+ * left out), when that is more than the attribute can hold; `null` when they
+ * fit. Python sleap-io measures the same keys.
+ */
+function legacySkeletonsOverflow(skeletons: Skeleton[]): number | null {
+  const { skeletons: entries, nodes } = serializeSkeletons(skeletons);
+  const bytes = textEncoder.encode(
+    JSON.stringify({ version: "2.0.0", skeletons: entries, nodes }),
+  ).length;
+  return bytes > METADATA_ATTR_SIZE_LIMIT ? bytes : null;
+}
+
+/** Why the 2.x layout can't store `skeletons`, if it can't (for "auto"). */
+function skeletonReasons(skeletons: Skeleton[]): string[] {
+  const bytes = legacySkeletonsOverflow(skeletons);
+  return bytes === null
+    ? []
+    : [
+        `skeletons too large for the /metadata attribute (${bytes} bytes; ` +
+          `the limit is ${METADATA_ATTR_SIZE_LIMIT})`,
+      ];
+}
+
+/**
+ * Refuse a 2.x save whose skeletons don't fit the `/metadata` attribute,
+ * before h5wasm fails on the attribute with a less helpful error.
+ */
+function refuseLegacyOversizedSkeletons(skeletons: Skeleton[]): void {
+  const bytes = legacySkeletonsOverflow(skeletons);
+  if (bytes === null) return;
+  throw new Error(
+    `Cannot save in the SLP 2.x layout: the skeletons take ${bytes} bytes of ` +
+      "JSON, more than the 2.x layout's /metadata attribute can hold " +
+      `(${METADATA_ATTR_SIZE_LIMIT} bytes). Save in SLP format 3.0 instead ` +
+      '(slpVersion: "v3" or "auto"), which stores them in the ' +
+      "/skeletons_json dataset.",
+  );
+}
+
+/**
+ * Write the `/skeletons_json` dataset: a scalar fixed-length byte string of
+ * UTF-8 JSON (see {@link buildSkeletonsJson}), as Python writes it.
+ */
+function writeSkeletonsJson(file: any, skeletonsJson: string): void {
+  file.create_dataset({
+    name: SKELETONS_JSON_DATASET,
+    data: skeletonsJson,
+    shape: [],
+    dtype: `S${textEncoder.encode(skeletonsJson).length}`,
+  });
+}
+
 function writeMetadata(
   file: any,
   labels: Labels,
   layout: SlpLayout = "v2",
 ): void {
-  const metadataJson = buildMetadataJson(labels);
+  // Format 3.0 stores the skeletons in `/skeletons_json`, 2.x in the
+  // `/metadata` attribute, which has to hold them.
+  if (layout !== "v3") refuseLegacyOversizedSkeletons(labels.skeletons);
+  const metadataJson = buildMetadataJson(labels, {
+    omitSkeletons: layout === "v3",
+  });
 
   const hasRoiInstance = labels.rois.some((roi) => roi.instance !== null);
   const hasIdentities = (labels.identities?.length ?? 0) > 0;
@@ -4059,6 +4162,17 @@ function writeMetadata(
     metadataGroup.create_attribute("format_id", formatId);
   }
   setStringAttr(metadataGroup, "json", metadataJson);
+  if (layout === "v3") {
+    // Readers that don't know the dataset would find no skeletons, so the
+    // file requires the feature (fixed-length byte strings, as Python).
+    metadataGroup.create_attribute(
+      "required_features",
+      [SKELETONS_JSON_FEATURE],
+      [1],
+      `S${SKELETONS_JSON_FEATURE.length}`,
+    );
+    writeSkeletonsJson(file, buildSkeletonsJson(labels));
+  }
 }
 
 function serializeSkeletons(skeletons: Skeleton[]): {
@@ -5912,6 +6026,16 @@ export interface LabelTableUpdate {
   negativeFrames?: LabelTable;
   metadataJson?: string;
   /**
+   * The new text of the `/skeletons_json` dataset (see
+   * {@link buildSkeletonsJson}), set only when the skeletons changed. Written
+   * only into a file that has the dataset, over its value in place (h5wasm
+   * cannot delete a dataset): the dataset keeps its byte size and the text is
+   * padded with NUL bytes, so text longer than the dataset can't be written
+   * (see {@link checkInPlaceWritable}). A file without the dataset keeps its
+   * skeletons in the `/metadata` attribute, which {@link metadataJson} carries.
+   */
+  skeletonsJson?: string;
+  /**
    * The `sourceFormat` of the labels the update was built from (see
    * `Labels.sourceFormat`). A view-only source is refused by every in-place
    * function; labels loaded from a 3.0 file with `format3: "edit"` build a
@@ -5960,7 +6084,11 @@ function columnsToRows(
 /** The format 3.0 {@link LabelTableUpdate} of `labels`. */
 function buildLabelTableUpdateV3(
   labels: Labels,
-  opts?: { metadataJson?: string; unlabeledAs?: UnlabeledAs },
+  opts?: {
+    metadataJson?: string;
+    skeletonsJson?: string;
+    unlabeledAs?: UnlabeledAs;
+  },
 ): LabelTableUpdate {
   if (labels.isLazy) labels.materialize();
   enforceV3Layout(
@@ -6018,6 +6146,9 @@ function buildLabelTableUpdateV3(
     unknownColumnsAligned: aligned,
   };
   if (opts?.metadataJson !== undefined) update.metadataJson = opts.metadataJson;
+  if (opts?.skeletonsJson !== undefined) {
+    update.skeletonsJson = opts.skeletonsJson;
+  }
   if (labels.sourceFormat) update.sourceFormat = labels.sourceFormat;
   return update;
 }
@@ -6028,7 +6159,9 @@ function buildLabelTableUpdateV3(
  * byte-identical to a full save. `negativeFrames` is always included (possibly
  * with 0 rows) so an in-place save can also empty an existing `negative_frames`
  * table when the user removed all negative frames. Pass `opts.metadataJson`
- * (e.g. from {@link buildMetadataJson}) only when metadata changed.
+ * (e.g. from {@link buildMetadataJson}) only when metadata changed, and
+ * `opts.skeletonsJson` (from {@link buildSkeletonsJson}) only when the
+ * skeletons of a file with the `/skeletons_json` dataset changed.
  *
  * The layout follows `opts.slpVersion` (default `"auto"`, decided without a
  * warning, see {@link resolveSlpVersion}): labels loaded from a format 3.0 file
@@ -6046,6 +6179,7 @@ export function buildLabelTableUpdate(
   labels: Labels,
   opts?: {
     metadataJson?: string;
+    skeletonsJson?: string;
     unlabeledAs?: UnlabeledAs;
     slpVersion?: SlpVersion;
   },
@@ -6103,6 +6237,9 @@ export function buildLabelTableUpdate(
     negativeFrames: { fields: NEGATIVE_FRAMES_FIELDS, rows: r.negativeFrames },
   };
   if (opts?.metadataJson !== undefined) update.metadataJson = opts.metadataJson;
+  if (opts?.skeletonsJson !== undefined) {
+    update.skeletonsJson = opts.skeletonsJson;
+  }
   if (labels.sourceFormat) update.sourceFormat = labels.sourceFormat;
   return update;
 }
@@ -6375,6 +6512,20 @@ export interface OnDiskSidecars {
   tracksJson: string[] | null;
   suggestionsJson: string[] | null;
   metadataJson: string | null;
+  /**
+   * The text of the `/skeletons_json` dataset, without trailing NUL padding;
+   * `null` (or absent) when the file has no such dataset, which means its
+   * skeletons are in {@link metadataJson}. On the expected side,
+   * {@link buildExpectedSidecars} sets it to {@link buildSkeletonsJson}. See
+   * {@link onDiskSkeletonsJson} to read both fields from an open file.
+   */
+  skeletonsJson?: string | null;
+  /**
+   * On the on-disk side: the byte size of the `/skeletons_json` dataset
+   * (its `S<n>`), the most text an in-place save can write into it. When
+   * absent, the UTF-8 length of {@link skeletonsJson} is used.
+   */
+  skeletonsJsonBytes?: number;
   /** Per-video signatures (see {@link buildVideoSignatures}). */
   videos: string[] | null;
   /**
@@ -6423,6 +6574,7 @@ export function buildExpectedSidecars(labels: Labels): OnDiskSidecars {
     tracksJson: buildTracksJson(labels.tracks),
     suggestionsJson: buildSuggestionsJson(labels.suggestions, labels.videos),
     metadataJson: buildMetadataJson(labels),
+    skeletonsJson: buildSkeletonsJson(labels),
     videos: buildVideoSignatures(labels.videos),
     categories: categoryCatalogSignature(labels.categories),
     ...(labels._loadedCategories !== undefined
@@ -6785,18 +6937,117 @@ function checkSidecarsUnchanged(
         "the video set changed (a video was added, removed, or repointed); an in-place save cannot update videos_json or the embedded video groups (the frames table would point into a stale video list) — re-save the whole file instead",
     };
   }
+  const onDiskSkeletons = sidecars.onDisk.skeletonsJson;
+  if (typeof onDiskSkeletons !== "string") {
+    // The skeletons are in the /metadata attribute.
+    if (
+      sidecars.onDisk.metadataJson !== sidecars.expected.metadataJson &&
+      update.metadataJson === undefined
+    ) {
+      return {
+        ok: false,
+        reason:
+          "the /metadata json changed (e.g. a skeleton or provenance edit) but update.metadataJson was not set to carry it — set update.metadataJson, or re-save the whole file instead",
+      };
+    }
+    return { ok: true };
+  }
+  // The skeletons are in /skeletons_json; the attribute holds the rest.
+  const expectedSkeletons = sidecars.expected.skeletonsJson;
   if (
-    sidecars.onDisk.metadataJson !== sidecars.expected.metadataJson &&
+    typeof expectedSkeletons === "string" &&
+    expectedSkeletons !== onDiskSkeletons &&
+    update.skeletonsJson === undefined
+  ) {
+    return {
+      ok: false,
+      reason:
+        "the skeletons changed but update.skeletonsJson was not set to carry them into /skeletons_json — set update.skeletonsJson, or re-save the whole file instead",
+    };
+  }
+  if (update.skeletonsJson !== undefined) {
+    const bytes = textEncoder.encode(update.skeletonsJson).length;
+    const stored =
+      sidecars.onDisk.skeletonsJsonBytes ??
+      textEncoder.encode(onDiskSkeletons).length;
+    if (bytes > stored) {
+      return {
+        ok: false,
+        reason: skeletonsGrewReason(bytes, stored),
+      };
+    }
+  }
+  if (
+    withoutSkeletonKeys(sidecars.onDisk.metadataJson) !==
+      withoutSkeletonKeys(sidecars.expected.metadataJson) &&
     update.metadataJson === undefined
   ) {
     return {
       ok: false,
       reason:
-        "the /metadata json changed (e.g. a skeleton or provenance edit) but update.metadataJson was not set to carry it — set update.metadataJson, or re-save the whole file instead",
+        "the /metadata json changed (e.g. a provenance edit) but update.metadataJson was not set to carry it — set update.metadataJson, or re-save the whole file instead",
     };
   }
-
   return { ok: true };
+}
+
+/** Why an in-place save can't write skeletons that outgrew the dataset. */
+function skeletonsGrewReason(bytes: number, stored: number): string {
+  return (
+    `the skeletons grew to ${bytes} bytes of JSON, past the ${stored} bytes ` +
+    "the /skeletons_json dataset stores; an in-place save cannot enlarge it " +
+    "— re-save the whole file instead"
+  );
+}
+
+/**
+ * A metadata JSON without its legacy `skeletons` and `nodes` keys, as a file
+ * with `/skeletons_json` stores it (the other keys keep their order). Text
+ * that is not a JSON object is returned as it is.
+ */
+function withoutSkeletonKeys(json: string | null): string | null {
+  if (json === null) return null;
+  try {
+    const parsed = JSON.parse(json);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      delete parsed.skeletons;
+      delete parsed.nodes;
+      return JSON.stringify(parsed);
+    }
+  } catch {
+    // Not JSON: compare it as it is.
+  }
+  return json;
+}
+
+/**
+ * Read the `/skeletons_json` sidecar of an open h5wasm file for
+ * {@link OnDiskSidecars}: its text without NUL padding and its stored byte
+ * size, or `{ skeletonsJson: null }` when the file has no such dataset (its
+ * skeletons are then in the `/metadata` attribute).
+ */
+export function onDiskSkeletonsJson(file: any): {
+  skeletonsJson: string | null;
+  skeletonsJsonBytes?: number;
+} {
+  const ds = skeletonsDatasetOf(file);
+  if (!ds) return { skeletonsJson: null };
+  const text = datasetValueToString(ds.value) ?? "";
+  return {
+    // As Python writes it, the charset is ASCII, which h5wasm misdecodes.
+    skeletonsJson: ds.metadata?.cset === 0 ? recodeAsciiCharset(text) : text,
+    skeletonsJsonBytes: Number(ds.metadata?.size ?? 0),
+  };
+}
+
+/** The `/skeletons_json` dataset of an open h5wasm file, or `null`. */
+function skeletonsDatasetOf(file: any): any {
+  try {
+    const ds = file.get(SKELETONS_JSON_DATASET);
+    return ds && ds.type !== "Group" ? ds : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -7078,8 +7329,13 @@ export function writeLabelTablesInPlace(
   update: LabelTableUpdate,
 ): void {
   refuseViewOnly(update);
+  // Before anything is written: skeletons that don't fit the dataset, and
+  // skeletons carried only in the metadata of a file that keeps them in it.
+  checkSkeletonsJsonFits(file, update.skeletonsJson);
+  checkSkeletonsCarried(file, update);
   if (update.layout === "v3") {
     writeLabelColumnsInPlace(file, update);
+    writeSkeletonsJsonInPlace(file, update.skeletonsJson);
     writeMetadataJsonInPlace(file, update.metadataJson);
     return;
   }
@@ -7106,6 +7362,7 @@ export function writeLabelTablesInPlace(
   if (update.negativeFrames) {
     writeOneTableInPlace(file, "negative_frames", update.negativeFrames, "<i8");
   }
+  writeSkeletonsJsonInPlace(file, update.skeletonsJson);
   writeMetadataJsonInPlace(file, update.metadataJson);
 }
 
@@ -7224,9 +7481,88 @@ function readMetadataKeysInPlace(file: any, table: string): string[] {
   return keys;
 }
 
-/** Replace the `/metadata` `json` attribute, when the update carries it. */
+/**
+ * Whether a metadata JSON holds skeletons: the legacy `skeletons` or `nodes`
+ * key of the full form (see {@link buildMetadataJson}).
+ */
+function metadataHoldsSkeletons(json: string): boolean {
+  try {
+    const parsed = JSON.parse(json);
+    return (
+      !!parsed &&
+      typeof parsed === "object" &&
+      !Array.isArray(parsed) &&
+      ("skeletons" in parsed || "nodes" in parsed)
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Throw if the file keeps its skeletons in `/skeletons_json` but the update
+ * carries them only in `metadataJson` (full form, no `skeletonsJson`), as a
+ * caller that doesn't know the dataset builds it: writing the metadata
+ * without its skeleton keys and leaving the dataset as it is would drop a
+ * skeleton edit with no error.
+ */
+function checkSkeletonsCarried(file: any, update: LabelTableUpdate): void {
+  if (
+    update.metadataJson !== undefined &&
+    update.skeletonsJson === undefined &&
+    skeletonsDatasetOf(file) &&
+    metadataHoldsSkeletons(update.metadataJson)
+  ) {
+    throw new Error(
+      "in-place save: this file stores its skeletons in the /skeletons_json dataset, but update.metadataJson holds skeletons (its skeletons/nodes keys) and update.skeletonsJson is not set, so a skeleton edit would be lost; pass skeletonsJson (buildSkeletonsJson(labels)) with the update, or build the metadata with buildMetadataJson(labels, { omitSkeletons: true }) — nothing was written",
+    );
+  }
+}
+
+/**
+ * Throw if the update carries skeletons longer than the file's
+ * `/skeletons_json` dataset can hold (the gate refuses that first).
+ */
+function checkSkeletonsJsonFits(file: any, skeletonsJson?: string): void {
+  if (skeletonsJson === undefined) return;
+  const ds = skeletonsDatasetOf(file);
+  if (!ds) return;
+  const bytes = textEncoder.encode(skeletonsJson).length;
+  const stored = Number(ds.metadata?.size ?? 0);
+  if (bytes > stored) {
+    throw new Error(`in-place save: ${skeletonsGrewReason(bytes, stored)}`);
+  }
+}
+
+/**
+ * Overwrite the `/skeletons_json` dataset's value, when the update carries
+ * skeletons and the file has the dataset. h5wasm cannot delete a dataset, so
+ * the dataset keeps its `S<n>` size and the text is padded with NUL bytes
+ * (readers strip them).
+ *
+ * @throws {Error} If the text is longer than the dataset (the gate refuses
+ *   that first, and {@link writeLabelTablesInPlace} before its first write).
+ */
+function writeSkeletonsJsonInPlace(file: any, skeletonsJson?: string): void {
+  if (skeletonsJson === undefined) return;
+  checkSkeletonsJsonFits(file, skeletonsJson);
+  const ds = skeletonsDatasetOf(file);
+  if (!ds) return;
+  // h5wasm pads a shorter string to the type's size with NUL bytes.
+  ds.write_slice([], skeletonsJson);
+}
+
+/**
+ * Replace the `/metadata` `json` attribute, when the update carries it. In a
+ * file with `/skeletons_json` the legacy `skeletons` and `nodes` keys are left
+ * out, so the file never holds two copies of its skeletons (the update then
+ * carries them in `skeletonsJson`, see {@link checkSkeletonsCarried}).
+ */
 function writeMetadataJsonInPlace(file: any, metadataJson?: string): void {
   if (metadataJson !== undefined) {
+    if (skeletonsDatasetOf(file)) {
+      metadataJson = withoutSkeletonKeys(metadataJson) ?? metadataJson;
+    }
     const metadataGroup = file.get("metadata");
     if (metadataGroup) {
       // The json attr is a fixed-length S-string; a new value of a different

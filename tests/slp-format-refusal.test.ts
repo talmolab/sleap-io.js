@@ -343,7 +343,7 @@ describe("checkSlpFormat", () => {
   });
 
   it("reads required_features in every shape a backend hands over", () => {
-    expect(SLP_SUPPORTED_FEATURES.size).toBe(0);
+    expect([...SLP_SUPPORTED_FEATURES]).toEqual(["skeletons_json"]);
     const shapes: unknown[] = [
       ["x"],
       { value: ["x"] },
@@ -363,6 +363,29 @@ describe("checkSlpFormat", () => {
       expect(error).toBeInstanceOf(SlpFormatError);
       expect((error as SlpFormatError).unsupportedFeatures).toEqual(["x"]);
     }
+  });
+
+  it("passes the features it supports, in every shape", () => {
+    for (const required_features of [
+      ["skeletons_json"],
+      { value: ["skeletons_json"] },
+      [new TextEncoder().encode("skeletons_json")],
+    ]) {
+      expect(() =>
+        checkSlpFormat("a.slp", { format_id: 3.0, required_features }),
+      ).not.toThrow();
+    }
+    // Known and unknown together: only the unknown one is reported.
+    let error: unknown;
+    try {
+      checkSlpFormat("a.slp", {
+        format_id: 3.0,
+        required_features: ["skeletons_json", "x"],
+      });
+    } catch (e) {
+      error = e;
+    }
+    expect((error as SlpFormatError).unsupportedFeatures).toEqual(["x"]);
   });
 
   it("passes an empty or absent required_features", () => {

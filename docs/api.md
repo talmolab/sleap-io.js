@@ -946,6 +946,30 @@ In the 2.x layout, the SLP format version (`format_id`) is set automatically bas
 | 2.8 | Recording session frame groups |
 | 3.0 | Every table stored as columns (written when `slpVersion` selects format 3.0) |
 
+##### Skeletons (`/skeletons_json`)
+
+A format 3.0 file written by this version stores its skeletons in a top-level
+`/skeletons_json` dataset (a scalar fixed-length byte string of UTF-8 JSON)
+instead of the legacy `skeletons` and `nodes` keys of the `/metadata` `json`
+attribute, which HDF5 caps at 64 KiB. Its `/metadata` lists `skeletons_json` in
+`required_features`, so readers that don't know the dataset refuse the file
+instead of loading it without skeletons. The dataset holds one object per
+skeleton, in skeleton order:
+
+```json
+[{"name":"fly","nodes":["head","thorax","wingL","wingR"],"edges":[[1,0],[1,2],[1,3]],"symmetries":[[2,3]]}]
+```
+
+Edges and symmetries are indices into the skeleton's own `nodes` (each
+symmetry smaller index first); `name` is left out for a skeleton without one.
+Every reader reads the dataset when the file has it and the legacy JSON
+otherwise, and ignores NUL bytes after the JSON (an in-place save leaves them,
+see "Saving in place" in the usage guide). The 2.x layout is unchanged; when
+its skeletons don't fit the attribute, `slpVersion: "auto"` saves format 3.0
+(naming the reason in its warning) and `"v2"` throws.
+`buildSkeletonsJson(labels)` returns the dataset's text, and
+`buildMetadataJson(labels, { omitSkeletons: true })` the attribute's.
+
 ##### Virtual Crops (Format 2.3+)
 
 A [virtually-cropped video](cropping.md) stores its crop rect in a dedicated

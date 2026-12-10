@@ -1,0 +1,285 @@
+{
+  "_generator": "tests/data/slp/gen_skeletons_json_fixture.py",
+  "_sleap_io": {
+    "commit": "9f4cb78269f7c512c69f07eb379a3237a6d4f3ab",
+    "version": "0.10.0a2"
+  },
+  "py_skeletons_json.slp": {
+    "dataset_size": 456,
+    "encoded": "[{\"name\":\"fly\",\"nodes\":[\"1e3\",\"no\",\"null\",\"true\",\"0\",\"ünïcødé\",\"头\",\"quote \\\"q\\\"\",\"tab\\there\",\" padded \",\"\"],\"edges\":[[0,1],[1,2],[2,3],[3,4],[4,5],[5,6],[6,7],[7,8],[8,9],[9,10]],\"symmetries\":[[4,5],[6,7]]},{\"name\":\"dup\",\"nodes\":[\"a\",\"b\"],\"edges\":[[0,1]],\"symmetries\":[]},{\"name\":\"dup\",\"nodes\":[\"c\",\"d\",\"e\"],\"edges\":[[2,0],[0,1]],\"symmetries\":[[1,2]]},{\"nodes\":[\"x\"],\"edges\":[],\"symmetries\":[]},{\"name\":\"empty\",\"nodes\":[],\"edges\":[],\"symmetries\":[]}]",
+    "instance_skeleton": 2,
+    "metadata_keys": [
+      "negative_anchors",
+      "provenance",
+      "suggestions",
+      "tracks",
+      "version",
+      "videos"
+    ],
+    "required_features": [
+      "skeletons_json"
+    ],
+    "skeletons": [
+      {
+        "edges": [
+          [
+            0,
+            1
+          ],
+          [
+            1,
+            2
+          ],
+          [
+            2,
+            3
+          ],
+          [
+            3,
+            4
+          ],
+          [
+            4,
+            5
+          ],
+          [
+            5,
+            6
+          ],
+          [
+            6,
+            7
+          ],
+          [
+            7,
+            8
+          ],
+          [
+            8,
+            9
+          ],
+          [
+            9,
+            10
+          ]
+        ],
+        "name": "fly",
+        "nodes": [
+          "1e3",
+          "no",
+          "null",
+          "true",
+          "0",
+          "ünïcødé",
+          "头",
+          "quote \"q\"",
+          "tab\there",
+          " padded ",
+          ""
+        ],
+        "symmetries": [
+          [
+            4,
+            5
+          ],
+          [
+            6,
+            7
+          ]
+        ]
+      },
+      {
+        "edges": [
+          [
+            0,
+            1
+          ]
+        ],
+        "name": "dup",
+        "nodes": [
+          "a",
+          "b"
+        ],
+        "symmetries": []
+      },
+      {
+        "edges": [
+          [
+            2,
+            0
+          ],
+          [
+            0,
+            1
+          ]
+        ],
+        "name": "dup",
+        "nodes": [
+          "c",
+          "d",
+          "e"
+        ],
+        "symmetries": [
+          [
+            1,
+            2
+          ]
+        ]
+      },
+      {
+        "edges": [],
+        "name": null,
+        "nodes": [
+          "x"
+        ],
+        "symmetries": []
+      },
+      {
+        "edges": [],
+        "name": "empty",
+        "nodes": [],
+        "symmetries": []
+      }
+    ],
+    "stored": "[{\"name\":\"fly\",\"nodes\":[\"1e3\",\"no\",\"null\",\"true\",\"0\",\"ünïcødé\",\"头\",\"quote \\\"q\\\"\",\"tab\\there\",\" padded \",\"\"],\"edges\":[[0,1],[1,2],[2,3],[3,4],[4,5],[5,6],[6,7],[7,8],[8,9],[9,10]],\"symmetries\":[[4,5],[6,7]]},{\"name\":\"dup\",\"nodes\":[\"a\",\"b\"],\"edges\":[[0,1]],\"symmetries\":[]},{\"name\":\"dup\",\"nodes\":[\"c\",\"d\",\"e\"],\"edges\":[[2,0],[0,1]],\"symmetries\":[[1,2]]},{\"nodes\":[\"x\"],\"edges\":[],\"symmetries\":[]},{\"name\":\"empty\",\"nodes\":[],\"edges\":[],\"symmetries\":[]}]"
+  },
+  "py_skeletons_json_padded.slp": {
+    "dataset_size": 472,
+    "encoded": "[{\"name\":\"fly\",\"nodes\":[\"1e3\",\"no\",\"null\",\"true\",\"0\",\"ünïcødé\",\"头\",\"quote \\\"q\\\"\",\"tab\\there\",\" padded \",\"\"],\"edges\":[[0,1],[1,2],[2,3],[3,4],[4,5],[5,6],[6,7],[7,8],[8,9],[9,10]],\"symmetries\":[[4,5],[6,7]]},{\"name\":\"dup\",\"nodes\":[\"a\",\"b\"],\"edges\":[[0,1]],\"symmetries\":[]},{\"name\":\"dup\",\"nodes\":[\"c\",\"d\",\"e\"],\"edges\":[[2,0],[0,1]],\"symmetries\":[[1,2]]},{\"nodes\":[\"x\"],\"edges\":[],\"symmetries\":[]},{\"name\":\"empty\",\"nodes\":[],\"edges\":[],\"symmetries\":[]}]",
+    "instance_skeleton": 2,
+    "metadata_keys": [
+      "negative_anchors",
+      "provenance",
+      "suggestions",
+      "tracks",
+      "version",
+      "videos"
+    ],
+    "required_features": [
+      "skeletons_json"
+    ],
+    "skeletons": [
+      {
+        "edges": [
+          [
+            0,
+            1
+          ],
+          [
+            1,
+            2
+          ],
+          [
+            2,
+            3
+          ],
+          [
+            3,
+            4
+          ],
+          [
+            4,
+            5
+          ],
+          [
+            5,
+            6
+          ],
+          [
+            6,
+            7
+          ],
+          [
+            7,
+            8
+          ],
+          [
+            8,
+            9
+          ],
+          [
+            9,
+            10
+          ]
+        ],
+        "name": "fly",
+        "nodes": [
+          "1e3",
+          "no",
+          "null",
+          "true",
+          "0",
+          "ünïcødé",
+          "头",
+          "quote \"q\"",
+          "tab\there",
+          " padded ",
+          ""
+        ],
+        "symmetries": [
+          [
+            4,
+            5
+          ],
+          [
+            6,
+            7
+          ]
+        ]
+      },
+      {
+        "edges": [
+          [
+            0,
+            1
+          ]
+        ],
+        "name": "dup",
+        "nodes": [
+          "a",
+          "b"
+        ],
+        "symmetries": []
+      },
+      {
+        "edges": [
+          [
+            2,
+            0
+          ],
+          [
+            0,
+            1
+          ]
+        ],
+        "name": "dup",
+        "nodes": [
+          "c",
+          "d",
+          "e"
+        ],
+        "symmetries": [
+          [
+            1,
+            2
+          ]
+        ]
+      },
+      {
+        "edges": [],
+        "name": null,
+        "nodes": [
+          "x"
+        ],
+        "symmetries": []
+      },
+      {
+        "edges": [],
+        "name": "empty",
+        "nodes": [],
+        "symmetries": []
+      }
+    ],
+    "stored": "[{\"name\":\"fly\",\"nodes\":[\"1e3\",\"no\",\"null\",\"true\",\"0\",\"ünïcødé\",\"头\",\"quote \\\"q\\\"\",\"tab\\there\",\" padded \",\"\"],\"edges\":[[0,1],[1,2],[2,3],[3,4],[4,5],[5,6],[6,7],[7,8],[8,9],[9,10]],\"symmetries\":[[4,5],[6,7]]},{\"name\":\"dup\",\"nodes\":[\"a\",\"b\"],\"edges\":[[0,1]],\"symmetries\":[]},{\"name\":\"dup\",\"nodes\":[\"c\",\"d\",\"e\"],\"edges\":[[2,0],[0,1]],\"symmetries\":[[1,2]]},{\"nodes\":[\"x\"],\"edges\":[],\"symmetries\":[]},{\"name\":\"empty\",\"nodes\":[],\"edges\":[],\"symmetries\":[]}]"
+  }
+}

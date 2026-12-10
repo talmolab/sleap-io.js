@@ -67,6 +67,8 @@ import { streamingUnreadMembers } from "./codecs/slp/streaming-coverage.js";
 import {
   parseJsonAttr,
   parseSkeletons,
+  readSkeletonsDataset,
+  SKELETONS_JSON_DATASET,
   parseTracks,
   parseVideosMetadata,
   parseSuggestions,
@@ -634,8 +636,15 @@ export async function loadSlpMetadata(
       throw new Error("Invalid SLP file: missing metadata.attrs.json");
     }
 
-    // Parse skeletons using shared logic
-    const skeletons = parseSkeletons(metadataJson);
+    // Parse skeletons using shared logic: from `/skeletons_json` when the
+    // file has it, else from the legacy keys of the metadata JSON.
+    const skeletons = file.keys.includes(SKELETONS_JSON_DATASET)
+      ? readSkeletonsDataset(
+          getValue(file.get(SKELETONS_JSON_DATASET)),
+          options?.filename ?? "slp-data.slp",
+          formatId,
+        )
+      : parseSkeletons(metadataJson);
 
     // Parse tracks from tracks_json dataset
     const tracksDataset = file.get("tracks_json");

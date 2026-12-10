@@ -27,7 +27,11 @@ export const SLP_FORMAT_ID_LIMIT = 4.0;
  * requires anything else is refused, because reading it without understanding
  * the feature could misread it without any sign.
  */
-export const SLP_SUPPORTED_FEATURES: ReadonlySet<string> = new Set<string>();
+export const SLP_SUPPORTED_FEATURES: ReadonlySet<string> = new Set<string>([
+  // The skeletons are stored in the `/skeletons_json` dataset, not in the
+  // `/metadata` JSON.
+  "skeletons_json",
+]);
 
 /**
  * Thrown when an SLP file is in a format this version of sleap-io.js cannot

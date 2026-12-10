@@ -191,7 +191,10 @@ describe("Python compatibility (#76)", () => {
       tracks: [track],
     });
 
-    const bytes = await saveSlpToBytes(labels);
+    // The 2.x layout, whose attribute holds the skeletons (format 3.0 keeps
+    // them in /skeletons_json, see slp-skeletons-json.test.ts). "auto" would
+    // pick 3.0 for the hidden point with coordinates.
+    const bytes = await saveSlpToBytes(labels, { slpVersion: "v2" });
     const module = await ready;
     const memPath = `/tmp/metadata_check_${Date.now()}.slp`;
     module.FS.writeFile(memPath, bytes);
