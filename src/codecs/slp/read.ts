@@ -91,6 +91,8 @@ import {
   type SessionData,
   type SessionPointMatrix,
   parseSkeletons,
+  readSkeletonsDataset,
+  SKELETONS_JSON_DATASET,
   resolveCameraKey,
   normalizeCameraSize,
   reconstructInstance3D,
@@ -302,7 +304,12 @@ export async function readSlp(
       labelsPath,
     ) as Record<string, unknown> | null;
 
-    const skeletons = parseSkeletons(metadataJson);
+    const skeletons = readFileSkeletons(
+      file,
+      metadataJson,
+      labelsPath,
+      formatId,
+    );
     report(1); // Reading tracks
     const tracks = readTracks(file.get("tracks_json"));
     const videoCrops = readVideoCrops(file);
@@ -761,7 +768,12 @@ export async function readSlpLazy(
       labelsPath,
     ) as Record<string, unknown> | null;
 
-    const skeletons = parseSkeletons(metadataJson);
+    const skeletons = readFileSkeletons(
+      file,
+      metadataJson,
+      labelsPath,
+      formatId,
+    );
     report(1); // Reading tracks
     const tracks = readTracks(file.get("tracks_json"));
     const videoCrops = readVideoCrops(file);
@@ -1166,6 +1178,27 @@ export function readVideoCrops(file: any): Map<number, VideoCropEntry> {
     out.set(videoIdx, { crop, fill });
   }
   return out;
+}
+
+/**
+ * The skeletons of an open file: from the `/skeletons_json` dataset when the
+ * file has one, otherwise from the legacy `skeletons` and `nodes` keys of the
+ * `/metadata` `json` attribute. h5wasm sync path.
+ */
+function readFileSkeletons(
+  file: any,
+  metadataJson: unknown,
+  labelsPath: string,
+  formatId: number,
+): Skeleton[] {
+  const ds = file.get(SKELETONS_JSON_DATASET);
+  if (!ds) return parseSkeletons(metadataJson);
+  return readSkeletonsDataset(
+    (ds as { value?: unknown }).value,
+    labelsPath,
+    formatId,
+    { asciiCharset: ds.metadata?.cset === 0 },
+  );
 }
 
 /**

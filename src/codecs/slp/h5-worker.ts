@@ -1360,7 +1360,7 @@ function writeOneTableInPlaceWorker(file, diskName, fields, flat, rowCount, colC
 
 // Worker port of writeLabelTablesInPlace (write.ts — KEEP IN LOCKSTEP): patch the
 // label tables of the open DEST file (openWrite) from the transferred update, then
-// (if metadataJson is set) replace the /metadata json attr. Payload tables carry
+// (if set) overwrite /skeletons_json and replace the /metadata json attr. Payload tables carry
 // pre-flattened Float64Array columns (row-major) to avoid structured-cloning a
 // number[][]. Flushes at the end. Never opens a video group.
 function updateLabelsInPlace(payload) {
@@ -1371,15 +1371,12 @@ function updateLabelsInPlace(payload) {
   if (payload.sourceAccess === 'view') {
     throw new Error('updateLabelsInPlace: these labels were loaded from an SLP format 3.0 file for viewing only (format3: "view") and cannot be saved');
   }
+  // Before anything is written: skeletons that don't fit the dataset.
+  checkSkeletonsJsonFitsWorker(currentDestFile, payload.skeletonsJson);
   if (payload.layout === 'v3') {
     writeLabelColumnsInPlaceWorker(currentDestFile, payload);
-    if (payload.metadataJson !== undefined && payload.metadataJson !== null) {
-      var mg3 = currentDestFile.get('metadata');
-      if (mg3) {
-        try { mg3.delete_attribute('json'); } catch (e) {}
-        setStringAttrWorker(mg3, 'json', payload.metadataJson);
-      }
-    }
+    writeSkeletonsJsonInPlaceWorker(currentDestFile, payload.skeletonsJson);
+    writeMetadataJsonInPlaceWorker(currentDestFile, payload.metadataJson);
     currentDestFile.flush();
     return { success: true };
   }
@@ -1396,15 +1393,68 @@ function updateLabelsInPlace(payload) {
     var flat = tb.flat instanceof Float64Array ? tb.flat : new Float64Array(tb.flat);
     writeOneTableInPlaceWorker(currentDestFile, tb.name, tb.fields, flat, tb.rowCount, tb.colCount, tb.dtype);
   }
-  if (payload.metadataJson !== undefined && payload.metadataJson !== null) {
-    var mg = currentDestFile.get('metadata');
-    if (mg) {
-      try { mg.delete_attribute('json'); } catch (e) {}
-      setStringAttrWorker(mg, 'json', payload.metadataJson);
-    }
-  }
+  writeSkeletonsJsonInPlaceWorker(currentDestFile, payload.skeletonsJson);
+  writeMetadataJsonInPlaceWorker(currentDestFile, payload.metadataJson);
   currentDestFile.flush();
   return { success: true };
+}
+
+// The '/skeletons_json' dataset of an open file, or null (mirrors write.ts's
+// skeletonsDatasetOf - KEEP IN LOCKSTEP).
+function skeletonsDatasetWorker(file) {
+  try {
+    var ds = file.get('skeletons_json');
+    return ds && ds.type !== 'Group' ? ds : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+// Worker port of writeSkeletonsJsonInPlace (write.ts - KEEP IN LOCKSTEP):
+// overwrite the '/skeletons_json' value when the payload carries skeletons and
+// the file has the dataset. h5wasm cannot delete a dataset, so it keeps its
+// S<n> size and the text is NUL-padded; longer text throws (the gate refuses
+// it first).
+function writeSkeletonsJsonInPlaceWorker(file, skeletonsJson) {
+  if (skeletonsJson === undefined || skeletonsJson === null) return;
+  checkSkeletonsJsonFitsWorker(file, skeletonsJson);
+  var ds = skeletonsDatasetWorker(file);
+  if (!ds) return;
+  ds.write_slice([], skeletonsJson);
+}
+
+// Worker port of checkSkeletonsJsonFits (write.ts - KEEP IN LOCKSTEP).
+function checkSkeletonsJsonFitsWorker(file, skeletonsJson) {
+  if (skeletonsJson === undefined || skeletonsJson === null) return;
+  var ds = skeletonsDatasetWorker(file);
+  if (!ds) return;
+  var bytes = new TextEncoder().encode(skeletonsJson).length;
+  var stored = Number((ds.metadata && ds.metadata.size) || 0);
+  if (bytes > stored) {
+    throw new Error('in-place save: the skeletons grew to ' + bytes + ' bytes of JSON, past the ' + stored + ' bytes the /skeletons_json dataset stores; an in-place save cannot enlarge it — re-save the whole file instead');
+  }
+}
+
+// Worker port of writeMetadataJsonInPlace (write.ts - KEEP IN LOCKSTEP):
+// replace the /metadata json attr when the payload carries it, without the
+// legacy skeletons/nodes keys in a file that has '/skeletons_json'.
+function writeMetadataJsonInPlaceWorker(file, metadataJson) {
+  if (metadataJson === undefined || metadataJson === null) return;
+  if (skeletonsDatasetWorker(file)) {
+    try {
+      var parsed = JSON.parse(metadataJson);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        delete parsed.skeletons;
+        delete parsed.nodes;
+        metadataJson = JSON.stringify(parsed);
+      }
+    } catch (e) {}
+  }
+  var mg = file.get('metadata');
+  if (mg) {
+    try { mg.delete_attribute('json'); } catch (e) {}
+    setStringAttrWorker(mg, 'json', metadataJson);
+  }
 }
 
 function getKeys(path) {

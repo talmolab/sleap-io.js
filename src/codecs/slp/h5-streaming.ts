@@ -944,8 +944,9 @@ export class StreamingH5Writer {
    * {@link openWrite}). Each table's `number[][]` rows are pre-flattened to a
    * row-major `Float64Array` here and TRANSFERRED to the Worker (rather than
    * structured-cloning a nested array), which packs them into the on-disk layout
-   * (flat matrix or compound record) and replaces the `/metadata` json attr when
-   * `update.metadataJson` is set. Never touches any `video{i}/video` group.
+   * (flat matrix or compound record), overwrites `/skeletons_json` when
+   * `update.skeletonsJson` is set and the file has it, and replaces the
+   * `/metadata` json attr when `update.metadataJson` is set. Never touches any `video{i}/video` group.
    * If it rejects, the file may be partly written: do a full save to the
    * same target (see `writeLabelTablesInPlace`).
    */
@@ -1210,6 +1211,7 @@ export function inPlacePayload(update: LabelTableUpdate): {
         metadataStrings,
         metadataPresence,
         metadataJson: update.metadataJson ?? null,
+        skeletonsJson: update.skeletonsJson ?? null,
         sourceAccess: update.sourceFormat?.access ?? null,
       },
       transfer,
@@ -1225,6 +1227,7 @@ export function inPlacePayload(update: LabelTableUpdate): {
     payload: {
       tables,
       metadataJson: update.metadataJson ?? null,
+      skeletonsJson: update.skeletonsJson ?? null,
       sourceAccess: update.sourceFormat?.access ?? null,
     },
     transfer,

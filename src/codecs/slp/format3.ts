@@ -231,6 +231,7 @@ function freezeSummary(summary: Format3Summary): Format3Summary {
  */
 const READ_TOP_LEVEL: ReadonlySet<string> = new Set([
   "metadata",
+  "skeletons_json",
   "videos_json",
   "tracks_json",
   "suggestions_json",

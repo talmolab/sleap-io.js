@@ -101,6 +101,8 @@ import {
   type SessionData,
   type SessionPointMatrix,
   parseSkeletons,
+  readSkeletonsDataset,
+  SKELETONS_JSON_DATASET,
   parseTracks,
   parseVideosMetadata,
   parseSuggestions,
@@ -725,7 +727,18 @@ export async function readFromStreamingFile(
     labelsPath,
   ) as Record<string, unknown> | null;
 
-  const skeletons = parseSkeletons(metadataJson);
+  // `/skeletons_json` holds the skeletons when the file has it; otherwise
+  // they are the legacy `skeletons` and `nodes` keys of the metadata JSON.
+  let skeletons: Skeleton[];
+  if (file.keys().includes(SKELETONS_JSON_DATASET)) {
+    const { value, dtype } = await file.getDatasetValue(SKELETONS_JSON_DATASET);
+    // h5wasm names a fixed-length string of the ASCII charset `A<n>`.
+    skeletons = readSkeletonsDataset(value, labelsPath, formatId, {
+      asciiCharset: typeof dtype === "string" && dtype.startsWith("A"),
+    });
+  } else {
+    skeletons = parseSkeletons(metadataJson);
+  }
   if (
     userInstancesOnly &&
     format3Choice !== "view" &&

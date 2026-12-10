@@ -8,6 +8,7 @@ import { Track } from "../../model/instance.js";
 import { Camera, FrameGroup, InstanceGroup } from "../../model/camera.js";
 import type { Identity } from "../../model/identity.js";
 import { Instance3D, PredictedInstance3D } from "../../model/instance3d.js";
+import { SlpTableError } from "./format-check.js";
 
 const textDecoder = new TextDecoder();
 
@@ -421,6 +422,174 @@ export function parseSkeletons(metadataJson: unknown): Skeleton[] {
   }
 
   return skeletons;
+}
+
+/** The top-level dataset that stores the skeletons of newer SLP files. */
+export const SKELETONS_JSON_DATASET = "skeletons_json";
+
+/** One skeleton of the `/skeletons_json` dataset, as written. */
+export interface SkeletonJson {
+  name?: string;
+  nodes: string[];
+  edges: Array<[number, number]>;
+  symmetries: Array<[number, number]>;
+}
+
+/**
+ * Serialize skeletons as the `/skeletons_json` dataset stores them: a JSON
+ * array with one `{name, nodes, edges, symmetries}` object per skeleton, in
+ * skeleton order. Edges and symmetries are indices into the skeleton's own
+ * nodes, each symmetry's smaller index first. `name` is left out when the
+ * skeleton has none. No whitespace, so Python sleap-io writes the same bytes.
+ */
+export function serializeSkeletonsJson(skeletons: Skeleton[]): string {
+  const entries = skeletons.map((skeleton) => {
+    const entry: SkeletonJson = {} as SkeletonJson;
+    if (typeof skeleton.name === "string") entry.name = skeleton.name;
+    entry.nodes = skeleton.nodeNames;
+    entry.edges = skeleton.edgeIndices;
+    entry.symmetries = skeleton.symmetries.map((symmetry) => {
+      const [a, b] = Array.from(symmetry.nodes, (node) => skeleton.index(node));
+      return a < b ? [a, b] : [b, a];
+    });
+    return entry;
+  });
+  return JSON.stringify(entries);
+}
+
+/**
+ * Parse the text of a `/skeletons_json` dataset (see
+ * {@link serializeSkeletonsJson}). A missing or `null` `name` means no name;
+ * keys it does not know are ignored.
+ *
+ * @throws {Error} If the text is not a JSON array of skeleton objects whose
+ *   edges and symmetries index their own nodes. The message says what is
+ *   wrong, without the file name (see {@link readSkeletonsDataset}).
+ */
+export function parseSkeletonsJson(text: string): Skeleton[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error("it is not valid JSON");
+  }
+  if (!Array.isArray(parsed)) throw new Error("it is not a JSON array");
+  return parsed.map((raw, i) => {
+    const where = `skeleton ${i}`;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new Error(`${where} is not an object`);
+    }
+    const entry = raw as Record<string, unknown>;
+    const name = entry.name;
+    if (name !== undefined && name !== null && typeof name !== "string") {
+      throw new Error(`the name of ${where} is not a string`);
+    }
+    const nodes = entry.nodes;
+    if (
+      !Array.isArray(nodes) ||
+      !nodes.every((node) => typeof node === "string")
+    ) {
+      throw new Error(`the nodes of ${where} are not a list of names`);
+    }
+    const pairs = (key: "edges" | "symmetries"): Array<[number, number]> => {
+      const list = entry[key] ?? [];
+      const valid =
+        Array.isArray(list) &&
+        list.every(
+          (pair) =>
+            Array.isArray(pair) &&
+            pair.length === 2 &&
+            pair.every(
+              (k) => Number.isInteger(k) && k >= 0 && k < nodes.length,
+            ) &&
+            (key === "edges" || pair[0] !== pair[1]),
+        );
+      if (!valid) {
+        throw new Error(
+          `the ${key} of ${where} are not pairs of indices into its nodes`,
+        );
+      }
+      return list as Array<[number, number]>;
+    };
+    const edges = pairs("edges");
+    const symmetries = pairs("symmetries");
+    return new Skeleton({
+      nodes: nodes as string[],
+      edges,
+      symmetries,
+      name: typeof name === "string" ? name : undefined,
+    });
+  });
+}
+
+/** Byte value of each character h5wasm's "ascii" decoder produces. */
+let asciiDecoderBytes: Map<string, number> | null = null;
+
+/**
+ * Undo h5wasm's decoding of a fixed-length string whose HDF5 charset is
+ * ASCII, as Python writes `np.bytes_` (dtype `A<n>` in h5wasm): h5wasm decodes
+ * it with `TextDecoder("ascii")`, which is windows-1252 and maps each byte to
+ * its own character, so UTF-8 text comes back garbled ("ü" as "Ã¼"). This maps
+ * the characters back to the stored bytes and decodes them as UTF-8. Text that
+ * isn't UTF-8 is returned as it is.
+ */
+export function recodeAsciiCharset(text: string): string {
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: any non-ASCII character
+  if (!/[^\u0000-\u007f]/.test(text)) return text;
+  if (!asciiDecoderBytes) {
+    const decoder = new TextDecoder("ascii");
+    asciiDecoderBytes = new Map();
+    for (let b = 0; b < 256; b++) {
+      asciiDecoderBytes.set(decoder.decode(Uint8Array.of(b)), b);
+    }
+  }
+  const bytes = new Uint8Array(text.length);
+  for (let i = 0; i < text.length; i++) {
+    const b = asciiDecoderBytes.get(text[i]);
+    if (b === undefined) return text;
+    bytes[i] = b;
+  }
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return text;
+  }
+}
+
+/**
+ * The skeletons of a file's `/skeletons_json` dataset, from the dataset's
+ * value as any reader backend returns it (see {@link datasetValueToString}).
+ * Pass `asciiCharset` when h5wasm read the value from a dataset whose HDF5
+ * charset is ASCII (dtype `A<n>`, as Python writes it; see
+ * {@link recodeAsciiCharset}). jsfive decodes such text as UTF-8 itself.
+ *
+ * @throws {SlpTableError} If the dataset is empty or does not hold valid
+ *   skeletons; readers never fall back to the metadata JSON then, since a
+ *   file with the dataset keeps no other copy of its skeletons.
+ */
+export function readSkeletonsDataset(
+  value: unknown,
+  labelsPath: string,
+  formatId: number | null,
+  options?: { asciiCharset?: boolean },
+): Skeleton[] {
+  const raw = datasetValueToString(value);
+  const decoded =
+    raw !== undefined && options?.asciiCharset ? recodeAsciiCharset(raw) : raw;
+  // An in-place save pads the value with NUL bytes, and HDF5 may declare the
+  // string space-padded: drop any mix of both after the JSON.
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: NUL padding
+  const text = decoded?.replace(/[\s\u0000]+$/, "");
+  try {
+    if (!text) throw new Error("it is empty");
+    return parseSkeletonsJson(text);
+  } catch (e) {
+    throw new SlpTableError(
+      labelsPath,
+      `has an unreadable /${SKELETONS_JSON_DATASET} dataset: ${(e as Error).message}.`,
+      formatId,
+    );
+  }
 }
 
 /**

@@ -342,6 +342,7 @@ export {
   buildLabelTableRows,
   buildLabelTableUpdate,
   buildMetadataJson,
+  buildSkeletonsJson,
   buildTracksJson,
   buildSuggestionsJson,
   buildVideoSignatures,
@@ -351,6 +352,7 @@ export {
   onDiskTableFromMeta,
   onDiskColumnTableFromMeta,
   onDiskTablesFromFile,
+  onDiskSkeletonsJson,
   writeLabelTablesInPlace,
 } from "../codecs/slp/write.js";
 export type {
