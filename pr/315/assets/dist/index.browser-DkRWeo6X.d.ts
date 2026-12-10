@@ -1612,9 +1612,11 @@ declare function saveSlpStructureToBytes(labels: Labels, options?: SlpWriteOptio
  * `nodes` keys, as a 2.x file stores them. With `omitSkeletons: true` it
  * leaves those keys out, as a file with the `/skeletons_json` dataset (every
  * format 3.0 file this version writes) stores it; the skeletons are then
- * {@link buildSkeletonsJson}. The in-place writers drop the two keys
- * themselves when the file has the dataset, so the file never holds two
- * copies of its skeletons.
+ * {@link buildSkeletonsJson}. For an in-place save of a file with the
+ * dataset, pass the metadata with `omitSkeletons: true`, or pass the full form
+ * together with `skeletonsJson` (the writers then drop the two keys, so the
+ * file never holds two copies of its skeletons); the full form without
+ * `skeletonsJson` is refused, since the skeletons in it would be lost.
  */
 declare function buildMetadataJson(labels: Labels, options?: {
     omitSkeletons?: boolean;

@@ -17204,8 +17204,10 @@ function updateLabelsInPlace(payload) {
   if (payload.sourceAccess === 'view') {
     throw new Error('updateLabelsInPlace: these labels were loaded from an SLP format 3.0 file for viewing only (format3: "view") and cannot be saved');
   }
-  // Before anything is written: skeletons that don't fit the dataset.
+  // Before anything is written: skeletons that don't fit the dataset, and
+  // skeletons carried only in the metadata of a file that keeps them in it.
   checkSkeletonsJsonFitsWorker(currentDestFile, payload.skeletonsJson);
+  checkSkeletonsCarriedWorker(currentDestFile, payload);
   if (payload.layout === 'v3') {
     writeLabelColumnsInPlaceWorker(currentDestFile, payload);
     writeSkeletonsJsonInPlaceWorker(currentDestFile, payload.skeletonsJson);
@@ -17254,6 +17256,26 @@ function writeSkeletonsJsonInPlaceWorker(file, skeletonsJson) {
   var ds = skeletonsDatasetWorker(file);
   if (!ds) return;
   ds.write_slice([], skeletonsJson);
+}
+
+// Worker port of checkSkeletonsCarried (write.ts - KEEP IN LOCKSTEP): refuse
+// an update whose metadataJson holds skeletons (skeletons/nodes keys) without
+// skeletonsJson, for a file that keeps its skeletons in '/skeletons_json'.
+function checkSkeletonsCarriedWorker(file, payload) {
+  var md = payload.metadataJson;
+  var sk = payload.skeletonsJson;
+  if (md === undefined || md === null) return;
+  if (sk !== undefined && sk !== null) return;
+  if (!skeletonsDatasetWorker(file)) return;
+  var holds = false;
+  try {
+    var parsed = JSON.parse(md);
+    holds = !!parsed && typeof parsed === 'object' && !Array.isArray(parsed) &&
+      ('skeletons' in parsed || 'nodes' in parsed);
+  } catch (e) {}
+  if (holds) {
+    throw new Error("in-place save: this file stores its skeletons in the /skeletons_json dataset, but update.metadataJson holds skeletons (its skeletons/nodes keys) and update.skeletonsJson is not set, so a skeleton edit would be lost; pass skeletonsJson (buildSkeletonsJson(labels)) with the update, or build the metadata with buildMetadataJson(labels, { omitSkeletons: true }) \u2014 nothing was written");
+  }
 }
 
 // Worker port of checkSkeletonsJsonFits (write.ts - KEEP IN LOCKSTEP).
@@ -26120,6 +26142,7 @@ function writeOneTableInPlace(file, diskName, table, dtype) {
 function writeLabelTablesInPlace(file, update) {
   refuseViewOnly(update);
   checkSkeletonsJsonFits(file, update.skeletonsJson);
+  checkSkeletonsCarried(file, update);
   if (update.layout === "v3") {
     writeLabelColumnsInPlace(file, update);
     writeSkeletonsJsonInPlace(file, update.skeletonsJson);
@@ -26243,6 +26266,21 @@ function readMetadataKeysInPlace(file, table) {
     if (kind !== null) keys.push(key);
   }
   return keys;
+}
+function metadataHoldsSkeletons(json) {
+  try {
+    const parsed = JSON.parse(json);
+    return !!parsed && typeof parsed === "object" && !Array.isArray(parsed) && ("skeletons" in parsed || "nodes" in parsed);
+  } catch {
+    return false;
+  }
+}
+function checkSkeletonsCarried(file, update) {
+  if (update.metadataJson !== void 0 && update.skeletonsJson === void 0 && skeletonsDatasetOf(file) && metadataHoldsSkeletons(update.metadataJson)) {
+    throw new Error(
+      "in-place save: this file stores its skeletons in the /skeletons_json dataset, but update.metadataJson holds skeletons (its skeletons/nodes keys) and update.skeletonsJson is not set, so a skeleton edit would be lost; pass skeletonsJson (buildSkeletonsJson(labels)) with the update, or build the metadata with buildMetadataJson(labels, { omitSkeletons: true }) \u2014 nothing was written"
+    );
+  }
 }
 function checkSkeletonsJsonFits(file, skeletonsJson) {
   if (skeletonsJson === void 0) return;
