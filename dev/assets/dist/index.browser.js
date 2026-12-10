@@ -268,7 +268,7 @@ import {
   writeGeoJSON,
   writeLabelTablesInPlace,
   writeSkeletonJson
-} from "./chunk-FVPKSACD.js";
+} from "./chunk-SKX3PSP7.js";
 import {
   BlobByteSource,
   Camera,

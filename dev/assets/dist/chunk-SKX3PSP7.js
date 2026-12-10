@@ -10971,6 +10971,49 @@ function shouldDecodeAhead(fromFrame, length, margin, has) {
   return !has(probe);
 }
 
+// src/video/frame-snapshot.ts
+function frameSnapshotStrategy(userAgent, inWorker) {
+  if (!userAgent) return "bitmap";
+  if (/Chrome\/|Chromium\//.test(userAgent)) return "flushed-canvas";
+  const webKitGtk = /AppleWebKit\//.test(userAgent) && /Linux|X11/.test(userAgent) && !/Android/.test(userAgent);
+  return webKitGtk && inWorker ? "software-canvas" : "bitmap";
+}
+function createFrameSnapshotter(strategy) {
+  let useCanvas = strategy !== "bitmap" && typeof OffscreenCanvas !== "undefined";
+  let canvas = null;
+  let ctx = null;
+  const viaCanvas = (frame) => {
+    const w = frame.displayWidth;
+    const h = frame.displayHeight;
+    if (!canvas || !ctx) {
+      canvas = new OffscreenCanvas(w, h);
+      ctx = canvas.getContext(
+        "2d",
+        strategy === "software-canvas" ? { willReadFrequently: true } : {}
+      );
+      if (!ctx) throw new Error("no 2d context");
+    } else if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+    ctx.drawImage(frame, 0, 0, w, h);
+    if (strategy === "flushed-canvas") ctx.getImageData(0, 0, 1, 1);
+    return canvas.transferToImageBitmap();
+  };
+  return (frame) => {
+    if (useCanvas) {
+      try {
+        return Promise.resolve(viaCanvas(frame));
+      } catch {
+        useCanvas = false;
+        canvas = null;
+        ctx = null;
+      }
+    }
+    return createImageBitmap(frame);
+  };
+}
+
 // src/video/mp4box-video.ts
 function isBrowser2() {
   return typeof window !== "undefined" && typeof document !== "undefined";
@@ -11035,6 +11078,7 @@ var Mp4BoxVideoBackend = class {
   cacheSize;
   lookahead;
   decoder;
+  snapshotFrame = null;
   config;
   fileSize;
   supportsRangeRequests;
@@ -11533,7 +11577,12 @@ var Mp4BoxVideoBackend = class {
       target,
       this.cacheSize
     );
-    let decodedCount = 0;
+    const snapshot = this.frameSnapshotter();
+    let flushed = false;
+    let bitmapsPending = 0;
+    const settle = () => {
+      if (flushed && bitmapsPending === 0) resolveComplete();
+    };
     let resolveComplete;
     let rejectComplete;
     const completionPromise = new Promise((resolve, reject) => {
@@ -11554,18 +11603,18 @@ var Mp4BoxVideoBackend = class {
             }
           }
         }
-        const handleClose = () => {
-          frame.close();
-          decodedCount += 1;
-          if (decodedCount >= toFeed.length) resolveComplete();
-        };
         if (frameIndex !== void 0 && frameIndex >= cacheStart && frameIndex <= cacheEnd && !this.cache.has(frameIndex)) {
-          createImageBitmap(frame).then((bitmap) => {
+          const finish = () => {
+            frame.close();
+            bitmapsPending -= 1;
+            settle();
+          };
+          bitmapsPending += 1;
+          snapshot(frame).then((bitmap) => {
             this.addToCache(frameIndex, bitmap);
-            handleClose();
-          }).catch(handleClose);
+          }).then(finish, finish);
         } else {
-          handleClose();
+          frame.close();
         }
       },
       error: (error) => {
@@ -11604,7 +11653,20 @@ var Mp4BoxVideoBackend = class {
       }
     }
     await this.decoder.flush();
+    flushed = true;
+    settle();
     await completionPromise;
+  }
+  /**
+   * How decoded frames become cached bitmaps on this engine (see
+   * frame-snapshot.ts). Built on first use so it reads the globals of the
+   * moment, like the backend's other capability probes.
+   */
+  frameSnapshotter() {
+    this.snapshotFrame ??= createFrameSnapshotter(
+      frameSnapshotStrategy(globalThis.navigator?.userAgent, false)
+    );
+    return this.snapshotFrame;
   }
   addToCache(frameIndex, bitmap) {
     const existing = this.cache.get(frameIndex);
@@ -11768,6 +11830,63 @@ function readSamplesByDecodeOrder(toFeed) {
   return step();
 }
 
+// --- frame snapshot (KEEP IN LOCKSTEP with frame-snapshot.ts) ---
+// createImageBitmap(frame) can hand back a bitmap that shows a LATER frame: it
+// still refers to the decoder's picture buffer when the decoder reuses it
+// (Chromium with hardware HEVC; WebKitGTK in a worker, sleap-app#677). Drawing the
+// frame into a canvas inside the decoder output callback copies the pixels while
+// they still belong to this frame. See frame-snapshot.ts for what was measured.
+function frameSnapshotStrategy(userAgent, inWorker) {
+  if (!userAgent) return "bitmap";
+  if (/Chrome\\/|Chromium\\//.test(userAgent)) return "flushed-canvas";
+  var webKitGtk =
+    /AppleWebKit\\//.test(userAgent) &&
+    /Linux|X11/.test(userAgent) &&
+    !/Android/.test(userAgent);
+  return webKitGtk && inWorker ? "software-canvas" : "bitmap";
+}
+
+var SNAPSHOT = frameSnapshotStrategy(self.navigator ? self.navigator.userAgent : "", true);
+var SNAPSHOT_VIA_CANVAS = SNAPSHOT !== "bitmap" && typeof OffscreenCanvas !== "undefined";
+var snapCanvas = null;
+var snapCtx = null;
+
+function snapshotViaCanvas(frame) {
+  var w = frame.displayWidth, h = frame.displayHeight;
+  if (!snapCanvas || !snapCtx) {
+    snapCanvas = new OffscreenCanvas(w, h);
+    snapCtx = snapCanvas.getContext(
+      "2d",
+      SNAPSHOT === "software-canvas" ? { willReadFrequently: true } : {}
+    );
+    if (!snapCtx) throw new Error("no 2d context");
+  } else if (snapCanvas.width !== w || snapCanvas.height !== h) {
+    snapCanvas.width = w;
+    snapCanvas.height = h;
+  }
+  snapCtx.drawImage(frame, 0, 0, w, h);
+  // A GPU canvas only records the draw; reading a pixel makes it run now, while
+  // the frame's picture buffer still holds this frame.
+  if (SNAPSHOT === "flushed-canvas") snapCtx.getImageData(0, 0, 1, 1);
+  return snapCanvas.transferToImageBitmap();
+}
+
+// Resolve to an ImageBitmap holding this frame's pixels. The canvas path runs
+// synchronously, before the frame is closed or the decoder outputs the next one.
+function snapshotFrame(frame) {
+  if (SNAPSHOT_VIA_CANVAS) {
+    try {
+      return Promise.resolve(snapshotViaCanvas(frame));
+    } catch (e) {
+      // No usable canvas here: a possibly-late bitmap beats no video at all.
+      SNAPSHOT_VIA_CANVAS = false;
+      snapCanvas = null;
+      snapCtx = null;
+    }
+  }
+  return createImageBitmap(frame);
+}
+
 // --- decode one range (mirrors Mp4BoxVideoBackend.decodeRange) ---
 function handleDecode(msg) {
   var reqId = msg.reqId;
@@ -11789,7 +11908,14 @@ function handleDecode(msg) {
 
     if (decoder) { try { decoder.close(); } catch (e) {} }
 
-    var decodedCount = 0;
+    // A decode is complete when the decoder has flushed AND every snapshot started
+    // in the output callback has settled. It is NOT "one output per fed sample":
+    // a decoder drops frames it cannot decode. Open-GOP HEVC stores a keyframe's
+    // leading pictures after it, and they are dropped whenever decode starts at
+    // that keyframe; waiting for them would hang this request and, through the
+    // queue, every later one.
+    var flushed = false;
+    var snapshotsPending = 0;
     var resolveComplete, rejectComplete;
     var completion = new Promise(function (res, rej) { resolveComplete = res; rejectComplete = rej; });
 
@@ -11804,19 +11930,19 @@ function handleDecode(msg) {
             if (d < best) { best = d; fi = idx; }
           });
         }
-        var done = function () {
-          try { frame.close(); } catch (e) {}
-          decodedCount += 1;
-          if (decodedCount >= toFeed.length) resolveComplete();
-        };
         if (fi !== undefined && fi >= msg.cacheStart && fi <= msg.cacheEnd && !abortedReqs.has(reqId)) {
           var frameIdx = fi;
-          createImageBitmap(frame).then(function (bmp) {
+          var finish = function () {
+            try { frame.close(); } catch (e) {}
+            snapshotsPending -= 1;
+            settle();
+          };
+          snapshotsPending += 1;
+          snapshotFrame(frame).then(function (bmp) {
             self.postMessage({ type: "bitmap", reqId: reqId, frame: frameIdx, bitmap: bmp }, [bmp]);
-            done();
-          }).catch(done);
+          }).then(finish, finish);
         } else {
-          done();
+          try { frame.close(); } catch (e) {}
         }
       },
       error: function (e) {
@@ -11825,6 +11951,10 @@ function handleDecode(msg) {
       },
     });
     decoder.configure(CONFIG);
+
+    function settle() {
+      if (flushed && snapshotsPending === 0) resolveComplete();
+    }
 
     var BATCH = 15;
     var i = 0;
@@ -11861,6 +11991,8 @@ function handleDecode(msg) {
         return;
       }
       return decoder.flush().then(function () {
+        flushed = true;
+        settle();
         return completion;
       }).then(function () {
         self.postMessage({ type: "decodeDone", reqId: reqId, aborted: abortedReqs.has(reqId) });
