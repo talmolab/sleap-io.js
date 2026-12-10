@@ -6141,6 +6141,51 @@ async function getLibAV() {
   }
   return libavPromise;
 }
+var PacketTimestamps = class {
+  nextTag = 0;
+  pending = /* @__PURE__ */ new Map();
+  /** Remember `timestamp` (seconds) and return the tag to send as `pts`. */
+  tag(timestamp) {
+    const tag = this.nextTag;
+    this.nextTag += 1;
+    this.pending.set(tag, timestamp);
+    return tag;
+  }
+  /**
+   * The timestamp (seconds) of the packet a decoded frame came from, given the
+   * `pts` libav reported for it; forgets that packet. A `pts` that matches no
+   * pending packet (libav reports none for the frame) gets the earliest
+   * pending timestamp, since frames come out in presentation order. Returns
+   * `undefined` only when nothing is pending.
+   */
+  take(pts) {
+    if (pts !== void 0 && this.pending.has(pts)) {
+      const timestamp = this.pending.get(pts);
+      this.pending.delete(pts);
+      return timestamp;
+    }
+    let earliestTag;
+    let earliest = Number.POSITIVE_INFINITY;
+    for (const [tag, timestamp] of this.pending) {
+      if (timestamp < earliest) {
+        earliest = timestamp;
+        earliestTag = tag;
+      }
+    }
+    if (earliestTag === void 0) return void 0;
+    this.pending.delete(earliestTag);
+    return earliest;
+  }
+  /** Forget every pending packet (after a flush: none of them will decode). */
+  clear() {
+    this.pending.clear();
+    this.nextTag = 0;
+  }
+  /** How many packets are still waiting for their frame. */
+  get size() {
+    return this.pending.size;
+  }
+};
 var AV_CODEC_ID_H264 = 27;
 var PTS_TB = 1e6;
 var START_CODE = new Uint8Array([0, 0, 0, 1]);
@@ -6153,6 +6198,8 @@ var LibavH264Decoder = class extends CustomVideoDecoder {
   nalLen = 4;
   paramSets = new Uint8Array(0);
   colorSpace;
+  /** Exact timestamps of the packets libav has not produced a frame for yet. */
+  timestamps = new PacketTimestamps();
   static supports(codec, _config) {
     return shouldUseLibavH264(
       codec,
@@ -6175,7 +6222,7 @@ var LibavH264Decoder = class extends CustomVideoDecoder {
   async decode(packet) {
     const isKey = packet.type === "key";
     const annexb = this.avccToAnnexB(toU8(packet.data), isKey);
-    const pts = Math.round(packet.timestamp * PTS_TB);
+    const pts = this.timestamps.tag(packet.timestamp);
     const frames = await this.libav.ff_decode_multi(
       this.c,
       this.pkt,
@@ -6205,6 +6252,7 @@ var LibavH264Decoder = class extends CustomVideoDecoder {
       { fin: true, copyoutFrame: "video_packed" }
     );
     for (const f of frames) this.emit(f);
+    this.timestamps.clear();
   }
   async close() {
     if (this.libav && this.c >= 0) {
@@ -6214,11 +6262,12 @@ var LibavH264Decoder = class extends CustomVideoDecoder {
       }
     }
     this.c = this.pkt = this.frame = -1;
+    this.timestamps.clear();
   }
   emit(f) {
     const width = f.width;
     const height = f.height;
-    const ptsMicros = f.pts ?? 0;
+    const timestamp = this.timestamps.take(f.pts) ?? 0;
     let displayWidth = width;
     let displayHeight = height;
     const sar = f.sample_aspect_ratio;
@@ -6230,12 +6279,14 @@ var LibavH264Decoder = class extends CustomVideoDecoder {
       format: "I420",
       codedWidth: width,
       codedHeight: height,
-      timestamp: ptsMicros,
+      // Truncated like mediabunny's own `microsecondTimestamp`, so its
+      // `toVideoFrame()` can hand this frame out as is.
+      timestamp: Math.trunc(timestamp * PTS_TB),
       displayWidth,
       displayHeight,
       colorSpace: this.colorSpace
     });
-    this.onSample(new VideoSample(vf, { timestamp: ptsMicros / PTS_TB }));
+    this.onSample(new VideoSample(vf, { timestamp }));
   }
   /** Extract the first SPS NAL (Annex-B, without start code) from the avcC. */
   spsNal(d) {

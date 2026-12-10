@@ -991,6 +991,8 @@ declare class LibavH264Decoder extends CustomVideoDecoder {
     private nalLen;
     private paramSets;
     private colorSpace;
+    /** Exact timestamps of the packets libav has not produced a frame for yet. */
+    private timestamps;
     static supports(codec: string, _config: VideoDecoderConfig): boolean;
     init(): Promise<void>;
     decode(packet: EncodedPacket): Promise<void>;
