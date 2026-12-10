@@ -1566,6 +1566,22 @@ as the reason: do a full save (format 3.0, which SLEAP and sleap-io &lt; 0.10
 can't open), clear the hidden point's coordinates, or pass
 <code>slpVersion: "v2"</code>. Labels read with <code>cleanLegacyPoints: false</code> keep the 2.x
 layout and patch in place.</p>
+<p>A file with the <code>/skeletons_json</code> dataset (format 3.0, see the API reference)
+keeps its skeletons there, so an in-place save of changed skeletons carries
+them as <code>buildLabelTableUpdate(labels, { skeletonsJson: buildSkeletonsJson(labels) })</code>.
+<code>onDiskSkeletonsJson(file)</code> reads the dataset's text and byte size into
+<code>OnDiskSidecars</code>, and <code>checkInPlaceWritable</code> refuses changed skeletons the
+update doesn't carry. h5wasm cannot delete a dataset, so the writers overwrite
+its value in place, padded with NUL bytes to the dataset's size: skeletons
+whose JSON is longer than that are refused (the reason says they grew), and
+the caller does a full save. For such a file, pass <code>update.metadataJson</code> built
+with <code>buildMetadataJson(labels, { omitSkeletons: true })</code>, or the full form
+together with <code>skeletonsJson</code> (the writers then drop its <code>skeletons</code> and
+<code>nodes</code> keys, so the skeletons are never stored twice). The full form without
+<code>skeletonsJson</code>, as a caller that doesn't know the dataset passes it, is
+refused before anything is written, since writing it would lose a skeleton
+edit. A file without the dataset keeps its skeletons in the <code>/metadata</code>
+attribute, carried by <code>metadataJson</code> as before.</p>
 <p><strong>If an in-place write throws, the file may be partly written: the caller
 must then do a full save to the same target.</strong> <code>checkInPlaceWritable</code> and the
 checks <code>writeLabelTablesInPlace</code> and the worker's <code>updateLabelsInPlace</code> run

@@ -1235,8 +1235,9 @@ type UnlabeledAs = "error" | "absent";
  *    were since saved to their source in the 2.x layout;
  * 5. format 3.0 when the labels hold what only format 3.0 can store: points
  *    marked as not labelled, occluded estimates (hidden points with
- *    coordinates), metadata on instances, frames or bounding boxes, or unknown
- *    columns kept from a newer file. This warns once (`console.warn`), naming
+ *    coordinates), metadata on instances, frames or bounding boxes, unknown
+ *    columns kept from a newer file, or skeletons too large for the 2.x
+ *    layout's `/metadata` attribute. This warns once (`console.warn`), naming
  *    the content;
  * 6. the 2.x layout otherwise.
  *
@@ -1606,8 +1607,28 @@ declare function saveSlpStructureToBytes(labels: Labels, options?: SlpWriteOptio
  * The caller decides WHEN metadata actually changed and passes this into
  * {@link buildLabelTableUpdate}'s `metadataJson` option; a value-only pose edit
  * leaves it unset so the attribute is untouched.
+ *
+ * By default the JSON holds the skeletons in the legacy `skeletons` and
+ * `nodes` keys, as a 2.x file stores them. With `omitSkeletons: true` it
+ * leaves those keys out, as a file with the `/skeletons_json` dataset (every
+ * format 3.0 file this version writes) stores it; the skeletons are then
+ * {@link buildSkeletonsJson}. For an in-place save of a file with the
+ * dataset, pass the metadata with `omitSkeletons: true`, or pass the full form
+ * together with `skeletonsJson` (the writers then drop the two keys, so the
+ * file never holds two copies of its skeletons); the full form without
+ * `skeletonsJson` is refused, since the skeletons in it would be lost.
  */
-declare function buildMetadataJson(labels: Labels): string;
+declare function buildMetadataJson(labels: Labels, options?: {
+    omitSkeletons?: boolean;
+}): string;
+/**
+ * Build the exact text of the `/skeletons_json` dataset that
+ * {@link writeMetadata} writes for a format 3.0 file: one
+ * `{name, nodes, edges, symmetries}` object per skeleton, in skeleton order,
+ * serialized as Python sleap-io serializes it. The in-place saver passes it
+ * as {@link LabelTableUpdate}'s `skeletonsJson` when the skeletons changed.
+ */
+declare function buildSkeletonsJson(labels: Labels): string;
 /**
  * Serialize `tracks` to the exact per-track JSON strings written into the
  * `tracks_json` dataset. Shared by {@link writeTracks} and the in-place
@@ -1679,6 +1700,16 @@ interface LabelTableUpdate {
     negativeFrames?: LabelTable;
     metadataJson?: string;
     /**
+     * The new text of the `/skeletons_json` dataset (see
+     * {@link buildSkeletonsJson}), set only when the skeletons changed. Written
+     * only into a file that has the dataset, over its value in place (h5wasm
+     * cannot delete a dataset): the dataset keeps its byte size and the text is
+     * padded with NUL bytes, so text longer than the dataset can't be written
+     * (see {@link checkInPlaceWritable}). A file without the dataset keeps its
+     * skeletons in the `/metadata` attribute, which {@link metadataJson} carries.
+     */
+    skeletonsJson?: string;
+    /**
      * The `sourceFormat` of the labels the update was built from (see
      * `Labels.sourceFormat`). A view-only source is refused by every in-place
      * function; labels loaded from a 3.0 file with `format3: "edit"` build a
@@ -1717,7 +1748,9 @@ interface LabelTableUpdate {
  * byte-identical to a full save. `negativeFrames` is always included (possibly
  * with 0 rows) so an in-place save can also empty an existing `negative_frames`
  * table when the user removed all negative frames. Pass `opts.metadataJson`
- * (e.g. from {@link buildMetadataJson}) only when metadata changed.
+ * (e.g. from {@link buildMetadataJson}) only when metadata changed, and
+ * `opts.skeletonsJson` (from {@link buildSkeletonsJson}) only when the
+ * skeletons of a file with the `/skeletons_json` dataset changed.
  *
  * The layout follows `opts.slpVersion` (default `"auto"`, decided without a
  * warning, see {@link resolveSlpVersion}): labels loaded from a format 3.0 file
@@ -1733,6 +1766,7 @@ interface LabelTableUpdate {
  */
 declare function buildLabelTableUpdate(labels: Labels, opts?: {
     metadataJson?: string;
+    skeletonsJson?: string;
     unlabeledAs?: UnlabeledAs;
     slpVersion?: SlpVersion;
 }): LabelTableUpdate;
@@ -1870,6 +1904,20 @@ interface OnDiskSidecars {
     tracksJson: string[] | null;
     suggestionsJson: string[] | null;
     metadataJson: string | null;
+    /**
+     * The text of the `/skeletons_json` dataset, without trailing NUL padding;
+     * `null` (or absent) when the file has no such dataset, which means its
+     * skeletons are in {@link metadataJson}. On the expected side,
+     * {@link buildExpectedSidecars} sets it to {@link buildSkeletonsJson}. See
+     * {@link onDiskSkeletonsJson} to read both fields from an open file.
+     */
+    skeletonsJson?: string | null;
+    /**
+     * On the on-disk side: the byte size of the `/skeletons_json` dataset
+     * (its `S<n>`), the most text an in-place save can write into it. When
+     * absent, the UTF-8 length of {@link skeletonsJson} is used.
+     */
+    skeletonsJsonBytes?: number;
     /** Per-video signatures (see {@link buildVideoSignatures}). */
     videos: string[] | null;
     /**
@@ -1955,6 +2003,16 @@ declare function checkInPlaceWritable(update: LabelTableUpdate, onDisk: OnDiskTa
     onDisk: OnDiskSidecars;
     expected: OnDiskSidecars;
 }): InPlaceWritable;
+/**
+ * Read the `/skeletons_json` sidecar of an open h5wasm file for
+ * {@link OnDiskSidecars}: its text without NUL padding and its stored byte
+ * size, or `{ skeletonsJson: null }` when the file has no such dataset (its
+ * skeletons are then in the `/metadata` attribute).
+ */
+declare function onDiskSkeletonsJson(file: any): {
+    skeletonsJson: string | null;
+    skeletonsJsonBytes?: number;
+};
 /**
  * Patch the label tables of an ALREADY-OPEN, writable h5wasm `File` (opened r+ /
  * mode `"a"`) in place from `update`, then (if `update.metadataJson` is set)
@@ -2575,8 +2633,9 @@ declare class StreamingH5Writer {
      * {@link openWrite}). Each table's `number[][]` rows are pre-flattened to a
      * row-major `Float64Array` here and TRANSFERRED to the Worker (rather than
      * structured-cloning a nested array), which packs them into the on-disk layout
-     * (flat matrix or compound record) and replaces the `/metadata` json attr when
-     * `update.metadataJson` is set. Never touches any `video{i}/video` group.
+     * (flat matrix or compound record), overwrites `/skeletons_json` when
+     * `update.skeletonsJson` is set and the file has it, and replaces the
+     * `/metadata` json attr when `update.metadataJson` is set. Never touches any `video{i}/video` group.
      * If it rejects, the file may be partly written: do a full save to the
      * same target (see `writeLabelTablesInPlace`).
      */
@@ -6174,4 +6233,4 @@ declare function copySourceMark(from: object | null | undefined, to: object | nu
  */
 declare function setSourceAccess(labels: Labels, access: SlpSourceFormat["access"]): number;
 
-export { detectRank4Format as $, SeqHeader as A, SeqIndex as B, type Config as C, type DlcFileSystem as D, BlobByteSource as E, RangeByteSource as F, openByteSource as G, setFileByteSourceFactory as H, type ImageBytesReader as I, hasFileByteSourceFactory as J, createFileByteSource as K, LibavH264Decoder as L, MemoryByteSource as M, type ByteSource as N, type ByteSourceInput as O, type PaletteName as P, type FileByteSourceFactory as Q, type ReadCocoOptions as R, SeqVideoBackend as S, TiffVideoBackend as T, UrlByteSource as U, type VideoOptions as V, type TiffVideoOptions as W, type TiffSource as X, TIFF_LAYOUTS as Y, isTiffLayout as Z, detectRank3Format as _, type RenderOptions as a, findKeyframeBefore as a$, type TiffLayout as a0, type TiffSeriesInfo as a1, TiffFile as a2, isTiffBytes as a3, type TiffPage as a4, type DecodedPage as a5, UnsupportedVideoFormatError as a6, UnsupportedTiffError as a7, TiffFormatError as a8, type UnsupportedTiffFeature as a9, StreamingH5Writer as aA, openStreamingH5 as aB, openH5Worker as aC, isStreamingSupported as aD, isRangeSource as aE, serviceRangeBridge as aF, serviceWriteBridge as aG, serviceTruncateBridge as aH, type StreamingH5Source as aI, type RangeSource as aJ, type RangeSink as aK, readSlpStreaming as aL, StreamingIncompleteError as aM, SlpPointSpanError as aN, type PointSpanMismatch as aO, copySourceMark as aP, sourceMarkOf as aQ, setSourceAccess as aR, type EditListEntry as aS, editListStartTime as aT, countHiddenLeadingSamples as aU, Mp4BoxVideoBackend as aV, type Mp4Sample as aW, type SerializableDecoderConfig as aX, type Mp4ParseResult as aY, type FeedEntry as aZ, type ReadRegion as a_, rawToRgba as aa, pixelMinMax as ab, cropRawFrame as ac, selectRawChannel as ad, type DisplayRange as ae, type RawToRgbaOptions as af, createVideoBackend as ag, IMAGE_EXTENSIONS as ah, TIFF_EXTENSIONS as ai, type VideoBackendType as aj, type VideoSource as ak, type CreateVideoBackendOptions as al, type VideoBackendCacheOptions as am, CropVideoBackend as an, type CropWrapOptions as ao, GrayscaleVideoBackend as ap, type GrayscaleWrapOptions as aq, FrameCacheBudget as ar, FrameCacheShare as as, type FrameCacheBudgetMember as at, parseGdrive as au, urlFromConfirmation as av, checkDownloadHost as aw, openGdrive as ax, DEFAULT_MAX_BYTES as ay, StreamingH5File as az, type RGB as b, EMBED_IMAGE_FORMATS as b$, planDecodeRange as b0, CACHE_WINDOW_BEHIND as b1, viewedFrameCapacity as b2, computeCacheWindow as b3, markViewed as b4, trimViewed as b5, pickEvictionVictim as b6, selectFeedSamples as b7, planReadRegions as b8, readSamplesByDecodeOrder as b9, loadSlp as bA, saveSlp as bB, loadAnalysisH5 as bC, saveAnalysisH5 as bD, saveAnalysisH5ToBytes as bE, loadNwb as bF, loadSlpSet as bG, saveSlpSet as bH, type LoadVideoOptions as bI, loadVideo as bJ, loadLabelImages as bK, setLabelImageFileReader as bL, type PagesAs as bM, type LoadLabelImagesOptions as bN, type LabelImageFileReader as bO, saveSlpToBytes as bP, resolveSlpVersion as bQ, setV3Defaults as bR, getV3Defaults as bS, V3_DEFAULTS_ENV as bT, type SlpVersion as bU, type SlpLayout as bV, ExportCancelled as bW, type EmbedOption as bX, type SlpWriteOptions as bY, type PreviewOption as bZ, checkEmbedImageFormat as b_, nextUncached as ba, shouldDecodeAhead as bb, type ByteSourceDescriptor as bc, type WorkerInMessage as bd, type WorkerOutMessage as be, MP4_DECODE_WORKER_CODE as bf, createDecodeWorker as bg, isWorkerDecodeAvailable as bh, type WorkerLike as bi, type WorkerBackendParams as bj, WorkerMp4BoxBackend as bk, type MediaBunnyOptions as bl, MediaBunnyVideoBackend as bm, type WebDemuxerConfig as bn, configureWebDemuxer as bo, isWebDemuxerConfigured as bp, type AviVideoOptions as bq, AviVideoBackend as br, StreamingHdf5VideoBackend as bs, type ImageFileOrder as bt, selectImageFiles as bu, type ImageVideoOptions as bv, computePrefetchWindow as bw, ImageVideoBackend as bx, type ReadLabelsOptions as by, type WriteLabelsOptions as bz, type RawLabelImage as c, raiseRemote as c$, type EmbedImageFormat as c0, saveSlpStructureToBytes as c1, openSlpWriter as c2, SlpStreamWriter as c3, saveSlpMergedFromStores as c4, saveSlpMergedToSink as c5, type SlpWriteHeader as c6, type AppendStoreOptions as c7, type SlpWriteSink as c8, type MergeStoresOptions as c9, type MarkSavedToSourceOptions as cA, type OnDiskMember as cB, type OnDiskTable as cC, type OnDiskTables as cD, type OnDiskSidecars as cE, type InPlaceWritable as cF, type DatasetMetaLike as cG, isAnalysisH5File as cH, readNwb as cI, isNwbFile as cJ, labelsToCsv as cK, saveLabelsCsv as cL, type CsvExportOptions as cM, URL_SCHEMES as cN, CLOUD_SCHEMES as cO, GDRIVE_HOSTS as cP, SENSITIVE_HEADERS as cQ, SENSITIVE_QUERY_PARAMS as cR, RETRYABLE_STATUSES as cS, isUrl as cT, isGdriveUrl as cU, redactUrl as cV, redactedCauseSummary as cW, RemoteIOError as cX, type ResolvedUrl as cY, resolveUrl as cZ, statusToMessage as c_, buildSerializableEmbedPlan as ca, type EmbeddedVideoAttrs as cb, type SerializableEmbedEntry as cc, type SerializableEncodeEntry as cd, type SerializableEmbedPlan as ce, appendEncodedVideos as cf, type AppendEncodedVideosOptions as cg, type EncodeFramePayload as ch, type EncodedVideoSink as ci, type ExternalFrameReader as cj, buildLabelTableRows as ck, buildLabelTableUpdate as cl, buildMetadataJson as cm, buildTracksJson as cn, buildSuggestionsJson as co, buildVideoSignatures as cp, buildExpectedSidecars as cq, checkInPlaceWritable as cr, markSavedToSource as cs, onDiskTableFromMeta as ct, onDiskColumnTableFromMeta as cu, onDiskTablesFromFile as cv, writeLabelTablesInPlace as cw, type LabelTable as cx, type LabelTableRows as cy, type LabelTableUpdate as cz, configureLibavDecoder as d, resolveColor as d$, identityHeaders as d0, stripCrossOriginHeaders as d1, withRetries as d2, parseRetryAfterMs as d3, fetchRetrying as d4, headOrRangeProbe as d5, type GeoJSONFeature as d6, type GeoJSONFeatureCollection as d7, roisToGeoJSON as d8, roisFromGeoJSON as d9, resolveConfig as dA, setSourceVideo as dB, findProjectCsvs as dC, resolveProjectConfigPath as dD, readDlcDataframe as dE, type ReadDlcOptions as dF, type ReadDlcProjectOptions as dG, type DlcDataframe as dH, toNumpy as dI, fromNumpy as dJ, labelsFromNumpy as dK, decodeYamlSkeleton as dL, encodeYamlSkeleton as dM, readSkeletonJson as dN, writeSkeletonJson as dO, readTrainingConfigSkeletons as dP, readTrainingConfigSkeleton as dQ, isTrainingConfig as dR, type RGBA as dS, type ColorSpec as dT, type ColorScheme as dU, type MarkerShape as dV, type Overlay as dW, type VideoOverlay as dX, NAMED_COLORS as dY, PALETTES as dZ, getPalette as d_, writeGeoJSON as da, readGeoJSON as db, type CocoCategory as dc, type CocoImage as dd, type CocoRle as de, type CocoSegmentation as df, type CocoAnnotation as dg, type CocoJson as dh, isCocoData as di, parseCocoJson as dj, createSkeletonFromCategory as dk, decodeKeypoints as dl, decodeCompressedRleCounts as dm, decodeCocoRle as dn, decodeSegmentation as dp, readCoco as dq, readCocoSet as dr, readDlc as ds, readDlcProject as dt, isDlcData as du, parseDlcCrop as dv, looksLikeDlcConfig as dw, attachConfigSkeleton as dx, videoSetsStemMap as dy, extractFrameIndex as dz, ensureNativeH264Probe as e, rgbToCSS as e0, determineColorScheme as e1, drawCircle as e2, drawSquare as e3, drawDiamond as e4, drawTriangle as e5, drawCross as e6, drawTrails as e7, getMarkerFunction as e8, MARKER_FUNCTIONS as e9, type DrawTrailsOptions as ea, resolveTrailNode as eb, computeTrails as ec, nTrailPaletteColors as ed, collectTracks as ee, type TrailTarget as ef, type Trail as eg, RenderContext as eh, InstanceContext as ei, drawMasks as ej, drawLabelImage as ek, warn as el, isDlcProjectPath as em, readDlcConfig as en, discoverConfig as eo, clampAlpha as ep, pickColor as eq, type LibavDecoderConfig as f, getImageBytesReader as g, resolveVideoSource as h, isLibavDecoderConfigured as i, anchorCandidate as j, derivePrefixSwap as k, applyPrefixSwap as l, resolveFirstExisting as m, nativeH264DecodableSync as n, overrideNativeH264Decodable as o, parsePath as p, formatPath as q, registerLibavH264Decoder as r, setImageBytesReader as s, posixDirname as t, posixBasename as u, videoPathCandidates as v, posixJoin as w, type PosixPath as x, type PrefixSwap as y, type ResolvedVideoSource as z };
+export { detectRank4Format as $, SeqHeader as A, SeqIndex as B, type Config as C, type DlcFileSystem as D, BlobByteSource as E, RangeByteSource as F, openByteSource as G, setFileByteSourceFactory as H, type ImageBytesReader as I, hasFileByteSourceFactory as J, createFileByteSource as K, LibavH264Decoder as L, MemoryByteSource as M, type ByteSource as N, type ByteSourceInput as O, type PaletteName as P, type FileByteSourceFactory as Q, type ReadCocoOptions as R, SeqVideoBackend as S, TiffVideoBackend as T, UrlByteSource as U, type VideoOptions as V, type TiffVideoOptions as W, type TiffSource as X, TIFF_LAYOUTS as Y, isTiffLayout as Z, detectRank3Format as _, type RenderOptions as a, findKeyframeBefore as a$, type TiffLayout as a0, type TiffSeriesInfo as a1, TiffFile as a2, isTiffBytes as a3, type TiffPage as a4, type DecodedPage as a5, UnsupportedVideoFormatError as a6, UnsupportedTiffError as a7, TiffFormatError as a8, type UnsupportedTiffFeature as a9, StreamingH5Writer as aA, openStreamingH5 as aB, openH5Worker as aC, isStreamingSupported as aD, isRangeSource as aE, serviceRangeBridge as aF, serviceWriteBridge as aG, serviceTruncateBridge as aH, type StreamingH5Source as aI, type RangeSource as aJ, type RangeSink as aK, readSlpStreaming as aL, StreamingIncompleteError as aM, SlpPointSpanError as aN, type PointSpanMismatch as aO, copySourceMark as aP, sourceMarkOf as aQ, setSourceAccess as aR, type EditListEntry as aS, editListStartTime as aT, countHiddenLeadingSamples as aU, Mp4BoxVideoBackend as aV, type Mp4Sample as aW, type SerializableDecoderConfig as aX, type Mp4ParseResult as aY, type FeedEntry as aZ, type ReadRegion as a_, rawToRgba as aa, pixelMinMax as ab, cropRawFrame as ac, selectRawChannel as ad, type DisplayRange as ae, type RawToRgbaOptions as af, createVideoBackend as ag, IMAGE_EXTENSIONS as ah, TIFF_EXTENSIONS as ai, type VideoBackendType as aj, type VideoSource as ak, type CreateVideoBackendOptions as al, type VideoBackendCacheOptions as am, CropVideoBackend as an, type CropWrapOptions as ao, GrayscaleVideoBackend as ap, type GrayscaleWrapOptions as aq, FrameCacheBudget as ar, FrameCacheShare as as, type FrameCacheBudgetMember as at, parseGdrive as au, urlFromConfirmation as av, checkDownloadHost as aw, openGdrive as ax, DEFAULT_MAX_BYTES as ay, StreamingH5File as az, type RGB as b, EMBED_IMAGE_FORMATS as b$, planDecodeRange as b0, CACHE_WINDOW_BEHIND as b1, viewedFrameCapacity as b2, computeCacheWindow as b3, markViewed as b4, trimViewed as b5, pickEvictionVictim as b6, selectFeedSamples as b7, planReadRegions as b8, readSamplesByDecodeOrder as b9, loadSlp as bA, saveSlp as bB, loadAnalysisH5 as bC, saveAnalysisH5 as bD, saveAnalysisH5ToBytes as bE, loadNwb as bF, loadSlpSet as bG, saveSlpSet as bH, type LoadVideoOptions as bI, loadVideo as bJ, loadLabelImages as bK, setLabelImageFileReader as bL, type PagesAs as bM, type LoadLabelImagesOptions as bN, type LabelImageFileReader as bO, saveSlpToBytes as bP, resolveSlpVersion as bQ, setV3Defaults as bR, getV3Defaults as bS, V3_DEFAULTS_ENV as bT, type SlpVersion as bU, type SlpLayout as bV, ExportCancelled as bW, type EmbedOption as bX, type SlpWriteOptions as bY, type PreviewOption as bZ, checkEmbedImageFormat as b_, nextUncached as ba, shouldDecodeAhead as bb, type ByteSourceDescriptor as bc, type WorkerInMessage as bd, type WorkerOutMessage as be, MP4_DECODE_WORKER_CODE as bf, createDecodeWorker as bg, isWorkerDecodeAvailable as bh, type WorkerLike as bi, type WorkerBackendParams as bj, WorkerMp4BoxBackend as bk, type MediaBunnyOptions as bl, MediaBunnyVideoBackend as bm, type WebDemuxerConfig as bn, configureWebDemuxer as bo, isWebDemuxerConfigured as bp, type AviVideoOptions as bq, AviVideoBackend as br, StreamingHdf5VideoBackend as bs, type ImageFileOrder as bt, selectImageFiles as bu, type ImageVideoOptions as bv, computePrefetchWindow as bw, ImageVideoBackend as bx, type ReadLabelsOptions as by, type WriteLabelsOptions as bz, type RawLabelImage as c, resolveUrl as c$, type EmbedImageFormat as c0, saveSlpStructureToBytes as c1, openSlpWriter as c2, SlpStreamWriter as c3, saveSlpMergedFromStores as c4, saveSlpMergedToSink as c5, type SlpWriteHeader as c6, type AppendStoreOptions as c7, type SlpWriteSink as c8, type MergeStoresOptions as c9, type LabelTableRows as cA, type LabelTableUpdate as cB, type MarkSavedToSourceOptions as cC, type OnDiskMember as cD, type OnDiskTable as cE, type OnDiskTables as cF, type OnDiskSidecars as cG, type InPlaceWritable as cH, type DatasetMetaLike as cI, isAnalysisH5File as cJ, readNwb as cK, isNwbFile as cL, labelsToCsv as cM, saveLabelsCsv as cN, type CsvExportOptions as cO, URL_SCHEMES as cP, CLOUD_SCHEMES as cQ, GDRIVE_HOSTS as cR, SENSITIVE_HEADERS as cS, SENSITIVE_QUERY_PARAMS as cT, RETRYABLE_STATUSES as cU, isUrl as cV, isGdriveUrl as cW, redactUrl as cX, redactedCauseSummary as cY, RemoteIOError as cZ, type ResolvedUrl as c_, buildSerializableEmbedPlan as ca, type EmbeddedVideoAttrs as cb, type SerializableEmbedEntry as cc, type SerializableEncodeEntry as cd, type SerializableEmbedPlan as ce, appendEncodedVideos as cf, type AppendEncodedVideosOptions as cg, type EncodeFramePayload as ch, type EncodedVideoSink as ci, type ExternalFrameReader as cj, buildLabelTableRows as ck, buildLabelTableUpdate as cl, buildMetadataJson as cm, buildSkeletonsJson as cn, buildTracksJson as co, buildSuggestionsJson as cp, buildVideoSignatures as cq, buildExpectedSidecars as cr, checkInPlaceWritable as cs, markSavedToSource as ct, onDiskTableFromMeta as cu, onDiskColumnTableFromMeta as cv, onDiskTablesFromFile as cw, onDiskSkeletonsJson as cx, writeLabelTablesInPlace as cy, type LabelTable as cz, configureLibavDecoder as d, PALETTES as d$, statusToMessage as d0, raiseRemote as d1, identityHeaders as d2, stripCrossOriginHeaders as d3, withRetries as d4, parseRetryAfterMs as d5, fetchRetrying as d6, headOrRangeProbe as d7, type GeoJSONFeature as d8, type GeoJSONFeatureCollection as d9, videoSetsStemMap as dA, extractFrameIndex as dB, resolveConfig as dC, setSourceVideo as dD, findProjectCsvs as dE, resolveProjectConfigPath as dF, readDlcDataframe as dG, type ReadDlcOptions as dH, type ReadDlcProjectOptions as dI, type DlcDataframe as dJ, toNumpy as dK, fromNumpy as dL, labelsFromNumpy as dM, decodeYamlSkeleton as dN, encodeYamlSkeleton as dO, readSkeletonJson as dP, writeSkeletonJson as dQ, readTrainingConfigSkeletons as dR, readTrainingConfigSkeleton as dS, isTrainingConfig as dT, type RGBA as dU, type ColorSpec as dV, type ColorScheme as dW, type MarkerShape as dX, type Overlay as dY, type VideoOverlay as dZ, NAMED_COLORS as d_, roisToGeoJSON as da, roisFromGeoJSON as db, writeGeoJSON as dc, readGeoJSON as dd, type CocoCategory as de, type CocoImage as df, type CocoRle as dg, type CocoSegmentation as dh, type CocoAnnotation as di, type CocoJson as dj, isCocoData as dk, parseCocoJson as dl, createSkeletonFromCategory as dm, decodeKeypoints as dn, decodeCompressedRleCounts as dp, decodeCocoRle as dq, decodeSegmentation as dr, readCoco as ds, readCocoSet as dt, readDlc as du, readDlcProject as dv, isDlcData as dw, parseDlcCrop as dx, looksLikeDlcConfig as dy, attachConfigSkeleton as dz, ensureNativeH264Probe as e, getPalette as e0, resolveColor as e1, rgbToCSS as e2, determineColorScheme as e3, drawCircle as e4, drawSquare as e5, drawDiamond as e6, drawTriangle as e7, drawCross as e8, drawTrails as e9, getMarkerFunction as ea, MARKER_FUNCTIONS as eb, type DrawTrailsOptions as ec, resolveTrailNode as ed, computeTrails as ee, nTrailPaletteColors as ef, collectTracks as eg, type TrailTarget as eh, type Trail as ei, RenderContext as ej, InstanceContext as ek, drawMasks as el, drawLabelImage as em, warn as en, isDlcProjectPath as eo, readDlcConfig as ep, discoverConfig as eq, clampAlpha as er, pickColor as es, type LibavDecoderConfig as f, getImageBytesReader as g, resolveVideoSource as h, isLibavDecoderConfigured as i, anchorCandidate as j, derivePrefixSwap as k, applyPrefixSwap as l, resolveFirstExisting as m, nativeH264DecodableSync as n, overrideNativeH264Decodable as o, parsePath as p, formatPath as q, registerLibavH264Decoder as r, setImageBytesReader as s, posixDirname as t, posixBasename as u, videoPathCandidates as v, posixJoin as w, type PosixPath as x, type PrefixSwap as y, type ResolvedVideoSource as z };

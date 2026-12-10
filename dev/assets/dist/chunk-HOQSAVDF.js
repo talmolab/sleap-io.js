@@ -23,6 +23,7 @@ import {
   PreviewFrame,
   RangeByteSource,
   RecordingSession,
+  SKELETONS_JSON_DATASET,
   Skeleton,
   SlpFormatError,
   SlpViewOnlyError,
@@ -117,6 +118,8 @@ import {
   rawToRgba,
   readPreviewH5,
   readPreviewStreaming,
+  readSkeletonsDataset,
+  recodeAsciiCharset,
   reconstructColumnarFrameGroups,
   reconstructInstance3D,
   reportTableProblems,
@@ -127,6 +130,7 @@ import {
   roiProblems,
   scoreMapProblems,
   selectRawChannel,
+  serializeSkeletonsJson,
   sessionCarryOwners,
   sessionMetadataFromJson,
   sessionProblems,
@@ -148,7 +152,7 @@ import {
   warnDropped,
   warnDroppedCarry,
   writePreviewH5
-} from "./chunk-AI3CFAJN.js";
+} from "./chunk-PNRJVY7Q.js";
 import {
   openGdrive
 } from "./chunk-RC2FIFDH.js";
@@ -17189,7 +17193,7 @@ function writeOneTableInPlaceWorker(file, diskName, fields, flat, rowCount, colC
 
 // Worker port of writeLabelTablesInPlace (write.ts \u2014 KEEP IN LOCKSTEP): patch the
 // label tables of the open DEST file (openWrite) from the transferred update, then
-// (if metadataJson is set) replace the /metadata json attr. Payload tables carry
+// (if set) overwrite /skeletons_json and replace the /metadata json attr. Payload tables carry
 // pre-flattened Float64Array columns (row-major) to avoid structured-cloning a
 // number[][]. Flushes at the end. Never opens a video group.
 function updateLabelsInPlace(payload) {
@@ -17200,15 +17204,14 @@ function updateLabelsInPlace(payload) {
   if (payload.sourceAccess === 'view') {
     throw new Error('updateLabelsInPlace: these labels were loaded from an SLP format 3.0 file for viewing only (format3: "view") and cannot be saved');
   }
+  // Before anything is written: skeletons that don't fit the dataset, and
+  // skeletons carried only in the metadata of a file that keeps them in it.
+  checkSkeletonsJsonFitsWorker(currentDestFile, payload.skeletonsJson);
+  checkSkeletonsCarriedWorker(currentDestFile, payload);
   if (payload.layout === 'v3') {
     writeLabelColumnsInPlaceWorker(currentDestFile, payload);
-    if (payload.metadataJson !== undefined && payload.metadataJson !== null) {
-      var mg3 = currentDestFile.get('metadata');
-      if (mg3) {
-        try { mg3.delete_attribute('json'); } catch (e) {}
-        setStringAttrWorker(mg3, 'json', payload.metadataJson);
-      }
-    }
+    writeSkeletonsJsonInPlaceWorker(currentDestFile, payload.skeletonsJson);
+    writeMetadataJsonInPlaceWorker(currentDestFile, payload.metadataJson);
     currentDestFile.flush();
     return { success: true };
   }
@@ -17225,15 +17228,88 @@ function updateLabelsInPlace(payload) {
     var flat = tb.flat instanceof Float64Array ? tb.flat : new Float64Array(tb.flat);
     writeOneTableInPlaceWorker(currentDestFile, tb.name, tb.fields, flat, tb.rowCount, tb.colCount, tb.dtype);
   }
-  if (payload.metadataJson !== undefined && payload.metadataJson !== null) {
-    var mg = currentDestFile.get('metadata');
-    if (mg) {
-      try { mg.delete_attribute('json'); } catch (e) {}
-      setStringAttrWorker(mg, 'json', payload.metadataJson);
-    }
-  }
+  writeSkeletonsJsonInPlaceWorker(currentDestFile, payload.skeletonsJson);
+  writeMetadataJsonInPlaceWorker(currentDestFile, payload.metadataJson);
   currentDestFile.flush();
   return { success: true };
+}
+
+// The '/skeletons_json' dataset of an open file, or null (mirrors write.ts's
+// skeletonsDatasetOf - KEEP IN LOCKSTEP).
+function skeletonsDatasetWorker(file) {
+  try {
+    var ds = file.get('skeletons_json');
+    return ds && ds.type !== 'Group' ? ds : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+// Worker port of writeSkeletonsJsonInPlace (write.ts - KEEP IN LOCKSTEP):
+// overwrite the '/skeletons_json' value when the payload carries skeletons and
+// the file has the dataset. h5wasm cannot delete a dataset, so it keeps its
+// S<n> size and the text is NUL-padded; longer text throws (the gate refuses
+// it first).
+function writeSkeletonsJsonInPlaceWorker(file, skeletonsJson) {
+  if (skeletonsJson === undefined || skeletonsJson === null) return;
+  checkSkeletonsJsonFitsWorker(file, skeletonsJson);
+  var ds = skeletonsDatasetWorker(file);
+  if (!ds) return;
+  ds.write_slice([], skeletonsJson);
+}
+
+// Worker port of checkSkeletonsCarried (write.ts - KEEP IN LOCKSTEP): refuse
+// an update whose metadataJson holds skeletons (skeletons/nodes keys) without
+// skeletonsJson, for a file that keeps its skeletons in '/skeletons_json'.
+function checkSkeletonsCarriedWorker(file, payload) {
+  var md = payload.metadataJson;
+  var sk = payload.skeletonsJson;
+  if (md === undefined || md === null) return;
+  if (sk !== undefined && sk !== null) return;
+  if (!skeletonsDatasetWorker(file)) return;
+  var holds = false;
+  try {
+    var parsed = JSON.parse(md);
+    holds = !!parsed && typeof parsed === 'object' && !Array.isArray(parsed) &&
+      ('skeletons' in parsed || 'nodes' in parsed);
+  } catch (e) {}
+  if (holds) {
+    throw new Error("in-place save: this file stores its skeletons in the /skeletons_json dataset, but update.metadataJson holds skeletons (its skeletons/nodes keys) and update.skeletonsJson is not set, so a skeleton edit would be lost; pass skeletonsJson (buildSkeletonsJson(labels)) with the update, or build the metadata with buildMetadataJson(labels, { omitSkeletons: true }) \u2014 nothing was written");
+  }
+}
+
+// Worker port of checkSkeletonsJsonFits (write.ts - KEEP IN LOCKSTEP).
+function checkSkeletonsJsonFitsWorker(file, skeletonsJson) {
+  if (skeletonsJson === undefined || skeletonsJson === null) return;
+  var ds = skeletonsDatasetWorker(file);
+  if (!ds) return;
+  var bytes = new TextEncoder().encode(skeletonsJson).length;
+  var stored = Number((ds.metadata && ds.metadata.size) || 0);
+  if (bytes > stored) {
+    throw new Error('in-place save: the skeletons grew to ' + bytes + ' bytes of JSON, past the ' + stored + ' bytes the /skeletons_json dataset stores; an in-place save cannot enlarge it \u2014 re-save the whole file instead');
+  }
+}
+
+// Worker port of writeMetadataJsonInPlace (write.ts - KEEP IN LOCKSTEP):
+// replace the /metadata json attr when the payload carries it, without the
+// legacy skeletons/nodes keys in a file that has '/skeletons_json'.
+function writeMetadataJsonInPlaceWorker(file, metadataJson) {
+  if (metadataJson === undefined || metadataJson === null) return;
+  if (skeletonsDatasetWorker(file)) {
+    try {
+      var parsed = JSON.parse(metadataJson);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        delete parsed.skeletons;
+        delete parsed.nodes;
+        metadataJson = JSON.stringify(parsed);
+      }
+    } catch (e) {}
+  }
+  var mg = file.get('metadata');
+  if (mg) {
+    try { mg.delete_attribute('json'); } catch (e) {}
+    setStringAttrWorker(mg, 'json', metadataJson);
+  }
 }
 
 function getKeys(path) {
@@ -18154,8 +18230,9 @@ var StreamingH5Writer = class {
    * {@link openWrite}). Each table's `number[][]` rows are pre-flattened to a
    * row-major `Float64Array` here and TRANSFERRED to the Worker (rather than
    * structured-cloning a nested array), which packs them into the on-disk layout
-   * (flat matrix or compound record) and replaces the `/metadata` json attr when
-   * `update.metadataJson` is set. Never touches any `video{i}/video` group.
+   * (flat matrix or compound record), overwrites `/skeletons_json` when
+   * `update.skeletonsJson` is set and the file has it, and replaces the
+   * `/metadata` json attr when `update.metadataJson` is set. Never touches any `video{i}/video` group.
    * If it rejects, the file may be partly written: do a full save to the
    * same target (see `writeLabelTablesInPlace`).
    */
@@ -18322,6 +18399,7 @@ function inPlacePayload(update) {
         metadataStrings,
         metadataPresence,
         metadataJson: update.metadataJson ?? null,
+        skeletonsJson: update.skeletonsJson ?? null,
         sourceAccess: update.sourceFormat?.access ?? null
       },
       transfer
@@ -18336,6 +18414,7 @@ function inPlacePayload(update) {
     payload: {
       tables,
       metadataJson: update.metadataJson ?? null,
+      skeletonsJson: update.skeletonsJson ?? null,
       sourceAccess: update.sourceFormat?.access ?? null
     },
     transfer
@@ -19638,7 +19717,15 @@ async function readFromStreamingFile(file, url, filenameHint, openVideos = false
     metadataAttrs["json"],
     labelsPath
   );
-  const skeletons = parseSkeletons(metadataJson);
+  let skeletons;
+  if (file.keys().includes(SKELETONS_JSON_DATASET)) {
+    const { value, dtype } = await file.getDatasetValue(SKELETONS_JSON_DATASET);
+    skeletons = readSkeletonsDataset(value, labelsPath, formatId, {
+      asciiCharset: typeof dtype === "string" && dtype.startsWith("A")
+    });
+  } else {
+    skeletons = parseSkeletons(metadataJson);
+  }
   if (userInstancesOnly && format3Choice !== "view" && format3Choice !== "ask" && isFormat3(formatId)) {
     throw new Error(
       `readSlpStreaming: '${labelsPath}' is in SLP format 3.0; userInstancesOnly drops its predicted instances and sessions, so it can only be opened with format3: "view" (or without the filter).`
@@ -22080,7 +22167,10 @@ function labelsLayoutFacts(labels) {
     remembered: labels._slpLayout ?? null,
     editChoice: access === "edit",
     keep: access === "keep" || losses.keep || sessionsKeep(labels.sessions),
-    reasons: () => contentReasons(losses, carried)
+    reasons: () => [
+      ...contentReasons(losses, carried),
+      ...skeletonReasons(labels.skeletons)
+    ]
   };
 }
 function carriedNotEdited(carry) {
@@ -22105,7 +22195,10 @@ function storeLayoutFacts(store) {
     remembered: null,
     editChoice: store.sourceFormat?.access === "edit",
     keep: losses.keep,
-    reasons: () => contentReasons(losses, storeCarriedTables(store))
+    reasons: () => [
+      ...contentReasons(losses, storeCarriedTables(store)),
+      ...skeletonReasons(store.skeletons)
+    ]
   };
 }
 function framesLayoutFacts(frames) {
@@ -23612,7 +23705,7 @@ async function openSlpWriter(header, options) {
         remembered: headerLabels?._slpLayout ?? null,
         editChoice: sourceFormat?.access === "edit",
         keep: sourceFormat?.access === "keep" || sessionsKeep(header.sessions ?? []),
-        reasons: () => []
+        reasons: () => skeletonReasons(header.skeletons)
       }
     ],
     options?.slpVersion
@@ -24030,12 +24123,11 @@ async function writeSlp(filename, labels, options) {
   await _writeToFile(filename, bytes);
   commit();
 }
-function buildMetadataJson(labels) {
-  const { skeletons, nodes } = serializeSkeletons(labels.skeletons);
+function buildMetadataJson(labels, options) {
+  const legacy = options?.omitSkeletons ? null : serializeSkeletons(labels.skeletons);
   const metadata = {
     version: "2.0.0",
-    skeletons,
-    nodes,
+    ...legacy ? { skeletons: legacy.skeletons, nodes: legacy.nodes } : {},
     videos: [],
     tracks: [],
     suggestions: [],
@@ -24044,8 +24136,44 @@ function buildMetadataJson(labels) {
   };
   return JSON.stringify(metadata);
 }
+function buildSkeletonsJson(labels) {
+  return serializeSkeletonsJson(labels.skeletons);
+}
+var METADATA_ATTR_SIZE_LIMIT = 64e3;
+var SKELETONS_JSON_FEATURE = "skeletons_json";
+function legacySkeletonsOverflow(skeletons) {
+  const { skeletons: entries, nodes } = serializeSkeletons(skeletons);
+  const bytes = textEncoder.encode(
+    JSON.stringify({ version: "2.0.0", skeletons: entries, nodes })
+  ).length;
+  return bytes > METADATA_ATTR_SIZE_LIMIT ? bytes : null;
+}
+function skeletonReasons(skeletons) {
+  const bytes = legacySkeletonsOverflow(skeletons);
+  return bytes === null ? [] : [
+    `skeletons too large for the /metadata attribute (${bytes} bytes; the limit is ${METADATA_ATTR_SIZE_LIMIT})`
+  ];
+}
+function refuseLegacyOversizedSkeletons(skeletons) {
+  const bytes = legacySkeletonsOverflow(skeletons);
+  if (bytes === null) return;
+  throw new Error(
+    `Cannot save in the SLP 2.x layout: the skeletons take ${bytes} bytes of JSON, more than the 2.x layout's /metadata attribute can hold (${METADATA_ATTR_SIZE_LIMIT} bytes). Save in SLP format 3.0 instead (slpVersion: "v3" or "auto"), which stores them in the /skeletons_json dataset.`
+  );
+}
+function writeSkeletonsJson(file, skeletonsJson) {
+  file.create_dataset({
+    name: SKELETONS_JSON_DATASET,
+    data: skeletonsJson,
+    shape: [],
+    dtype: `S${textEncoder.encode(skeletonsJson).length}`
+  });
+}
 function writeMetadata(file, labels, layout = "v2") {
-  const metadataJson = buildMetadataJson(labels);
+  if (layout !== "v3") refuseLegacyOversizedSkeletons(labels.skeletons);
+  const metadataJson = buildMetadataJson(labels, {
+    omitSkeletons: layout === "v3"
+  });
   const hasRoiInstance = labels.rois.some((roi) => roi.instance !== null);
   const hasIdentities = (labels.identities?.length ?? 0) > 0;
   const hasPredicted = labels.rois.some((r) => r.isPredicted) || labels.masks.some((m) => m.isPredicted) || (labels.labelImages ?? []).some((li) => li.isPredicted);
@@ -24090,6 +24218,15 @@ function writeMetadata(file, labels, layout = "v2") {
     metadataGroup.create_attribute("format_id", formatId);
   }
   setStringAttr(metadataGroup, "json", metadataJson);
+  if (layout === "v3") {
+    metadataGroup.create_attribute(
+      "required_features",
+      [SKELETONS_JSON_FEATURE],
+      [1],
+      `S${SKELETONS_JSON_FEATURE.length}`
+    );
+    writeSkeletonsJson(file, buildSkeletonsJson(labels));
+  }
 }
 function serializeSkeletons(skeletons) {
   const nodes = [];
@@ -25390,6 +25527,9 @@ function buildLabelTableUpdateV3(labels, opts) {
     unknownColumnsAligned: aligned
   };
   if (opts?.metadataJson !== void 0) update.metadataJson = opts.metadataJson;
+  if (opts?.skeletonsJson !== void 0) {
+    update.skeletonsJson = opts.skeletonsJson;
+  }
   if (labels.sourceFormat) update.sourceFormat = labels.sourceFormat;
   return update;
 }
@@ -25434,6 +25574,9 @@ function buildLabelTableUpdate(labels, opts) {
     negativeFrames: { fields: NEGATIVE_FRAMES_FIELDS, rows: r.negativeFrames }
   };
   if (opts?.metadataJson !== void 0) update.metadataJson = opts.metadataJson;
+  if (opts?.skeletonsJson !== void 0) {
+    update.skeletonsJson = opts.skeletonsJson;
+  }
   if (labels.sourceFormat) update.sourceFormat = labels.sourceFormat;
   return update;
 }
@@ -25558,6 +25701,7 @@ function buildExpectedSidecars(labels) {
     tracksJson: buildTracksJson(labels.tracks),
     suggestionsJson: buildSuggestionsJson(labels.suggestions, labels.videos),
     metadataJson: buildMetadataJson(labels),
+    skeletonsJson: buildSkeletonsJson(labels),
     videos: buildVideoSignatures(labels.videos),
     categories: categoryCatalogSignature(labels.categories),
     ...labels._loadedCategories !== void 0 ? { loadedCategories: labels._loadedCategories } : {},
@@ -25774,13 +25918,74 @@ function checkSidecarsUnchanged(update, sidecars) {
       reason: "the video set changed (a video was added, removed, or repointed); an in-place save cannot update videos_json or the embedded video groups (the frames table would point into a stale video list) \u2014 re-save the whole file instead"
     };
   }
-  if (sidecars.onDisk.metadataJson !== sidecars.expected.metadataJson && update.metadataJson === void 0) {
+  const onDiskSkeletons = sidecars.onDisk.skeletonsJson;
+  if (typeof onDiskSkeletons !== "string") {
+    if (sidecars.onDisk.metadataJson !== sidecars.expected.metadataJson && update.metadataJson === void 0) {
+      return {
+        ok: false,
+        reason: "the /metadata json changed (e.g. a skeleton or provenance edit) but update.metadataJson was not set to carry it \u2014 set update.metadataJson, or re-save the whole file instead"
+      };
+    }
+    return { ok: true };
+  }
+  const expectedSkeletons = sidecars.expected.skeletonsJson;
+  if (typeof expectedSkeletons === "string" && expectedSkeletons !== onDiskSkeletons && update.skeletonsJson === void 0) {
     return {
       ok: false,
-      reason: "the /metadata json changed (e.g. a skeleton or provenance edit) but update.metadataJson was not set to carry it \u2014 set update.metadataJson, or re-save the whole file instead"
+      reason: "the skeletons changed but update.skeletonsJson was not set to carry them into /skeletons_json \u2014 set update.skeletonsJson, or re-save the whole file instead"
+    };
+  }
+  if (update.skeletonsJson !== void 0) {
+    const bytes = textEncoder.encode(update.skeletonsJson).length;
+    const stored = sidecars.onDisk.skeletonsJsonBytes ?? textEncoder.encode(onDiskSkeletons).length;
+    if (bytes > stored) {
+      return {
+        ok: false,
+        reason: skeletonsGrewReason(bytes, stored)
+      };
+    }
+  }
+  if (withoutSkeletonKeys(sidecars.onDisk.metadataJson) !== withoutSkeletonKeys(sidecars.expected.metadataJson) && update.metadataJson === void 0) {
+    return {
+      ok: false,
+      reason: "the /metadata json changed (e.g. a provenance edit) but update.metadataJson was not set to carry it \u2014 set update.metadataJson, or re-save the whole file instead"
     };
   }
   return { ok: true };
+}
+function skeletonsGrewReason(bytes, stored) {
+  return `the skeletons grew to ${bytes} bytes of JSON, past the ${stored} bytes the /skeletons_json dataset stores; an in-place save cannot enlarge it \u2014 re-save the whole file instead`;
+}
+function withoutSkeletonKeys(json) {
+  if (json === null) return null;
+  try {
+    const parsed = JSON.parse(json);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      delete parsed.skeletons;
+      delete parsed.nodes;
+      return JSON.stringify(parsed);
+    }
+  } catch {
+  }
+  return json;
+}
+function onDiskSkeletonsJson(file) {
+  const ds = skeletonsDatasetOf(file);
+  if (!ds) return { skeletonsJson: null };
+  const text = datasetValueToString(ds.value) ?? "";
+  return {
+    // As Python writes it, the charset is ASCII, which h5wasm misdecodes.
+    skeletonsJson: ds.metadata?.cset === 0 ? recodeAsciiCharset(text) : text,
+    skeletonsJsonBytes: Number(ds.metadata?.size ?? 0)
+  };
+}
+function skeletonsDatasetOf(file) {
+  try {
+    const ds = file.get(SKELETONS_JSON_DATASET);
+    return ds && ds.type !== "Group" ? ds : null;
+  } catch {
+    return null;
+  }
 }
 function memberColumnTypedArray(member, values) {
   const size = member.size ?? 8;
@@ -25936,8 +26141,11 @@ function writeOneTableInPlace(file, diskName, table, dtype) {
 }
 function writeLabelTablesInPlace(file, update) {
   refuseViewOnly(update);
+  checkSkeletonsJsonFits(file, update.skeletonsJson);
+  checkSkeletonsCarried(file, update);
   if (update.layout === "v3") {
     writeLabelColumnsInPlace(file, update);
+    writeSkeletonsJsonInPlace(file, update.skeletonsJson);
     writeMetadataJsonInPlace(file, update.metadataJson);
     return;
   }
@@ -25955,6 +26163,7 @@ function writeLabelTablesInPlace(file, update) {
   if (update.negativeFrames) {
     writeOneTableInPlace(file, "negative_frames", update.negativeFrames, "<i8");
   }
+  writeSkeletonsJsonInPlace(file, update.skeletonsJson);
   writeMetadataJsonInPlace(file, update.metadataJson);
 }
 function writeLabelColumnsInPlace(file, update) {
@@ -26058,8 +26267,43 @@ function readMetadataKeysInPlace(file, table) {
   }
   return keys;
 }
+function metadataHoldsSkeletons(json) {
+  try {
+    const parsed = JSON.parse(json);
+    return !!parsed && typeof parsed === "object" && !Array.isArray(parsed) && ("skeletons" in parsed || "nodes" in parsed);
+  } catch {
+    return false;
+  }
+}
+function checkSkeletonsCarried(file, update) {
+  if (update.metadataJson !== void 0 && update.skeletonsJson === void 0 && skeletonsDatasetOf(file) && metadataHoldsSkeletons(update.metadataJson)) {
+    throw new Error(
+      "in-place save: this file stores its skeletons in the /skeletons_json dataset, but update.metadataJson holds skeletons (its skeletons/nodes keys) and update.skeletonsJson is not set, so a skeleton edit would be lost; pass skeletonsJson (buildSkeletonsJson(labels)) with the update, or build the metadata with buildMetadataJson(labels, { omitSkeletons: true }) \u2014 nothing was written"
+    );
+  }
+}
+function checkSkeletonsJsonFits(file, skeletonsJson) {
+  if (skeletonsJson === void 0) return;
+  const ds = skeletonsDatasetOf(file);
+  if (!ds) return;
+  const bytes = textEncoder.encode(skeletonsJson).length;
+  const stored = Number(ds.metadata?.size ?? 0);
+  if (bytes > stored) {
+    throw new Error(`in-place save: ${skeletonsGrewReason(bytes, stored)}`);
+  }
+}
+function writeSkeletonsJsonInPlace(file, skeletonsJson) {
+  if (skeletonsJson === void 0) return;
+  checkSkeletonsJsonFits(file, skeletonsJson);
+  const ds = skeletonsDatasetOf(file);
+  if (!ds) return;
+  ds.write_slice([], skeletonsJson);
+}
 function writeMetadataJsonInPlace(file, metadataJson) {
   if (metadataJson !== void 0) {
+    if (skeletonsDatasetOf(file)) {
+      metadataJson = withoutSkeletonKeys(metadataJson) ?? metadataJson;
+    }
     const metadataGroup = file.get("metadata");
     if (metadataGroup) {
       try {
@@ -32656,7 +32900,12 @@ async function readSlp(source, options) {
       metadataAttrs["json"],
       labelsPath
     );
-    const skeletons = parseSkeletons(metadataJson);
+    const skeletons = readFileSkeletons(
+      file,
+      metadataJson,
+      labelsPath,
+      formatId
+    );
     report(1);
     const tracks = readTracks(file.get("tracks_json"));
     const videoCrops = readVideoCrops(file);
@@ -32967,7 +33216,12 @@ async function readSlpLazy(source, options) {
       metadataAttrs["json"],
       labelsPath
     );
-    const skeletons = parseSkeletons(metadataJson);
+    const skeletons = readFileSkeletons(
+      file,
+      metadataJson,
+      labelsPath,
+      formatId
+    );
     report(1);
     const tracks = readTracks(file.get("tracks_json"));
     const videoCrops = readVideoCrops(file);
@@ -33289,6 +33543,16 @@ function readVideoCrops(file) {
     out.set(videoIdx, { crop, fill });
   }
   return out;
+}
+function readFileSkeletons(file, metadataJson, labelsPath, formatId) {
+  const ds = file.get(SKELETONS_JSON_DATASET);
+  if (!ds) return parseSkeletons(metadataJson);
+  return readSkeletonsDataset(
+    ds.value,
+    labelsPath,
+    formatId,
+    { asciiCharset: ds.metadata?.cset === 0 }
+  );
 }
 function readSourceVideoGroupJson(file, groupPath) {
   const grp = file.get(`${groupPath}/source_video`);
@@ -37605,6 +37869,7 @@ export {
   saveSlpToBytes,
   saveSlpStructureToBytes,
   buildMetadataJson,
+  buildSkeletonsJson,
   buildTracksJson,
   buildSuggestionsJson,
   buildVideoSignatures,
@@ -37615,6 +37880,7 @@ export {
   onDiskTablesFromFile,
   buildExpectedSidecars,
   checkInPlaceWritable,
+  onDiskSkeletonsJson,
   writeLabelTablesInPlace,
   buildSerializableEmbedPlan,
   isAnalysisH5File,

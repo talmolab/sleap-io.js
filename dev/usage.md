@@ -885,6 +885,23 @@ can't open), clear the hidden point's coordinates, or pass
 `slpVersion: "v2"`. Labels read with `cleanLegacyPoints: false` keep the 2.x
 layout and patch in place.
 
+A file with the `/skeletons_json` dataset (format 3.0, see the API reference)
+keeps its skeletons there, so an in-place save of changed skeletons carries
+them as `buildLabelTableUpdate(labels, { skeletonsJson: buildSkeletonsJson(labels) })`.
+`onDiskSkeletonsJson(file)` reads the dataset's text and byte size into
+`OnDiskSidecars`, and `checkInPlaceWritable` refuses changed skeletons the
+update doesn't carry. h5wasm cannot delete a dataset, so the writers overwrite
+its value in place, padded with NUL bytes to the dataset's size: skeletons
+whose JSON is longer than that are refused (the reason says they grew), and
+the caller does a full save. For such a file, pass `update.metadataJson` built
+with `buildMetadataJson(labels, { omitSkeletons: true })`, or the full form
+together with `skeletonsJson` (the writers then drop its `skeletons` and
+`nodes` keys, so the skeletons are never stored twice). The full form without
+`skeletonsJson`, as a caller that doesn't know the dataset passes it, is
+refused before anything is written, since writing it would lose a skeleton
+edit. A file without the dataset keeps its skeletons in the `/metadata`
+attribute, carried by `metadataJson` as before.
+
 **If an in-place write throws, the file may be partly written: the caller
 must then do a full save to the same target.** `checkInPlaceWritable` and the
 checks `writeLabelTablesInPlace` and the worker's `updateLabelsInPlace` run

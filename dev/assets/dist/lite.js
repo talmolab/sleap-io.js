@@ -7,6 +7,7 @@ import {
   METADATA_TABLES,
   Node,
   PARTLY_READ_GROUPS,
+  SKELETONS_JSON_DATASET,
   SLP_FORMAT_ID_LIMIT,
   SLP_SUPPORTED_FEATURES,
   Skeleton,
@@ -34,6 +35,7 @@ import {
   parseTracks,
   parseVideosMetadata,
   readPreviewJsfive,
+  readSkeletonsDataset,
   reportTableProblems,
   sessionProblems,
   streamingUnreadMembers,
@@ -44,7 +46,7 @@ import {
   unreadMembers,
   unreadMetadataMembers,
   unreadTableMembers
-} from "./chunk-AI3CFAJN.js";
+} from "./chunk-PNRJVY7Q.js";
 import "./chunk-3UBNQTMV.js";
 
 // src/lite.ts
@@ -342,7 +344,11 @@ async function loadSlpMetadata(source, options) {
     if (!metadataJson) {
       throw new Error("Invalid SLP file: missing metadata.attrs.json");
     }
-    const skeletons = parseSkeletons(metadataJson);
+    const skeletons = file.keys.includes(SKELETONS_JSON_DATASET) ? readSkeletonsDataset(
+      getValue(file.get(SKELETONS_JSON_DATASET)),
+      options?.filename ?? "slp-data.slp",
+      formatId
+    ) : parseSkeletons(metadataJson);
     const tracksDataset = file.get("tracks_json");
     const tracksValue = getValue(tracksDataset);
     const tracks = Array.isArray(tracksValue) ? parseTracks(tracksValue) : [];

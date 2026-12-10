@@ -1671,6 +1671,25 @@ is also exported for standalone use:</p>
 </tr>
 </tbody>
 </table>
+<h5 id="skeletons-skeletons_json">Skeletons (<code>/skeletons_json</code>)<a class="headerlink" href="#skeletons-skeletons_json" title="Permanent link">&para;</a></h5>
+<p>A format 3.0 file written by this version stores its skeletons in a top-level
+<code>/skeletons_json</code> dataset (a scalar fixed-length byte string of UTF-8 JSON)
+instead of the legacy <code>skeletons</code> and <code>nodes</code> keys of the <code>/metadata</code> <code>json</code>
+attribute, which HDF5 caps at 64 KiB. Its <code>/metadata</code> lists <code>skeletons_json</code> in
+<code>required_features</code>, so readers that don't know the dataset refuse the file
+instead of loading it without skeletons. The dataset holds one object per
+skeleton, in skeleton order:</p>
+<div class="highlight"><pre><span></span><code><span class="p">[{</span><span class="nt">"name"</span><span class="p">:</span><span class="s2">"fly"</span><span class="p">,</span><span class="nt">"nodes"</span><span class="p">:[</span><span class="s2">"head"</span><span class="p">,</span><span class="s2">"thorax"</span><span class="p">,</span><span class="s2">"wingL"</span><span class="p">,</span><span class="s2">"wingR"</span><span class="p">],</span><span class="nt">"edges"</span><span class="p">:[[</span><span class="mi">1</span><span class="p">,</span><span class="mi">0</span><span class="p">],[</span><span class="mi">1</span><span class="p">,</span><span class="mi">2</span><span class="p">],[</span><span class="mi">1</span><span class="p">,</span><span class="mi">3</span><span class="p">]],</span><span class="nt">"symmetries"</span><span class="p">:[[</span><span class="mi">2</span><span class="p">,</span><span class="mi">3</span><span class="p">]]}]</span>
+</code></pre></div>
+<p>Edges and symmetries are indices into the skeleton's own <code>nodes</code> (each
+symmetry smaller index first); <code>name</code> is left out for a skeleton without one.
+Every reader reads the dataset when the file has it and the legacy JSON
+otherwise, and ignores NUL bytes after the JSON (an in-place save leaves them,
+see "Saving in place" in the usage guide). The 2.x layout is unchanged; when
+its skeletons don't fit the attribute, <code>slpVersion: "auto"</code> saves format 3.0
+(naming the reason in its warning) and <code>"v2"</code> throws.
+<code>buildSkeletonsJson(labels)</code> returns the dataset's text, and
+<code>buildMetadataJson(labels, { omitSkeletons: true })</code> the attribute's.</p>
 <h5 id="virtual-crops-format-23">Virtual Crops (Format 2.3+)<a class="headerlink" href="#virtual-crops-format-23" title="Permanent link">&para;</a></h5>
 <p>A <a href="../cropping/">virtually-cropped video</a> stores its crop rect in a dedicated
 top-level <code>/video_crops</code> dataset (a single JSON string), written <strong>only when at

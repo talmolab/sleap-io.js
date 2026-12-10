@@ -108,6 +108,7 @@ import {
   buildLabelTableUpdate,
   buildMetadataJson,
   buildSerializableEmbedPlan,
+  buildSkeletonsJson,
   buildSuggestionsJson,
   buildTracksJson,
   buildVideoSignatures,
@@ -196,6 +197,7 @@ import {
   normalizeCentroidSource,
   normalizeLabelIds,
   onDiskColumnTableFromMeta,
+  onDiskSkeletonsJson,
   onDiskTableFromMeta,
   onDiskTablesFromFile,
   openH5File,
@@ -274,7 +276,7 @@ import {
   writeGeoJSON,
   writeLabelTablesInPlace,
   writeSkeletonJson
-} from "./chunk-EMKV6H74.js";
+} from "./chunk-HOQSAVDF.js";
 import {
   BlobByteSource,
   Camera,
@@ -339,7 +341,7 @@ import {
   setFileByteSourceFactory,
   setSourceAccess,
   sourceMarkOf
-} from "./chunk-AI3CFAJN.js";
+} from "./chunk-PNRJVY7Q.js";
 import {
   DEFAULT_MAX_BYTES,
   checkDownloadHost,
@@ -3639,6 +3641,7 @@ export {
   buildLabelTableUpdate,
   buildMetadataJson,
   buildSerializableEmbedPlan,
+  buildSkeletonsJson,
   buildSuggestionsJson,
   buildTracksJson,
   buildVideoSignatures,
@@ -3768,6 +3771,7 @@ export {
   normalizeCoordinates,
   normalizeLabelIds,
   onDiskColumnTableFromMeta,
+  onDiskSkeletonsJson,
   onDiskTableFromMeta,
   onDiskTablesFromFile,
   openByteSource,

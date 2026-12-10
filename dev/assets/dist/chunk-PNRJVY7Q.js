@@ -4531,7 +4531,11 @@ function makeCameraFromDict(data) {
 
 // src/codecs/slp/format-check.ts
 var SLP_FORMAT_ID_LIMIT = 4;
-var SLP_SUPPORTED_FEATURES = /* @__PURE__ */ new Set();
+var SLP_SUPPORTED_FEATURES = /* @__PURE__ */ new Set([
+  // The skeletons are stored in the `/skeletons_json` dataset, not in the
+  // `/metadata` JSON.
+  "skeletons_json"
+]);
 var SlpFormatError = class extends Error {
   labelsPath;
   formatId;
@@ -5689,6 +5693,7 @@ function freezeSummary(summary) {
 }
 var READ_TOP_LEVEL = /* @__PURE__ */ new Set([
   "metadata",
+  "skeletons_json",
   "videos_json",
   "tracks_json",
   "suggestions_json",
@@ -6647,6 +6652,104 @@ function parseSkeletons(metadataJson) {
   }
   return skeletons;
 }
+var SKELETONS_JSON_DATASET = "skeletons_json";
+function serializeSkeletonsJson(skeletons) {
+  const entries = skeletons.map((skeleton) => {
+    const entry = {};
+    if (typeof skeleton.name === "string") entry.name = skeleton.name;
+    entry.nodes = skeleton.nodeNames;
+    entry.edges = skeleton.edgeIndices;
+    entry.symmetries = skeleton.symmetries.map((symmetry) => {
+      const [a, b] = Array.from(symmetry.nodes, (node) => skeleton.index(node));
+      return a < b ? [a, b] : [b, a];
+    });
+    return entry;
+  });
+  return JSON.stringify(entries);
+}
+function parseSkeletonsJson(text) {
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error("it is not valid JSON");
+  }
+  if (!Array.isArray(parsed)) throw new Error("it is not a JSON array");
+  return parsed.map((raw, i) => {
+    const where = `skeleton ${i}`;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new Error(`${where} is not an object`);
+    }
+    const entry = raw;
+    const name = entry.name;
+    if (name !== void 0 && name !== null && typeof name !== "string") {
+      throw new Error(`the name of ${where} is not a string`);
+    }
+    const nodes = entry.nodes;
+    if (!Array.isArray(nodes) || !nodes.every((node) => typeof node === "string")) {
+      throw new Error(`the nodes of ${where} are not a list of names`);
+    }
+    const pairs = (key) => {
+      const list = entry[key] ?? [];
+      const valid = Array.isArray(list) && list.every(
+        (pair) => Array.isArray(pair) && pair.length === 2 && pair.every(
+          (k) => Number.isInteger(k) && k >= 0 && k < nodes.length
+        ) && (key === "edges" || pair[0] !== pair[1])
+      );
+      if (!valid) {
+        throw new Error(
+          `the ${key} of ${where} are not pairs of indices into its nodes`
+        );
+      }
+      return list;
+    };
+    const edges = pairs("edges");
+    const symmetries = pairs("symmetries");
+    return new Skeleton({
+      nodes,
+      edges,
+      symmetries,
+      name: typeof name === "string" ? name : void 0
+    });
+  });
+}
+var asciiDecoderBytes = null;
+function recodeAsciiCharset(text) {
+  if (!/[^\u0000-\u007f]/.test(text)) return text;
+  if (!asciiDecoderBytes) {
+    const decoder = new TextDecoder("ascii");
+    asciiDecoderBytes = /* @__PURE__ */ new Map();
+    for (let b = 0; b < 256; b++) {
+      asciiDecoderBytes.set(decoder.decode(Uint8Array.of(b)), b);
+    }
+  }
+  const bytes = new Uint8Array(text.length);
+  for (let i = 0; i < text.length; i++) {
+    const b = asciiDecoderBytes.get(text[i]);
+    if (b === void 0) return text;
+    bytes[i] = b;
+  }
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return text;
+  }
+}
+function readSkeletonsDataset(value, labelsPath, formatId, options) {
+  const raw = datasetValueToString(value);
+  const decoded = raw !== void 0 && options?.asciiCharset ? recodeAsciiCharset(raw) : raw;
+  const text = decoded?.replace(/[\s\u0000]+$/, "");
+  try {
+    if (!text) throw new Error("it is empty");
+    return parseSkeletonsJson(text);
+  } catch (e) {
+    throw new SlpTableError(
+      labelsPath,
+      `has an unreadable /${SKELETONS_JSON_DATASET} dataset: ${e.message}.`,
+      formatId
+    );
+  }
+}
 function parseTracks(values) {
   const tracks = [];
   for (const entry of values) {
@@ -7169,6 +7272,10 @@ export {
   decodeEntryText,
   sessionsReadError,
   parseSkeletons,
+  SKELETONS_JSON_DATASET,
+  serializeSkeletonsJson,
+  recodeAsciiCharset,
+  readSkeletonsDataset,
   parseTracks,
   resolveVideoFilename,
   parseVideosMetadata,
