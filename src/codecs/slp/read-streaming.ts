@@ -239,14 +239,14 @@ export interface StreamingSlpOptions extends LegacyPointsOptions {
    */
   format3?: Format3Option;
   /**
-   * For a file in SLP format 3.0: throw {@link StreamingIncompleteError},
-   * before reading any table, when it holds content this reader does not read
-   * (ROIs, masks, label images, links and embeddings of detections other than
-   * instances), so the caller can use the in-memory reader instead. `loadSlp`
-   * does that in its default (`"auto"`) mode. Default `false`: such content is
-   * not read, and the file's summary lists it as something an edit drops.
-   * Files before 3.0 are read as always (this reader skips that content in
-   * them too, without a summary).
+   * Throw {@link StreamingIncompleteError}, before reading any table, when the
+   * file holds content this reader does not read (ROIs, masks, label images,
+   * links and embeddings of detections other than instances), so the caller
+   * can use the in-memory reader instead. `loadSlp` does that in its default
+   * (`"auto"`) mode. Applies to files of any format: a 2.x file with masks
+   * would otherwise open without them, and a save would erase them. Default
+   * `false`: such content is not read; a 3.0 file's summary lists it as
+   * something an edit drops, a 2.x file has no summary to say so.
    */
   failIfIncomplete?: boolean;
 }
@@ -753,7 +753,7 @@ export async function readFromStreamingFile(
         'can only be opened with format3: "view" (or without the filter).',
     );
   }
-  if (failIfIncomplete && isFormat3(formatId)) {
+  if (failIfIncomplete) {
     const unread = await unreadByStreaming(file, file.keys());
     if (unread.length > 0) {
       throw new StreamingIncompleteError(labelsPath, unread);

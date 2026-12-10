@@ -800,12 +800,40 @@ describe("loadSlp in a browser does not lose what the streaming reader skips", (
     expect(labels.labeledFrames.flatMap((f) => f.masks)).toEqual([]);
   });
 
-  it("streams a 2.x file as before, without what the streaming reader skips", async () => {
-    // An existing gap: the streaming reader reads no masks in any layout.
+  it("reads a 2.x file with ROIs, masks and label images on the main thread", async () => {
+    // The streaming reader reads no masks in any layout; streaming a 2.x file
+    // dropped them without a word, and a save then erased them.
     const { streamed, labels } = await browserLoad(V2);
+    expect(streamed).toBe(false);
+    const s = describe3(labels);
+    expect(s).toEqual(describe3(await readSlp(slpPath(V2), EDIT)));
+    expect(s.frames.flatMap((f) => f.masks)).toHaveLength(3);
+    expect(labels.labeledFrames.flatMap((f) => f.instances)).toHaveLength(8);
+  });
+
+  it("the streaming reader refuses such a 2.x file when asked", async () => {
+    let error: unknown;
+    try {
+      await standIn(V2)(slpPath(V2), { failIfIncomplete: true });
+    } catch (e) {
+      error = e;
+    }
+    expect(error).toBeInstanceOf(StreamingIncompleteError);
+    expect((error as StreamingIncompleteError).unread).toEqual(
+      expect.arrayContaining(["masks", "rois", "label_images"]),
+    );
+  });
+
+  it("streams a 2.x file the streaming reader reads in full", async () => {
+    const { streamed, labels } = await browserLoad("format3_pose.v2.slp");
+    expect(streamed).toBe(true);
+    expect(labels.labeledFrames).toHaveLength(4);
+  });
+
+  it('stream mode "range" still streams a 2.x file, without what it skips', async () => {
+    const { streamed, labels } = await browserLoad(V2, "range");
     expect(streamed).toBe(true);
     expect(labels.labeledFrames.flatMap((f) => f.masks)).toEqual([]);
-    expect(labels.labeledFrames.flatMap((f) => f.instances)).toHaveLength(8);
   });
 });
 
