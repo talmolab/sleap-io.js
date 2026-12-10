@@ -9,7 +9,7 @@
  * place, NUL-padded, since h5wasm cannot delete a dataset; refused when the
  * new JSON is longer than the dataset).
  */
-import { describe, it, expect, vi } from "./bun-test";
+import { describe, it, expect, setDefaultTimeout, vi } from "./bun-test";
 import { ready, File as H5File } from "h5wasm/node";
 import { mkdtempSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -50,6 +50,10 @@ import {
   UV_SLEAP_IO_PYTHON,
 } from "./sleap-io-requirement.js";
 import { execFileSync } from "node:child_process";
+
+// The live Python checks shell out to `uv run`, which a cold cache or a
+// loaded machine (the parallel suite) makes slower than bun's 5 s default.
+setDefaultTimeout(120_000);
 
 const OPEN = { openVideos: false } as const;
 const KEEP = { openVideos: false, format3: "keep" } as const;
