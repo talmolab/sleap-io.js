@@ -182,9 +182,8 @@ export interface SlpMetadata {
    *
    * `format3` describes `readSlp`, `readSlpLazy` and `loadSlp`. A 3.0 file
    * read with `readSlpStreaming` also drops these on an edit (its own summary
-   * lists them), and `loadSlp` reads such a 3.0 file with the in-memory
-   * reader in its default mode. A file before 3.0 is streamed by `loadSlp` in
-   * a browser, without these.
+   * lists them). `loadSlp` reads a file that holds any of these, of any
+   * format, with the in-memory reader in its default mode.
    */
   streamingUnreadTables: string[];
 }
