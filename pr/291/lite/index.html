@@ -635,10 +635,27 @@
 <li><code>options.filename</code>: Optional filename hint for embedded video paths</li>
 </ul>
 <p><strong>Returns:</strong> <code>Promise&lt;SlpMetadata&gt;</code></p>
+<p>For a file in SLP format 3.0, <code>metadata.format3</code> holds the summary the full
+readers put on <code>SlpFormat3ChoiceError</code> with <code>format3: "ask"</code>, so an
+application can ask the user before a full read.
+<code>metadata.streamingUnreadTables</code> lists what the streaming reader
+(<code>readSlpStreaming</code>) would not read.</p>
 <p><strong>Throws:</strong> <code>SlpFormatError</code> (exported from the lite build too) for a file in a
-format this version cannot read: format 3 or higher, or a <code>required_features</code>
+format this version cannot read: format 4 or higher, or a <code>required_features</code>
 attribute that names an unknown feature. <code>validateSlpBuffer</code> throws it as well.
-See <a href="../usage/#files-in-a-format-this-version-cannot-read">Files in a format this version cannot read</a>.</p>
+See <a href="../usage/#format-30-files-and-formats-this-version-cannot-read">Format 3.0 files, and formats this version cannot read</a>.</p>
+<h3 id="loadslppreviewsource-options"><code>loadSlpPreview(source, options?)</code><a class="headerlink" href="#loadslppreviewsource-options" title="Permanent link">&para;</a></h3>
+<p>Extract embedded JPEG preview frames from an SLP file's optional <code>/preview</code> group without WASM. Returns an empty array if absent.</p>
+<div class="highlight"><pre><span></span><code><span class="k">import</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">loadSlpPreview</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="kr">from</span><span class="w"> </span><span class="s2">"@talmolab/sleap-io.js/lite"</span><span class="p">;</span>
+
+<span class="kd">const</span><span class="w"> </span><span class="nx">previews</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">await</span><span class="w"> </span><span class="nx">loadSlpPreview</span><span class="p">(</span><span class="nx">buffer</span><span class="p">);</span>
+</code></pre></div>
+<p><strong>Parameters:</strong></p>
+<ul>
+<li><code>source</code>: <code>ArrayBuffer</code> or <code>Uint8Array</code> containing the SLP file</li>
+<li><code>options.filename</code>: Optional filename hint</li>
+</ul>
+<p><strong>Returns:</strong> <code>Promise&lt;PreviewMetadata[]&gt;</code></p>
 <h3 id="validateslpbuffersource"><code>validateSlpBuffer(source)</code><a class="headerlink" href="#validateslpbuffersource" title="Permanent link">&para;</a></h3>
 <p>Quick structural validation of an SLP file.</p>
 <div class="highlight"><pre><span></span><code><span class="k">try</span><span class="w"> </span><span class="p">{</span>
@@ -700,8 +717,17 @@ See <a href="../usage/#files-in-a-format-this-version-cannot-read">Files in a fo
 <span class="w">  </span><span class="cm">/** Whether any video has embedded image data */</span>
 <span class="w">  </span><span class="nx">hasEmbeddedImages</span><span class="o">:</span><span class="w"> </span><span class="kt">boolean</span><span class="p">;</span>
 
+<span class="w">  </span><span class="cm">/** Whether the file includes an optional `/preview` group */</span>
+<span class="w">  </span><span class="nx">hasPreview</span><span class="o">:</span><span class="w"> </span><span class="kt">boolean</span><span class="p">;</span>
+
 <span class="w">  </span><span class="cm">/** Raw provenance data (SLEAP version, build info, etc.) */</span>
 <span class="w">  </span><span class="nx">provenance?</span><span class="o">:</span><span class="w"> </span><span class="kt">Record</span><span class="o">&lt;</span><span class="kt">string</span><span class="p">,</span><span class="w"> </span><span class="nx">unknown</span><span class="o">&gt;</span><span class="p">;</span>
+
+<span class="w">  </span><span class="cm">/** Present for format 3.0 files: what the 2.x layout cannot store */</span>
+<span class="w">  </span><span class="nx">format3?</span><span class="o">:</span><span class="w"> </span><span class="kt">Format3Summary</span><span class="p">;</span>
+
+<span class="w">  </span><span class="cm">/** Paths the streaming reader (`readSlpStreaming`) does not read */</span>
+<span class="w">  </span><span class="nx">streamingUnreadTables</span><span class="o">:</span><span class="w"> </span><span class="kt">string</span><span class="p">[];</span>
 <span class="p">}</span>
 </code></pre></div>
 <h3 id="videometadata"><code>VideoMetadata</code><a class="headerlink" href="#videometadata" title="Permanent link">&para;</a></h3>
@@ -756,6 +782,14 @@ See <a href="../usage/#files-in-a-format-this-version-cannot-read">Files in a fo
 <tr>
 <td>Suggestions</td>
 <td>Suggestion frame info</td>
+</tr>
+<tr>
+<td>Previews</td>
+<td>Embedded <code>/preview</code> JPEG thumbnails via <code>loadSlpPreview()</code></td>
+</tr>
+<tr>
+<td>Format 3.0 summary</td>
+<td><code>format3</code> compatibility summary and <code>streamingUnreadTables</code></td>
 </tr>
 </tbody>
 </table>

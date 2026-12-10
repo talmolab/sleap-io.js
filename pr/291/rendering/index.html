@@ -1078,11 +1078,13 @@ segmentation appears behind the skeleton graphics. Set the <code>overlay</code> 
 <code>renderImage</code>/<code>renderVideo</code>, or call the standalone draw functions
 (<code>drawMasks</code>, <code>drawLabelImage</code>, <code>drawBboxes</code>, <code>drawRois</code>) on an <code>ImageData</code>.</p>
 <div class="admonition note">
-<p class="admonition-title">Node-only</p>
-<p>Overlay drawing depends on <code>skia-canvas</code> and is part of the <strong>Node</strong> render
-path only. The browser entry (<code>index.browser.ts</code>) does not export these
-functions. Browser <code>OffscreenCanvas</code> compositing and mask contour tracing
-are tracked as follow-ups (see <a href="https://github.com/talmolab/sleap-io.js/issues/96">issue #96</a>).</p>
+<p class="admonition-title">Browser vs. Node support</p>
+<p>The raster overlay compositors (<code>drawMasks</code>, <code>drawLabelImage</code>) and
+<code>SegmentationMask.contours()</code> are <strong>browser-safe</strong> (pure <code>ImageData</code> /
+data-model helpers exported from <code>index.browser.ts</code>). The vector overlays
+(<code>drawBboxes</code>, <code>drawRois</code>, <code>drawCentroids</code>), <code>applyOverlay</code>, and the full
+<code>renderImage</code>/<code>renderVideo</code> pipeline depend on <code>skia-canvas</code> and are
+Node-only. See <a href="../api/#rendering-masks-in-the-browser">Rendering masks in the browser</a>.</p>
 </div>
 <h3 id="overlay-options">Overlay options<a class="headerlink" href="#overlay-options" title="Permanent link">&para;</a></h3>
 <p>These options on <code>renderImage</code> (and <code>renderVideo</code>) control overlay appearance:</p>
@@ -1487,9 +1489,11 @@ but the trail building blocks are browser-safe and composable:</p>
   - <code>options.overlay</code>: A static <code>Overlay</code>, a <code>LabelImage[]</code> indexed by render position, a <code>Map&lt;number, Overlay&gt;</code> keyed by source <code>frameIdx</code>, or a <code>(frameIdx) =&gt; Overlay | undefined</code> callable. Auto-detected from the source's label images when omitted.</p>
 <p><strong>Returns:</strong> <code>Promise&lt;void&gt;</code></p>
 <h3 id="overlay-drawing-functions">Overlay drawing functions<a class="headerlink" href="#overlay-drawing-functions" title="Permanent link">&para;</a></h3>
-<p>Node-only helpers that draw segmentation annotations onto an <code>ImageData</code>, mutating
+<p>Helpers that draw segmentation annotations onto an <code>ImageData</code>, mutating
 <code>image.data</code> in place and returning the same <code>ImageData</code>. Used internally by
-<code>renderImage</code> and also exported for direct use.</p>
+<code>renderImage</code> and also exported for direct use. <code>drawMasks</code> and <code>drawLabelImage</code>
+are browser-safe (exported from <code>index.browser.ts</code>); <code>drawBboxes</code>, <code>drawRois</code>,
+<code>drawCentroids</code>, and <code>applyOverlay</code> are Node-only (<code>skia-canvas</code>).</p>
 <h4 id="drawmasksimage-masks-opts"><code>drawMasks(image, masks, opts?)</code><a class="headerlink" href="#drawmasksimage-masks-opts" title="Permanent link">&para;</a></h4>
 <p>Blend segmentation masks as colored regions.</p>
 <ul>

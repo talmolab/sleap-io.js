@@ -43,10 +43,33 @@ console.log(metadata.provenance);   // { sleap_version, ... }
 
 **Returns:** `Promise<SlpMetadata>`
 
+For a file in SLP format 3.0, `metadata.format3` holds the summary the full
+readers put on `SlpFormat3ChoiceError` with `format3: "ask"`, so an
+application can ask the user before a full read.
+`metadata.streamingUnreadTables` lists what the streaming reader
+(`readSlpStreaming`) would not read.
+
 **Throws:** `SlpFormatError` (exported from the lite build too) for a file in a
-format this version cannot read: format 3 or higher, or a `required_features`
+format this version cannot read: format 4 or higher, or a `required_features`
 attribute that names an unknown feature. `validateSlpBuffer` throws it as well.
-See [Files in a format this version cannot read](usage.md#files-in-a-format-this-version-cannot-read).
+See [Format 3.0 files, and formats this version cannot read](usage.md#format-30-files-and-formats-this-version-cannot-read).
+
+### `loadSlpPreview(source, options?)`
+
+Extract embedded JPEG preview frames from an SLP file's optional `/preview` group without WASM. Returns an empty array if absent.
+
+```ts
+import { loadSlpPreview } from "@talmolab/sleap-io.js/lite";
+
+const previews = await loadSlpPreview(buffer);
+```
+
+**Parameters:**
+
+- `source`: `ArrayBuffer` or `Uint8Array` containing the SLP file
+- `options.filename`: Optional filename hint
+
+**Returns:** `Promise<PreviewMetadata[]>`
 
 ### `validateSlpBuffer(source)`
 
@@ -122,8 +145,17 @@ interface SlpMetadata {
   /** Whether any video has embedded image data */
   hasEmbeddedImages: boolean;
 
+  /** Whether the file includes an optional `/preview` group */
+  hasPreview: boolean;
+
   /** Raw provenance data (SLEAP version, build info, etc.) */
   provenance?: Record<string, unknown>;
+
+  /** Present for format 3.0 files: what the 2.x layout cannot store */
+  format3?: Format3Summary;
+
+  /** Paths the streaming reader (`readSlpStreaming`) does not read */
+  streamingUnreadTables: string[];
 }
 ```
 
@@ -158,6 +190,8 @@ interface VideoMetadata {
 | Provenance | SLEAP version and build info |
 | Sessions | Multi-camera session metadata |
 | Suggestions | Suggestion frame info |
+| Previews | Embedded `/preview` JPEG thumbnails via `loadSlpPreview()` |
+| Format 3.0 summary | `format3` compatibility summary and `streamingUnreadTables` |
 
 ### ❌ Not Available in Lite Mode
 
