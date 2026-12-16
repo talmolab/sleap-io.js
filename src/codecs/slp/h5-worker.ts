@@ -1259,7 +1259,10 @@ function writeLabelColumnsInPlaceWorker(file, payload) {
   for (var t = 0; t < tables.length; t++) {
     var onDisk = metadataKeysWorker(file, tables[t]).sort().join('|');
     var want = keyLists[tables[t]].slice().sort().join('|');
-    if (onDisk !== want) fail('the metadata keys of ' + tables[t] + ' changed');
+    if (onDisk !== want) {
+      if (tables[t] === 'points' || tables[t] === 'pred_points') fail('per-point metadata (' + tables[t] + '/metadata) is not patched in place');
+      fail('the metadata keys of ' + tables[t] + ' changed');
+    }
   }
   var strings = payload.metadataStrings || [];
   for (var si = 0; si < strings.length; si++) {

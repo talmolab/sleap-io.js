@@ -11,7 +11,11 @@ import type { LabelImage } from "./label-image.js";
 import type { ROI } from "./roi.js";
 import type { Identity } from "./identity.js";
 import type { Embedding } from "./embedding.js";
-import { type MetadataColumns, metadataRecord } from "./record-metadata.js";
+import {
+  type MetadataColumns,
+  metadataRecord,
+  pointMetadataOf,
+} from "./record-metadata.js";
 import type { SlpSourceFormat } from "../codecs/slp/format3.js";
 import { skipsInstanceRow } from "../codecs/slp/columnar.js";
 import type { CarriedColumn, ColumnCarry } from "../codecs/slp/column-carry.js";
@@ -40,6 +44,14 @@ export class LazyDataStore {
    */
   instanceMetadata: MetadataColumns | null;
   frameMetadata: MetadataColumns | null;
+  /**
+   * Per-point metadata columns of a format 3.0 file, by `/points` and
+   * `/pred_points` row. Sliced onto each instance as it materializes, and
+   * written back with the raw point rows by a lazy save. `null` when the
+   * file has none.
+   */
+  pointMetadata: MetadataColumns | null;
+  predPointMetadata: MetadataColumns | null;
   /**
    * The source format of the labels this store was loaded with (see
    * `Labels.sourceFormat`), so writers given the store alone can refuse a
@@ -107,6 +119,8 @@ export class LazyDataStore {
     negativeFrames?: Set<string>;
     instanceMetadata?: MetadataColumns | null;
     frameMetadata?: MetadataColumns | null;
+    pointMetadata?: MetadataColumns | null;
+    predPointMetadata?: MetadataColumns | null;
     sourceFormat?: SlpSourceFormat | null;
     identities?: Identity[];
     instanceIdentityLinks?: Map<number, [number, number | null]>;
@@ -126,6 +140,8 @@ export class LazyDataStore {
     this.negativeFrames = options.negativeFrames ?? new Set();
     this.instanceMetadata = options.instanceMetadata ?? null;
     this.frameMetadata = options.frameMetadata ?? null;
+    this.pointMetadata = options.pointMetadata ?? null;
+    this.predPointMetadata = options.predPointMetadata ?? null;
     this.sourceFormat = options.sourceFormat ?? null;
     this.identities = options.identities;
     this._instanceIdentityLinks = options.instanceIdentityLinks;
@@ -210,6 +226,8 @@ export class LazyDataStore {
       // Read-only after loading, so shared like the identity maps below.
       instanceMetadata: this.instanceMetadata,
       frameMetadata: this.frameMetadata,
+      pointMetadata: this.pointMetadata,
+      predPointMetadata: this.predPointMetadata,
       sourceFormat: this.sourceFormat,
       identities: this.identities,
       instanceIdentityLinks: this._instanceIdentityLinks,
@@ -320,6 +338,11 @@ export class LazyDataStore {
           track,
           trackingScore,
           metadata,
+          pointMetadata: pointMetadataOf(
+            this.pointMetadata,
+            pointStart,
+            pointEnd,
+          ),
         });
         if (this.formatId < 1.1) {
           instance.points.forEach((point) => {
@@ -339,6 +362,11 @@ export class LazyDataStore {
           score,
           trackingScore,
           metadata,
+          pointMetadata: pointMetadataOf(
+            this.predPointMetadata,
+            pointStart,
+            pointEnd,
+          ),
         });
         if (this.formatId < 1.1) {
           instance.points.forEach((point) => {

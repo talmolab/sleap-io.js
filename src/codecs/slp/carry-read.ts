@@ -40,11 +40,16 @@ export const CARRIED_TABLES: readonly string[] = [
   ...FORMAT3_TABLES,
 ];
 
-/** The tables whose records hold a `metadata/` group. */
+/**
+ * The tables whose records hold a `metadata/` group: record metadata of
+ * instances, frames and boxes, and per-point metadata of the point tables.
+ */
 export const METADATA_TABLES: readonly string[] = [
   "instances",
   "frames",
   "bboxes",
+  "points",
+  "pred_points",
 ];
 
 /**

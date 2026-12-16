@@ -77,6 +77,7 @@ import { Skeleton } from "../src/model/skeleton.js";
 import { Video } from "../src/model/video.js";
 import { UserBoundingBox } from "../src/model/bbox.js";
 import { sourceMarkOf } from "../src/model/source-mark.js";
+import type { PointMetadata } from "../src/model/record-metadata.js";
 import { slpPath, streamingFile } from "./slp-format3-files";
 import {
   type SleapIoPython,
@@ -97,6 +98,8 @@ const KEEP = { openVideos: false, format3: "keep" } as const;
  */
 const KEEP_RAW = { ...KEEP, cleanLegacyPoints: false } as const;
 const META = "format3_metadata.slp";
+/** Per-point metadata of every kind, written by Python (sleap-io PR 650). */
+const PTMD = "format3_point_metadata.slp";
 const V2 = "format3_pose.v2.slp";
 
 /** Write `bytes` to a new temp file and return its path. */
@@ -1560,6 +1563,20 @@ def num(v):
     return "nan" if math.isnan(v) else v
 def meta(d):
     return {k: (int(v) if isinstance(v, bool) else v) for k, v in (d or {}).items()}
+# Per-point metadata (sleap-io PR 650), when this sleap-io has it: a float
+# column is tagged "f64" (NaN as "nan"); booleans are ints, as JS writes them.
+HAS_PM = hasattr(sio.Instance, "point_metadata")
+out["has_point_metadata"] = HAS_PM
+def point_meta(inst):
+    pm = getattr(inst, "point_metadata", None) or {}
+    res = {}
+    for k in sorted(pm):
+        arr = pm[k]
+        if arr.dtype.kind == "f":
+            res[k] = ["f64"] + [num(v) for v in arr.tolist()]
+        else:
+            res[k] = [int(v) if isinstance(v, bool) else v for v in arr.tolist()]
+    return res
 frames = []
 for lf in labels.labeled_frames:
     insts = []
@@ -1573,6 +1590,8 @@ for lf in labels.labeled_frames:
             "labeled": [bool(v) for v in p["labeled"]] if "labeled" in p.dtype.names else None,
             "metadata": meta(getattr(inst, "metadata", {})),
         })
+        if point_meta(inst):
+            insts[-1]["point_metadata"] = point_meta(inst)
     frames.append({
         "video": labels.videos.index(lf.video),
         "frame_idx": int(lf.frame_idx),
@@ -1601,8 +1620,30 @@ function readInPython(
   return JSON.parse(out.trim().split("\n").pop()!);
 }
 
-/** The pose content of a Python read, as JS labels give it. */
-function poseFromJs(labels: Labels) {
+/** Per-point metadata as `READ_BACK_PY` gives it (`point_meta`). */
+function pointMetaFromJs(metadata: PointMetadata): Record<string, unknown[]> {
+  return Object.fromEntries(
+    Object.keys(metadata)
+      .sort()
+      .map((key) => {
+        const values = metadata[key];
+        return [
+          key,
+          values instanceof Float64Array
+            ? ["f64", ...Array.from(values, num)]
+            : values.map((v) =>
+                typeof v === "boolean" ? Number(v) : v === undefined ? null : v,
+              ),
+        ];
+      }),
+  );
+}
+
+/**
+ * The pose content of a Python read, as JS labels give it, with per-point
+ * metadata unless the sleap-io read has none (`withPointMetadata: false`).
+ */
+function poseFromJs(labels: Labels, withPointMetadata = true) {
   const meta = (m: Record<string, unknown>) =>
     Object.fromEntries(
       Object.entries(m).map(([k, v]) => [
@@ -1627,6 +1668,9 @@ function poseFromJs(labels: Labels) {
       visible: i.points.map((p) => p.visible),
       labeled: i.points.map((p) => p.labeled !== false),
       metadata: meta(i.metadata),
+      ...(withPointMetadata && Object.keys(i.pointMetadata).length > 0
+        ? { point_metadata: pointMetaFromJs(i.pointMetadata) }
+        : {}),
     })),
   }));
 }
@@ -1641,6 +1685,14 @@ describe("format 3.0 saves read back in Python sleap-io", () => {
       [
         `a lazy save of ${META}`,
         async () => saveSlpToBytes(await readSlpLazy(slpPath(META), KEEP)),
+      ],
+      [
+        `an eager save of ${PTMD}`,
+        async () => saveSlpToBytes(await readSlp(slpPath(PTMD), KEEP)),
+      ],
+      [
+        `a lazy save of ${PTMD}`,
+        async () => saveSlpToBytes(await readSlpLazy(slpPath(PTMD), KEEP)),
       ],
       [
         "a save of labels built in memory",
@@ -1673,11 +1725,20 @@ describe("format 3.0 saves read back in Python sleap-io", () => {
         // Flags are uint8 on disk (h5wasm cannot write HDF5 booleans).
         expect(result.visible_dtype).toBe("uint8");
         const js = await readSlp(file, KEEP);
-        expect(result.frames).toEqual(poseFromJs(js));
-        if (what.includes(META)) {
+        expect(result.frames).toEqual(
+          poseFromJs(js, result.has_point_metadata),
+        );
+        for (const name of [META, PTMD]) {
+          if (!what.includes(name)) continue;
           // As Python reads the fixture it wrote itself.
-          const fixture = readInPython(python, slpPath(META));
+          const fixture = readInPython(python, slpPath(name));
           expect(result.frames).toEqual(fixture.frames);
+        }
+        if (what.includes(PTMD) && result.has_point_metadata) {
+          // Python reads the per-point metadata a JS save wrote.
+          expect(
+            result.frames[0].instances[1].point_metadata.p_visible,
+          ).toEqual(["f64", 0.875, "nan", 0.75]);
         }
       });
     }

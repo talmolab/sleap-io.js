@@ -51,6 +51,7 @@ import {
 } from "./codecs/slp/columnar-tables.js";
 import {
   buildFormat3Summary,
+  METADATA_TABLE_NAMES,
   type Format3Summary,
   PARTLY_READ_GROUPS,
   unreadMembers,
@@ -112,6 +113,7 @@ export type {
   Format3Access,
   Format3Option,
   MetadataKindsByTable,
+  MetadataTableName,
   Format3Summary,
   SlpSourceFormat,
 } from "./codecs/slp/format3.js";
@@ -430,11 +432,9 @@ function format3SummaryJsfive(
     ],
     unlabeledUserPoints: unlabeled("points"),
     unlabeledPredictedPoints: unlabeled("pred_points"),
-    metadataKeys: {
-      instances: keys("instances"),
-      frames: keys("frames"),
-      bboxes: keys("bboxes"),
-    },
+    metadataKeys: Object.fromEntries(
+      METADATA_TABLE_NAMES.map((table) => [table, keys(table)]),
+    ) as Format3Summary["metadataKeys"],
     unknownColumns: [
       ...poseTables.flatMap((table) => unknownColumns(table, datasets(table))),
       ...unknownColumns("bboxes", datasets("bboxes")),

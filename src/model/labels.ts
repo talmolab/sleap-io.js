@@ -4,6 +4,7 @@ import {
   _resolveMergedIsNegative,
 } from "./labeled-frame.js";
 import { Instance, PredictedInstance, Track, clonePoint } from "./instance.js";
+import { copyPointMetadata, remapPointMetadata } from "./record-metadata.js";
 import type {
   Point,
   PointsArray,
@@ -1606,6 +1607,7 @@ export class Labels {
           trackingScore: inst.trackingScore,
           metadata: inst.metadata,
         });
+        np.pointMetadata = copyPointMetadata(inst.pointMetadata);
         copyDetectionLinks(inst, np, identityMap);
         return withSourceMark(inst, np);
       }
@@ -1616,6 +1618,7 @@ export class Labels {
         trackingScore: inst.trackingScore,
         metadata: inst.metadata,
       });
+      ni.pointMetadata = copyPointMetadata(inst.pointMetadata);
       copyDetectionLinks(inst, ni, identityMap);
       // fromPredicted can't be fully remapped (would need global instance identity),
       // so we leave it null on the copy.
@@ -2205,6 +2208,22 @@ export class Labels {
         fromPredicted: instance.fromPredicted,
         metadata: instance.metadata,
       });
+    }
+    // Per-point metadata follows the points: reordered by node name, with no
+    // value for a node the source lacks (Python's `remap_point_metadata`).
+    if (sameOrder) {
+      newInstance.pointMetadata = copyPointMetadata(instance.pointMetadata);
+    } else if (Object.keys(instance.pointMetadata ?? {}).length > 0) {
+      const sourceIndexOf = new Map<string, number>();
+      sourcePoints.forEach((p, i) => {
+        if (p.name !== undefined && !sourceIndexOf.has(p.name)) {
+          sourceIndexOf.set(p.name, i);
+        }
+      });
+      newInstance.pointMetadata = remapPointMetadata(
+        instance.pointMetadata,
+        mappedNames.map((name) => sourceIndexOf.get(name) ?? -1),
+      );
     }
     copyDetectionLinks(instance, newInstance);
     copySourceMark(instance, newInstance);
@@ -3556,6 +3575,7 @@ export class Labels {
           trackingScore: predicted.trackingScore,
           metadata: predicted.metadata,
         });
+        np.pointMetadata = copyPointMetadata(inst.pointMetadata);
         copyDetectionLinks(inst, np);
         return withSourceMark(inst, np);
       }
@@ -3566,6 +3586,7 @@ export class Labels {
         trackingScore: inst.trackingScore,
         metadata: inst.metadata,
       });
+      ni.pointMetadata = copyPointMetadata(inst.pointMetadata);
       copyDetectionLinks(inst, ni);
       return withSourceMark(inst, ni);
     };

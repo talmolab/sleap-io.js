@@ -166,7 +166,13 @@ const POSE_SUMMARY: Format3Summary = {
   unlabeledPoints: 0,
   unlabeledUserPoints: 0,
   unlabeledPredictedPoints: 0,
-  metadataKeys: { instances: [], frames: [], bboxes: [] },
+  metadataKeys: {
+    instances: [],
+    frames: [],
+    bboxes: [],
+    points: [],
+    pred_points: [],
+  },
   unknownColumns: [],
   unreadTables: [],
   lossless: true,
@@ -181,6 +187,8 @@ const META_SUMMARY: Format3Summary = {
     instances: ["annotator", "pass", "quality", "reviewed"],
     frames: ["flagged", "note"],
     bboxes: ["label", "source_id"],
+    points: [],
+    pred_points: [],
   },
   unknownColumns: [
     "bboxes/extra",

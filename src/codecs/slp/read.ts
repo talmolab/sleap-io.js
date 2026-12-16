@@ -53,10 +53,11 @@ import {
   checkMetadataColumns,
   chooseFormat3Access,
   type Format3Option,
-  metadataKindsOf,
   isFormat3,
   metadataColumn,
+  metadataKeysByTable,
   metadataKindFromH5,
+  metadataKindsByTable,
   PARTLY_READ_GROUPS,
   type SlpSourceFormat,
   unreadMembers,
@@ -65,6 +66,7 @@ import {
   type MetadataColumns,
   metadataKeys,
   metadataRecord,
+  pointMetadataOf,
 } from "../../model/record-metadata.js";
 import {
   markFrameSource,
@@ -388,6 +390,8 @@ export async function readSlp(
       formatId,
       instanceMetadata: format3?.instanceMetadata,
       frameMetadata: format3?.frameMetadata,
+      pointMetadata: format3?.pointMetadata,
+      predPointMetadata: format3?.predPointMetadata,
       instanceRows,
     });
     // The frames built from `/frames` rows, before annotation-only frames.
@@ -860,6 +864,8 @@ export async function readSlpLazy(
       negativeFrames,
       instanceMetadata: format3?.instanceMetadata,
       frameMetadata: format3?.frameMetadata,
+      pointMetadata: format3?.pointMetadata,
+      predPointMetadata: format3?.predPointMetadata,
       sourceFormat: format3?.sourceFormat,
     });
 
@@ -3435,6 +3441,9 @@ interface Format3Read {
   instanceMetadata: MetadataColumns | null;
   frameMetadata: MetadataColumns | null;
   bboxMetadata: MetadataColumns | null;
+  /** Per-point metadata of `/points` and `/pred_points`, by point row. */
+  pointMetadata: MetadataColumns | null;
+  predPointMetadata: MetadataColumns | null;
 }
 
 /**
@@ -3498,6 +3507,25 @@ function readFormat3(
         labelsPath,
       )
     : null;
+  const pointMetadata = readMetadataColumns(
+    file,
+    "points",
+    columnLength(pointsData),
+    labelsPath,
+  );
+  const predPointMetadata = readMetadataColumns(
+    file,
+    "pred_points",
+    columnLength(predPointsData),
+    labelsPath,
+  );
+  const metadata = {
+    instances: instanceMetadata,
+    frames: frameMetadata,
+    bboxes: bboxMetadata,
+    points: pointMetadata,
+    pred_points: predPointMetadata,
+  };
   const summary = buildFormat3Summary({
     formatId,
     unreadTables: [
@@ -3513,19 +3541,11 @@ function readFormat3(
           ? unknownTableGroups(table, h5Members(file, table, "Group"))
           : [],
       ),
-      ...uncarriedMembersH5(file, {
-        instances: instanceMetadata,
-        frames: frameMetadata,
-        bboxes: bboxMetadata,
-      }),
+      ...uncarriedMembersH5(file, metadata),
     ],
     unlabeledUserPoints: countUnlabeledPoints(pointsData),
     unlabeledPredictedPoints: countUnlabeledPoints(predPointsData),
-    metadataKeys: {
-      instances: metadataKeys(instanceMetadata),
-      frames: metadataKeys(frameMetadata),
-      bboxes: metadataKeys(bboxMetadata),
-    },
+    metadataKeys: metadataKeysByTable(metadata),
     unknownColumns: [
       ...(["frames", "instances", "points", "pred_points"] as const).flatMap(
         (table) => unknownColumns(table, h5Members(file, table, "Dataset")),
@@ -3539,14 +3559,17 @@ function readFormat3(
     ],
   });
   return {
-    sourceFormat: chooseFormat3Access(labelsPath, summary, tables.choice, {
-      instances: metadataKindsOf(instanceMetadata),
-      frames: metadataKindsOf(frameMetadata),
-      bboxes: metadataKindsOf(bboxMetadata),
-    }),
+    sourceFormat: chooseFormat3Access(
+      labelsPath,
+      summary,
+      tables.choice,
+      metadataKindsByTable(metadata),
+    ),
     instanceMetadata,
     frameMetadata,
     bboxMetadata,
+    pointMetadata,
+    predPointMetadata,
   };
 }
 
@@ -3686,6 +3709,8 @@ function buildLabeledFrames(options: {
   formatId: number;
   instanceMetadata?: MetadataColumns | null;
   frameMetadata?: MetadataColumns | null;
+  pointMetadata?: MetadataColumns | null;
+  predPointMetadata?: MetadataColumns | null;
   /** Filled with each built instance, keyed by its `/instances` row. */
   instanceRows?: Map<number, Instance | PredictedInstance>;
 }): LabeledFrame[] {
@@ -3701,6 +3726,8 @@ function buildLabeledFrames(options: {
     formatId,
     instanceMetadata,
     frameMetadata,
+    pointMetadata,
+    predPointMetadata,
   } = options;
   const frameIds = framesData.frame_id ?? [];
   const videoIdToIndex = buildVideoIdMap(framesData, videos);
@@ -3754,6 +3781,7 @@ function buildLabeledFrames(options: {
           track,
           trackingScore,
           metadata,
+          pointMetadata: pointMetadataOf(pointMetadata, pointStart, pointEnd),
         });
         if (formatId < 1.1) {
           instance.points.forEach((point) => {
@@ -3773,6 +3801,11 @@ function buildLabeledFrames(options: {
           score,
           trackingScore,
           metadata,
+          pointMetadata: pointMetadataOf(
+            predPointMetadata,
+            pointStart,
+            pointEnd,
+          ),
         });
         if (formatId < 1.1) {
           instance.points.forEach((point) => {

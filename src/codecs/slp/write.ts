@@ -63,14 +63,21 @@ import { PredictedInstance3D } from "../../model/instance3d.js";
 import type { LazyDataStore } from "../../model/lazy.js";
 import { buildVideoIdMap } from "../../model/video-id-map.js";
 import {
+  copyPointMetadata,
   type MetadataColumn,
   type MetadataKind,
+  type PointMetadata,
+  type PointMetadataTable,
   type RecordMetadata,
   metadataKeys,
   metadataKeysOf,
   metadataRecord,
+  pointMetadataKeysOf,
+  pointMetadataOf,
 } from "../../model/record-metadata.js";
 import {
+  METADATA_TABLE_NAMES,
+  type MetadataTableName,
   type SlpSourceFormat,
   SlpViewOnlyError,
   metadataKindFromH5,
@@ -87,6 +94,7 @@ import {
   type Column,
   type ColumnType,
   metadataColumnsOf,
+  pointMetadataColumnsOf,
   writeByteBuffer,
   writeColumnTable,
   writeMetadataColumns,
@@ -659,6 +667,18 @@ function framesLegacyLosses(
       ["instances", metadataKeysOf(ownInstances)],
       ["frames", metadataKeysOf(ownFrames)],
       ["bboxes", metadataKeysOf(ownBoxes)],
+      [
+        "points",
+        pointMetadataKeysOf(
+          ownInstances.filter((i) => !(i instanceof PredictedInstance)),
+        ),
+      ],
+      [
+        "pred_points",
+        pointMetadataKeysOf(
+          ownInstances.filter((i) => i instanceof PredictedInstance),
+        ),
+      ],
     ]),
     keep,
     occluded: once(() =>
@@ -738,6 +758,8 @@ function storeLegacyLosses(store: LazyDataStore): LegacyLosses {
     metadataKeys: tablesWithKeys([
       ["instances", edit ? [] : metadataKeys(store.instanceMetadata)],
       ["frames", edit ? [] : metadataKeys(store.frameMetadata)],
+      ["points", edit ? [] : metadataKeys(store.pointMetadata)],
+      ["pred_points", edit ? [] : metadataKeys(store.predPointMetadata)],
       ["bboxes", metadataKeysOf(ownBoxes)],
     ]),
     keep,
@@ -801,8 +823,8 @@ function enforceLegacyLayout(
       .map(([table, keys]) => `${table}: ${keys.join(", ")}`)
       .join("; ");
     console.warn(
-      "Instance, frame and bounding box metadata can't be stored in the SLP " +
-        `2.x layout and was not saved (${named}).`,
+      "Point, instance, frame and bounding box metadata can't be stored in " +
+        `the SLP 2.x layout and was not saved (${named}).`,
     );
   }
   warnOccludedInLegacyLayout(losses.occluded());
@@ -903,7 +925,9 @@ function contentReasons(
     const named = losses.metadataKeys
       .map(([table, keys]) => `${table}: ${keys.join(", ")}`)
       .join("; ");
-    reasons.push(`metadata on instances, frames or bounding boxes (${named})`);
+    reasons.push(
+      `metadata on points, instances, frames or bounding boxes (${named})`,
+    );
   }
   if (carriedTables.length > 0) {
     reasons.push(
@@ -2213,6 +2237,12 @@ const savedToSourceWriters = new WeakSet<object>();
  * file bytes. Ids are rebased per store so multiple stores concatenate into one
  * consistent multi-video file.
  */
+/** Rows of a point table owned by one instance, or a run of rows without metadata. */
+interface PointRowRun {
+  length: number;
+  pointMetadata?: PointMetadata;
+}
+
 export class SlpStreamWriter {
   private file: any;
   private module: any;
@@ -2231,11 +2261,17 @@ export class SlpStreamWriter {
   /** Format 3.0: metadata of frame and instance rows, by output row. */
   private frameMeta = new Map<number, RecordMetadata>();
   private instanceMeta = new Map<number, RecordMetadata>();
-  private metaKinds = {
-    instances: new Map<string, MetadataKind>(),
-    frames: new Map<string, MetadataKind>(),
-    bboxes: new Map<string, MetadataKind>(),
+  /**
+   * Format 3.0: the owners of the point rows written, in row order, with
+   * their per-point metadata (runs of rows without any are merged).
+   */
+  private pointRowOwners: Record<PointMetadataTable, PointRowRun[]> = {
+    points: [],
+    pred_points: [],
   };
+  private metaKinds = Object.fromEntries(
+    METADATA_TABLE_NAMES.map((t) => [t, new Map<string, MetadataKind>()]),
+  ) as Record<MetadataTableName, Map<string, MetadataKind>>;
   /**
    * The header labels, which record layout and source state when the writer
    * was opened with `savedToSource: true` and finishes.
@@ -2342,12 +2378,36 @@ export class SlpStreamWriter {
     return this.layout;
   }
 
+  /**
+   * Format 3.0: record the owner of the next `length` rows of a point table
+   * and its per-point metadata, if any.
+   */
+  private notePointRows(
+    table: PointMetadataTable,
+    length: number,
+    pointMetadata: PointMetadata | null | undefined,
+  ): void {
+    if (length === 0) return;
+    const runs = this.pointRowOwners[table];
+    const hasMetadata = Object.keys(pointMetadata ?? {}).length > 0;
+    const last = runs[runs.length - 1];
+    if (!hasMetadata && last && !last.pointMetadata) {
+      last.length += length;
+      return;
+    }
+    runs.push(
+      hasMetadata
+        ? { length, pointMetadata: copyPointMetadata(pointMetadata) }
+        : { length },
+    );
+  }
+
   /** Format 3.0: remember metadata kinds read from a source. */
   private noteKinds(mark: SlpSourceFormat | null | undefined): void {
     const kinds = mark?.metadataKinds;
     if (!kinds) return;
-    for (const table of ["instances", "frames", "bboxes"] as const) {
-      for (const [key, kind] of Object.entries(kinds[table])) {
+    for (const table of METADATA_TABLE_NAMES) {
+      for (const [key, kind] of Object.entries(kinds[table] ?? {})) {
         if (this.metaKinds[table].get(key) !== "float") {
           this.metaKinds[table].set(key, kind);
         }
@@ -2676,6 +2736,13 @@ export class SlpStreamWriter {
               // point_id range = position in the re-packed pred-point stream.
               instFlat[ii++] = predBase + predWritten;
               instFlat[ii++] = predBase + predWritten + (ptEnd - ptStart);
+              if (extra) {
+                this.notePointRows(
+                  "pred_points",
+                  ptEnd - ptStart,
+                  pointMetadataOf(store.predPointMetadata, ptStart, ptEnd),
+                );
+              }
               for (let p = ptStart; p < ptEnd; p++) {
                 predPtsFlat[ppi++] = numAt(qx, p);
                 predPtsFlat[ppi++] = numAt(qy, p);
@@ -2688,6 +2755,13 @@ export class SlpStreamWriter {
             } else {
               instFlat[ii++] = pointBase + userWritten;
               instFlat[ii++] = pointBase + userWritten + (ptEnd - ptStart);
+              if (extra) {
+                this.notePointRows(
+                  "points",
+                  ptEnd - ptStart,
+                  pointMetadataOf(store.pointMetadata, ptStart, ptEnd),
+                );
+              }
               for (let p = ptStart; p < ptEnd; p++) {
                 userPtsFlat[upi++] = numAt(px, p);
                 userPtsFlat[upi++] = numAt(py, p);
@@ -2817,11 +2891,21 @@ export class SlpStreamWriter {
             ptStart = predPts.length;
             emitInstancePoints(predPts, inst, true);
             ptEnd = predPts.length;
+            if (extra) {
+              this.notePointRows(
+                "pred_points",
+                ptEnd - ptStart,
+                inst.pointMetadata,
+              );
+            }
             if (extra) pushLabeled(extra.predLabeled, inst);
           } else {
             ptStart = userPts.length;
             emitInstancePoints(userPts, inst as Instance, false);
             ptEnd = userPts.length;
+            if (extra) {
+              this.notePointRows("points", ptEnd - ptStart, inst.pointMetadata);
+            }
             if (extra) pushLabeled(extra.userLabeled, inst);
             if (inst.fromPredicted)
               links.push([localInstId, inst.fromPredicted]);
@@ -3146,6 +3230,17 @@ export class SlpStreamWriter {
           this.file,
           table,
           metadataColumnsOf(records, table, (key) => kinds.get(key)),
+        );
+      }
+      // Per-point metadata of the point rows appended, in row order.
+      for (const table of ["points", "pred_points"] as const) {
+        const runs = this.pointRowOwners[table];
+        if (!runs.some((run) => run.pointMetadata)) continue;
+        const kinds = this.metaKinds[table];
+        writeMetadataColumns(
+          this.file,
+          table,
+          pointMetadataColumnsOf(runs, table, (key) => kinds.get(key)),
         );
       }
     }
@@ -5675,7 +5770,7 @@ function buildPoseColumnsV3(labels: Labels): PoseColumnsV3 {
  */
 function metadataKindHint(
   records: Iterable<object>,
-  table: "instances" | "frames" | "bboxes",
+  table: MetadataTableName,
 ): (key: string) => MetadataKind | undefined {
   const kinds = new Map<string, MetadataKind>();
   const seen = new Set<SlpSourceFormat>();
@@ -5683,7 +5778,7 @@ function metadataKindHint(
     const mark = sourceMarkOf(record);
     if (!mark?.metadataKinds || seen.has(mark)) continue;
     seen.add(mark);
-    for (const [key, kind] of Object.entries(mark.metadataKinds[table])) {
+    for (const [key, kind] of Object.entries(mark.metadataKinds[table] ?? {})) {
       if (kinds.get(key) !== "float") kinds.set(key, kind);
     }
   }
@@ -5741,15 +5836,18 @@ function writePoseTablesV3(
   const pose = buildPoseColumnsV3(labels);
   const keys = poseCarryKeys(labels);
   const allInstances = labels.labeledFrames.flatMap((f) => f.instances);
+  const owners = pointTableOwners(labels.labeledFrames);
   writeColumnTable(file, "points", specColumns(V3_POINT_COLUMNS, pose.points), {
     carried: carry.columnsFor("points", keys.points),
   });
+  writePointMetadataColumns(file, "points", owners.points);
   writeColumnTable(
     file,
     "pred_points",
     specColumns(V3_PRED_POINT_COLUMNS, pose.predPoints),
     { carried: carry.columnsFor("pred_points", keys.predPoints) },
   );
+  writePointMetadataColumns(file, "pred_points", owners.pred_points);
   writeColumnTable(
     file,
     "instances",
@@ -5797,6 +5895,47 @@ function checkV3Metadata(
   metadataColumnsOf(
     [...frames.flatMap((f) => f.bboxes), ...extraBoxes],
     "bboxes",
+  );
+  const owners = pointTableOwners(frames);
+  pointMetadataColumnsOf(owners.points, "points");
+  pointMetadataColumnsOf(owners.pred_points, "pred_points");
+}
+
+/**
+ * The instances owning the rows of `/points` and `/pred_points`, in row
+ * order: frame by frame, user instances to `/points` and predicted ones to
+ * `/pred_points` (the order of {@link buildPoseColumnsV3}).
+ */
+function pointTableOwners(
+  frames: Iterable<LabeledFrame>,
+): Record<PointMetadataTable, Array<Instance | PredictedInstance>> {
+  const out: Record<PointMetadataTable, Array<Instance | PredictedInstance>> = {
+    points: [],
+    pred_points: [],
+  };
+  for (const frame of frames) {
+    for (const instance of frame.instances) {
+      out[
+        instance instanceof PredictedInstance ? "pred_points" : "points"
+      ].push(instance);
+    }
+  }
+  return out;
+}
+
+/** Write the per-point metadata of a point table's owners, if any. */
+function writePointMetadataColumns(
+  file: any,
+  table: PointMetadataTable,
+  owners: ReadonlyArray<Instance | PredictedInstance>,
+): void {
+  if (!owners.some((i) => Object.keys(i.pointMetadata ?? {}).length > 0)) {
+    return;
+  }
+  writeMetadataColumns(
+    file,
+    table,
+    pointMetadataColumnsOf(owners, table, metadataKindHint(owners, table)),
   );
 }
 
@@ -5925,6 +6064,7 @@ function writeLazyPoseTablesV3(file: any, store: LazyDataStore): void {
   writeColumnTable(file, "points", pointColumns(store.pointsData, false), {
     carried: unknown.points,
   });
+  writeMetadataColumns(file, "points", store.pointMetadata);
   writeColumnTable(
     file,
     "pred_points",
@@ -5933,6 +6073,7 @@ function writeLazyPoseTablesV3(file: any, store: LazyDataStore): void {
       carried: unknown.pred_points,
     },
   );
+  writeMetadataColumns(file, "pred_points", store.predPointMetadata);
   writeColumnTable(
     file,
     "instances",
@@ -6056,10 +6197,16 @@ export interface LabelTableUpdate {
    * {@link checkInPlaceWritable} when a 2.x file can't take the update.
    */
   layoutReasons?: string[];
-  /** Format 3.0: the record metadata of `/instances` and `/frames`. */
+  /**
+   * Format 3.0: the record metadata of `/instances` and `/frames`, and the
+   * per-point metadata of `/points` and `/pred_points` (which an in-place
+   * save does not patch: labels holding any go to a full save).
+   */
   metadata?: {
     instances: Record<string, MetadataColumn>;
     frames: Record<string, MetadataColumn>;
+    points?: Record<string, MetadataColumn>;
+    pred_points?: Record<string, MetadataColumn>;
   };
   /**
    * Format 3.0: `false` when the labels carry unknown columns of the pose
@@ -6101,6 +6248,7 @@ function buildLabelTableUpdateV3(
   );
   const pose = buildPoseColumnsV3(labels);
   const allInstances = labels.labeledFrames.flatMap((f) => f.instances);
+  const pointOwners = pointTableOwners(labels.labeledFrames);
   // Unknown pose columns stay where they are on disk, so the records must
   // still be the ones they were read with.
   const keys = poseCarryKeys(labels);
@@ -6141,6 +6289,11 @@ function buildLabelTableUpdateV3(
         labels.labeledFrames,
         "frames",
         metadataKindHint(labels.labeledFrames, "frames"),
+      ),
+      points: pointMetadataColumnsOf(pointOwners.points, "points"),
+      pred_points: pointMetadataColumnsOf(
+        pointOwners.pred_points,
+        "pred_points",
       ),
     },
     unknownColumnsAligned: aligned,
@@ -6447,7 +6600,12 @@ export function onDiskTablesFromFile(file: any): OnDiskTables {
           { values: DatasetMetaLike; kindAttr?: unknown; present: boolean }
         >
       | undefined;
-    if (name === "instances" || name === "frames") {
+    if (
+      name === "instances" ||
+      name === "frames" ||
+      name === "points" ||
+      name === "pred_points"
+    ) {
       metadata = {};
       for (const key of readMetadataKeysInPlace(file, name)) {
         {
@@ -6813,6 +6971,22 @@ function checkTablesWritable(
             reason: `the metadata "${name}/${key}" changed kind or which records hold it — re-save the whole file instead`,
           };
         }
+      }
+    }
+    // Per-point metadata is not patched in place: its rows follow the points,
+    // which a value patch may have reordered.
+    for (const [name, od] of [
+      ["points", onDisk.points],
+      ["pred_points", onDisk.predPoints],
+    ] as const) {
+      if (
+        Object.keys(update.metadata?.[name] ?? {}).length > 0 ||
+        Object.keys(od?.metadata ?? {}).length > 0
+      ) {
+        return {
+          ok: false,
+          reason: `per-point metadata ("${name}/metadata") is not patched in place — re-save the whole file instead`,
+        };
       }
     }
     return { ok: true };
@@ -7440,6 +7614,15 @@ function writeLabelColumnsInPlace(file: any, update: LabelTableUpdate): void {
       if (present && column.present) {
         writes.push([present, Array.from(column.present, Number)]);
       }
+    }
+  }
+  // Per-point metadata is not patched: its rows follow the points.
+  for (const name of ["points", "pred_points"] as const) {
+    if (
+      Object.keys(update.metadata?.[name] ?? {}).length > 0 ||
+      readMetadataKeysInPlace(file, name).length > 0
+    ) {
+      fail(`per-point metadata ("${name}/metadata") is not patched in place`);
     }
   }
   for (const [ds, values] of writes) writeColumnInPlace(ds, values);

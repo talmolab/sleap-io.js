@@ -231,10 +231,13 @@ export type {
   Format3Access,
   Format3Option,
   MetadataKindsByTable,
+  MetadataTableName,
   Format3Summary,
   SlpSourceFormat,
 } from "./codecs/slp/format3.js";
 export type {
+  PointMetadata,
+  PointMetadataValues,
   RecordMetadata,
   RecordMetadataValue,
 } from "./model/record-metadata.js";
