@@ -1411,8 +1411,9 @@ declare class SlpStreamWriter {
      */
     private checkAppendLayout;
     /**
-     * Format 3.0: record the owner of the next `length` rows of a point table
-     * and its per-point metadata, if any.
+     * Format 3.0: record the owner of the next `rows` rows of a point table, an
+     * instance with `nPoints` points (`rows` unless the writer padded or
+     * truncated it to its skeleton), and its per-point metadata, if any.
      */
     private notePointRows;
     /** Format 3.0: remember metadata kinds read from a source. */

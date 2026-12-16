@@ -1326,9 +1326,13 @@ user instances share <code>/points/metadata/&lt;key&gt;</code> and predicted ins
 <code>Float64Array</code> and leave out the keys an instance's points don't hold. A
 column must keep one value per point: a save throws a <code>RangeError</code> for one
 that doesn't, and a <code>TypeError</code> for a key that mixes kinds, before anything
-is written. <code>Labels.merge</code> moves the values with the points when it maps them
-to another node order (a node the source lacks gets none); copies and
-extracts copy the columns.</p>
+is written. An instance whose point count differs from its skeleton's node
+count is written with one row per node, padded or cut, and so are its
+columns. Integers are read as JavaScript numbers, so a value beyond 2^53 (in
+point or record metadata) is rounded, and a save writes it rounded.
+<code>Labels.merge</code> moves the values with the points when it maps them to another
+node order (a node the source lacks gets none); copies and extracts copy the
+columns.</p>
 <h4 id="which-layout-a-save-writes">Which layout a save writes<a class="headerlink" href="#which-layout-a-save-writes" title="Permanent link">&para;</a></h4>
 <p>SLEAP and sleap-io &lt; 0.10 cannot open format 3.0 files, so a save writes the
 2.x layout unless something needs format 3.0. The <code>slpVersion</code> option of every

@@ -21196,7 +21196,7 @@ async function membersStreaming(file, path, type) {
   }
   return out;
 }
-async function readMetadataColumnsStreaming(file, table, rows, labelsPath) {
+async function readMetadataColumnsStreaming(file, table, rows, labelsPath, keysOnly = false) {
   const base = `${table}/${METADATA_SUBGROUP}`;
   const columns = {};
   for (const key of await membersStreaming(file, base, "Group")) {
@@ -21207,6 +21207,19 @@ async function readMetadataColumnsStreaming(file, table, rows, labelsPath) {
     const kindAttr = md?.type === 0 ? await file.getAttrs(`${base}/${key}/values`).then((attrs) => attrs.kind ?? null).catch(() => null) : void 0;
     const kind = metadataKindFromH5(md, kindAttr);
     if (kind === null) continue;
+    if (keysOnly) {
+      const lengthOf = (shape) => ({
+        length: shape?.[0] ?? 0
+      });
+      columns[key] = {
+        kind,
+        values: lengthOf(meta.shape),
+        present: datasets.includes("present") ? lengthOf(
+          (await file.getDatasetMeta(`${base}/${key}/present`)).shape
+        ) : null
+      };
+      continue;
+    }
     const values = (await file.getDatasetValue(`${base}/${key}/values`)).value;
     const present = datasets.includes("present") ? (await file.getDatasetValue(`${base}/${key}/present`)).value : null;
     const column = metadataColumn(kind, values, present);
@@ -21259,7 +21272,8 @@ async function readFormat3Streaming(file, labelsPath, formatId, tables) {
     file,
     "pred_points",
     nPredPoints,
-    labelsPath
+    labelsPath,
+    !predPointsData
   ) : null;
   const metadata = {
     instances: instanceMetadata,
@@ -21331,7 +21345,8 @@ async function readFormat3Streaming(file, labelsPath, formatId, tables) {
     frameMetadata,
     bboxMetadata,
     pointMetadata,
-    predPointMetadata
+    // Listed without values when `/pred_points` was not read.
+    predPointMetadata: predPointsData ? predPointMetadata : null
   };
 }
 async function ownerTypesStreaming(file, path, column) {
@@ -21992,7 +22007,8 @@ function pointMetadataColumnsOf(instances, table, kindOf) {
   let n = 0;
   for (const instance of instances) {
     const nPoints = instance.length;
-    n += nPoints;
+    const rows = instance.rows ?? nPoints;
+    n += rows;
     for (const [key, values] of Object.entries(instance.pointMetadata ?? {})) {
       if (values.length !== nPoints) {
         throw new RangeError(
@@ -22021,15 +22037,17 @@ function pointMetadataColumnsOf(instances, table, kindOf) {
     let row = 0;
     for (const instance of instances) {
       const column = instance.pointMetadata?.[key];
+      const rows = instance.rows ?? instance.length;
       if (column) {
-        for (let i = 0; i < column.length; i++) {
+        const end = Math.min(column.length, rows);
+        for (let i = 0; i < end; i++) {
           const v = column[i];
           if (isMissingPointValue(v)) continue;
           values[row + i] = kind === "str" ? String(v) : kind === "bool" ? v ? 1 : 0 : Number(v);
           present[row + i] = 1;
         }
       }
-      row += instance.length;
+      row += rows;
     }
     out[key] = {
       kind,
@@ -23278,20 +23296,26 @@ var SlpStreamWriter = class {
     return this.layout;
   }
   /**
-   * Format 3.0: record the owner of the next `length` rows of a point table
-   * and its per-point metadata, if any.
+   * Format 3.0: record the owner of the next `rows` rows of a point table, an
+   * instance with `nPoints` points (`rows` unless the writer padded or
+   * truncated it to its skeleton), and its per-point metadata, if any.
    */
-  notePointRows(table, length, pointMetadata) {
-    if (length === 0) return;
+  notePointRows(table, rows, pointMetadata, nPoints = rows) {
     const runs = this.pointRowOwners[table];
     const hasMetadata = Object.keys(pointMetadata ?? {}).length > 0;
+    if (!hasMetadata && rows === 0) return;
     const last = runs[runs.length - 1];
     if (!hasMetadata && last && !last.pointMetadata) {
-      last.length += length;
+      last.length += rows;
+      last.rows += rows;
       return;
     }
     runs.push(
-      hasMetadata ? { length, pointMetadata: copyPointMetadata(pointMetadata) } : { length }
+      hasMetadata ? {
+        length: nPoints,
+        rows,
+        pointMetadata: copyPointMetadata(pointMetadata)
+      } : { length: rows, rows }
     );
   }
   /** Format 3.0: remember metadata kinds read from a source. */
@@ -23696,7 +23720,8 @@ var SlpStreamWriter = class {
               this.notePointRows(
                 "pred_points",
                 ptEnd - ptStart,
-                inst.pointMetadata
+                inst.pointMetadata,
+                inst.length
               );
             }
             if (extra) pushLabeled(extra.predLabeled, inst);
@@ -23705,7 +23730,12 @@ var SlpStreamWriter = class {
             emitInstancePoints(userPts, inst, false);
             ptEnd = userPts.length;
             if (extra) {
-              this.notePointRows("points", ptEnd - ptStart, inst.pointMetadata);
+              this.notePointRows(
+                "points",
+                ptEnd - ptStart,
+                inst.pointMetadata,
+                inst.length
+              );
             }
             if (extra) pushLabeled(extra.userLabeled, inst);
             if (inst.fromPredicted)
@@ -25703,8 +25733,15 @@ function checkV3Metadata(frames, extraBoxes = []) {
     "bboxes"
   );
   const owners = pointTableOwners(frames);
-  pointMetadataColumnsOf(owners.points, "points");
-  pointMetadataColumnsOf(owners.pred_points, "pred_points");
+  pointMetadataColumnsOf(pointRowRuns(owners.points), "points");
+  pointMetadataColumnsOf(pointRowRuns(owners.pred_points), "pred_points");
+}
+function pointRowRuns(owners) {
+  return owners.map((instance) => ({
+    length: instance.length,
+    rows: instance.skeleton.nodeNames.length,
+    pointMetadata: instance.pointMetadata
+  }));
 }
 function pointTableOwners(frames) {
   const out = {
@@ -25725,7 +25762,11 @@ function writePointMetadataColumns(file, table, owners) {
   writeMetadataColumns(
     file,
     table,
-    pointMetadataColumnsOf(owners, table, metadataKindHint(owners, table))
+    pointMetadataColumnsOf(
+      pointRowRuns(owners),
+      table,
+      metadataKindHint(owners, table)
+    )
   );
 }
 function lazyStoreWritableAsV3(store) {
@@ -25949,9 +25990,12 @@ function buildLabelTableUpdateV3(labels, opts) {
         "frames",
         metadataKindHint(labels.labeledFrames, "frames")
       ),
-      points: pointMetadataColumnsOf(pointOwners.points, "points"),
+      points: pointMetadataColumnsOf(
+        pointRowRuns(pointOwners.points),
+        "points"
+      ),
       pred_points: pointMetadataColumnsOf(
-        pointOwners.pred_points,
+        pointRowRuns(pointOwners.pred_points),
         "pred_points"
       )
     },
