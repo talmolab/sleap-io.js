@@ -2237,9 +2237,13 @@ const savedToSourceWriters = new WeakSet<object>();
  * file bytes. Ids are rebased per store so multiple stores concatenate into one
  * consistent multi-video file.
  */
-/** Rows of a point table owned by one instance, or a run of rows without metadata. */
+/**
+ * Rows of a point table owned by one instance, or a run of rows without
+ * metadata: `rows` rows written, from an instance with `length` points.
+ */
 interface PointRowRun {
   length: number;
+  rows: number;
   pointMetadata?: PointMetadata;
 }
 
@@ -2379,26 +2383,33 @@ export class SlpStreamWriter {
   }
 
   /**
-   * Format 3.0: record the owner of the next `length` rows of a point table
-   * and its per-point metadata, if any.
+   * Format 3.0: record the owner of the next `rows` rows of a point table, an
+   * instance with `nPoints` points (`rows` unless the writer padded or
+   * truncated it to its skeleton), and its per-point metadata, if any.
    */
   private notePointRows(
     table: PointMetadataTable,
-    length: number,
+    rows: number,
     pointMetadata: PointMetadata | null | undefined,
+    nPoints: number = rows,
   ): void {
-    if (length === 0) return;
     const runs = this.pointRowOwners[table];
     const hasMetadata = Object.keys(pointMetadata ?? {}).length > 0;
+    if (!hasMetadata && rows === 0) return;
     const last = runs[runs.length - 1];
     if (!hasMetadata && last && !last.pointMetadata) {
-      last.length += length;
+      last.length += rows;
+      last.rows += rows;
       return;
     }
     runs.push(
       hasMetadata
-        ? { length, pointMetadata: copyPointMetadata(pointMetadata) }
-        : { length },
+        ? {
+            length: nPoints,
+            rows,
+            pointMetadata: copyPointMetadata(pointMetadata),
+          }
+        : { length: rows, rows },
     );
   }
 
@@ -2896,6 +2907,7 @@ export class SlpStreamWriter {
                 "pred_points",
                 ptEnd - ptStart,
                 inst.pointMetadata,
+                inst.length,
               );
             }
             if (extra) pushLabeled(extra.predLabeled, inst);
@@ -2904,7 +2916,12 @@ export class SlpStreamWriter {
             emitInstancePoints(userPts, inst as Instance, false);
             ptEnd = userPts.length;
             if (extra) {
-              this.notePointRows("points", ptEnd - ptStart, inst.pointMetadata);
+              this.notePointRows(
+                "points",
+                ptEnd - ptStart,
+                inst.pointMetadata,
+                inst.length,
+              );
             }
             if (extra) pushLabeled(extra.userLabeled, inst);
             if (inst.fromPredicted)
@@ -5897,8 +5914,23 @@ function checkV3Metadata(
     "bboxes",
   );
   const owners = pointTableOwners(frames);
-  pointMetadataColumnsOf(owners.points, "points");
-  pointMetadataColumnsOf(owners.pred_points, "pred_points");
+  pointMetadataColumnsOf(pointRowRuns(owners.points), "points");
+  pointMetadataColumnsOf(pointRowRuns(owners.pred_points), "pred_points");
+}
+
+/**
+ * The rows each owner writes to its point table: one per skeleton node, as
+ * the point writers pad or truncate an instance whose point count differs
+ * (see `emitInstancePointsV3`), so its metadata is cut or padded alike.
+ */
+function pointRowRuns(
+  owners: ReadonlyArray<Instance | PredictedInstance>,
+): PointRowRun[] {
+  return owners.map((instance) => ({
+    length: instance.length,
+    rows: instance.skeleton.nodeNames.length,
+    pointMetadata: instance.pointMetadata,
+  }));
 }
 
 /**
@@ -5935,7 +5967,11 @@ function writePointMetadataColumns(
   writeMetadataColumns(
     file,
     table,
-    pointMetadataColumnsOf(owners, table, metadataKindHint(owners, table)),
+    pointMetadataColumnsOf(
+      pointRowRuns(owners),
+      table,
+      metadataKindHint(owners, table),
+    ),
   );
 }
 
@@ -6290,9 +6326,12 @@ function buildLabelTableUpdateV3(
         "frames",
         metadataKindHint(labels.labeledFrames, "frames"),
       ),
-      points: pointMetadataColumnsOf(pointOwners.points, "points"),
+      points: pointMetadataColumnsOf(
+        pointRowRuns(pointOwners.points),
+        "points",
+      ),
       pred_points: pointMetadataColumnsOf(
-        pointOwners.pred_points,
+        pointRowRuns(pointOwners.pred_points),
         "pred_points",
       ),
     },

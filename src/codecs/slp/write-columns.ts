@@ -335,6 +335,11 @@ export function metadataColumnsOf(
  * A column that holds no value at all (for example a `Float64Array` of NaN)
  * counts as missing whatever the key's kind.
  *
+ * An owner writes `rows` rows (default `length`): the point writers write one
+ * row per skeleton node, padding or truncating an instance whose point count
+ * differs. Its columns, one value per point (`length`), are cut or padded to
+ * those rows the same way, so later owners' values stay on their points.
+ *
  * @param instances The instances owning the table's rows, in row order.
  * @param table The table name, for messages.
  * @param kindOf The kind a key was read as, if known (see
@@ -346,6 +351,7 @@ export function pointMetadataColumnsOf(
   instances: ReadonlyArray<{
     pointMetadata?: PointMetadata | null;
     readonly length: number;
+    readonly rows?: number;
   }>,
   table: string,
   kindOf?: (key: string) => MetadataKind | undefined,
@@ -354,7 +360,8 @@ export function pointMetadataColumnsOf(
   let n = 0;
   for (const instance of instances) {
     const nPoints = instance.length;
-    n += nPoints;
+    const rows = instance.rows ?? nPoints;
+    n += rows;
     for (const [key, values] of Object.entries(instance.pointMetadata ?? {})) {
       if (values.length !== nPoints) {
         throw new RangeError(
@@ -388,8 +395,10 @@ export function pointMetadataColumnsOf(
     let row = 0;
     for (const instance of instances) {
       const column = instance.pointMetadata?.[key];
+      const rows = instance.rows ?? instance.length;
       if (column) {
-        for (let i = 0; i < column.length; i++) {
+        const end = Math.min(column.length, rows);
+        for (let i = 0; i < end; i++) {
           const v = column[i];
           if (isMissingPointValue(v)) continue;
           values[row + i] =
@@ -403,7 +412,7 @@ export function pointMetadataColumnsOf(
           present[row + i] = 1;
         }
       }
-      row += instance.length;
+      row += rows;
     }
     out[key] = {
       kind,

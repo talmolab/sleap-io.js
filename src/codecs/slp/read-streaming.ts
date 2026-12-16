@@ -2556,6 +2556,11 @@ async function membersStreaming(
  * `readMetadataColumns` in read.ts: members that are not a group with a 1-D
  * `values` dataset of a supported kind are ignored.
  *
+ * With `keysOnly`, the columns hold the keys and kinds alone: their rows are
+ * checked from the datasets' shapes and no value is fetched, so `values` and
+ * `present` are only good for their `length` (for the summary of a table the
+ * reader skips, never for building records).
+ *
  * @throws {Error} When a key does not have one row per record.
  */
 async function readMetadataColumnsStreaming(
@@ -2563,6 +2568,7 @@ async function readMetadataColumnsStreaming(
   table: string,
   rows: number,
   labelsPath: string,
+  keysOnly = false,
 ): Promise<MetadataColumns | null> {
   const base = `${table}/${METADATA_SUBGROUP}`;
   const columns: MetadataColumns = {};
@@ -2581,6 +2587,21 @@ async function readMetadataColumnsStreaming(
         : undefined;
     const kind = metadataKindFromH5(md, kindAttr);
     if (kind === null) continue;
+    if (keysOnly) {
+      const lengthOf = (shape: number[] | null | undefined) => ({
+        length: shape?.[0] ?? 0,
+      });
+      columns[key] = {
+        kind,
+        values: lengthOf(meta.shape),
+        present: datasets.includes("present")
+          ? lengthOf(
+              (await file.getDatasetMeta(`${base}/${key}/present`)).shape,
+            )
+          : null,
+      };
+      continue;
+    }
     const values = (await file.getDatasetValue(`${base}/${key}/values`)).value;
     const present = datasets.includes("present")
       ? (await file.getDatasetValue(`${base}/${key}/present`)).value
@@ -2677,7 +2698,8 @@ async function readFormat3Streaming(
     labelsPath,
   );
   // Without `/pred_points` read (`userInstancesOnly`), its row count comes
-  // from the dataset's shape, so its keys are still in the summary.
+  // from the dataset's shape, and its keys and kinds are listed for the
+  // summary without fetching their values.
   const nPredPoints = predPointsData
     ? columnLength(predPointsData)
     : root.includes("pred_points") &&
@@ -2690,6 +2712,7 @@ async function readFormat3Streaming(
         "pred_points",
         nPredPoints,
         labelsPath,
+        !predPointsData,
       )
     : null;
   const metadata = {
@@ -2762,7 +2785,8 @@ async function readFormat3Streaming(
     frameMetadata,
     bboxMetadata,
     pointMetadata,
-    predPointMetadata,
+    // Listed without values when `/pred_points` was not read.
+    predPointMetadata: predPointsData ? predPointMetadata : null,
   };
 }
 

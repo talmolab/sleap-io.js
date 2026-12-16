@@ -236,6 +236,60 @@ describe("per-point metadata written by Python sleap-io", () => {
     });
   }
 
+  it("lists the predicted keys without fetching them when the streaming reader reads user instances only", async () => {
+    const { file, close } = await streamingFile(FIXTURE);
+    const fetched: string[] = [];
+    const getDatasetValue = file.getDatasetValue.bind(file);
+    file.getDatasetValue = (p: string, ...rest: unknown[]) => {
+      fetched.push(p);
+      // biome-ignore lint/suspicious/noExplicitAny: forwarding the stand-in
+      return (getDatasetValue as any)(p, ...rest);
+    };
+    try {
+      const labels = await readFromStreamingFile(
+        file,
+        "https://example.com/x.slp",
+        undefined,
+        false,
+        undefined,
+        false,
+        false,
+        false,
+        true,
+        false,
+        "view",
+      );
+      const eager = await readSlp(slpPath(FIXTURE), KEEP);
+      const userOnly = eager.labeledFrames
+        .map((f) =>
+          f.instances
+            .filter((i) => !(i instanceof PredictedInstance))
+            .map((i) => plain(i.pointMetadata)),
+        )
+        .filter((f) => f.length > 0);
+      expect(userOnly.length).toBeGreaterThan(0);
+      expect(pointMetadataOf(labels).filter((f) => f.length > 0)).toEqual(
+        userOnly,
+      );
+      const summary = labels.sourceFormat!.summary;
+      expect(summary.metadataKeys.pred_points).toEqual([
+        "note",
+        "p_visible",
+        "rank",
+      ]);
+      expect(labels.sourceFormat!.metadataKinds?.pred_points).toEqual(
+        eager.sourceFormat!.metadataKinds?.pred_points,
+      );
+      expect(summary.unreadTables).toContain("pred_points/metadata/two_d");
+      expect(
+        fetched.filter((p) => p.startsWith("pred_points/metadata/")),
+      ).toEqual([]);
+      expect(fetched).toContain("points/metadata/tag/values");
+    } finally {
+      close();
+    }
+  });
+
   it("is in the lite reader's summary", async () => {
     const meta = await loadSlpMetadata(
       new Uint8Array(readFileSync(slpPath(FIXTURE))),
@@ -477,6 +531,98 @@ describe("per-point metadata of labels built in memory", () => {
       p: ["f64", 1, 2, 3],
       tag: ["for a", null, "for c"],
     });
+  });
+});
+
+// ---- Instances whose point count differs from their skeleton --------------
+
+/** `n` points named after `skeleton`'s nodes, then `extra-<i>`. */
+function pointsOf(n: number) {
+  return Array.from({ length: n }, (_, i) => ({
+    xy: [i, i] as [number, number],
+    visible: true,
+    complete: false,
+    name: skeleton.nodeNames[i] ?? `extra-${i}`,
+  }));
+}
+
+/** Labels of one user instance per frame, `n` points each, tagged `<n>:<i>`. */
+function uneven(...counts: number[]): Labels {
+  const video = new Video({ filename: "clip.mp4" });
+  return new Labels({
+    videos: [video],
+    skeletons: [skeleton],
+    labeledFrames: counts.map(
+      (n, f) =>
+        new LabeledFrame({
+          video,
+          frameIdx: f,
+          instances: [
+            new Instance({
+              points: pointsOf(n),
+              skeleton,
+              pointMetadata: {
+                tag: Array.from({ length: n }, (_, i) => `${f}:${i}`),
+                p: Float64Array.from({ length: n }, (_, i) => f + i / 10),
+              },
+            }),
+          ],
+        }),
+    ),
+  });
+}
+
+/** What reads back: one row per node, cut or padded with "no value". */
+function expectedUneven(...counts: number[]) {
+  return counts.map((n, f) => [
+    plain({
+      tag: [0, 1, 2].map((i) => (i < n ? `${f}:${i}` : null)),
+      p: Float64Array.from([0, 1, 2], (i) => (i < n ? f + i / 10 : Number.NaN)),
+    }),
+  ]);
+}
+
+describe("per-point metadata of instances whose point count differs from the skeleton", () => {
+  // The point writers write one row per node, padding a short instance and
+  // truncating a long one; the metadata columns follow those rows.
+  for (const [what, counts] of [
+    ["too few points", [2, 3]],
+    ["too many points", [4, 3]],
+    ["counts whose totals cancel out", [4, 2, 3]],
+  ] as Array<[string, number[]]>) {
+    it(`keeps the values on their points with ${what}`, async () => {
+      const bytes = await saveSlpToBytes(uneven(...counts));
+      const back = await readSlp(bytes, {
+        ...KEEP,
+        h5: { filenameHint: "x.slp" },
+      });
+      expect(pointMetadataOf(back)).toEqual(expectedUneven(...counts));
+
+      const labels = uneven(...counts);
+      const writer = await openSlpWriter(labels, { slpVersion: "v3" });
+      writer.appendFrames(labels.labeledFrames.slice(0, 1));
+      writer.appendFrames(labels.labeledFrames.slice(1));
+      const streamed = await readSlp(writer.close(), {
+        ...KEEP,
+        h5: { filenameHint: "x.slp" },
+      });
+      expect(pointMetadataOf(streamed)).toEqual(expectedUneven(...counts));
+    });
+  }
+
+  it("refuses a column without one value per point before the stream writer writes the batch", async () => {
+    const labels = uneven(2, 3);
+    labels.labeledFrames[1].instances[0].pointMetadata.tag = ["x"];
+    const writer = await openSlpWriter(labels, { slpVersion: "v3" });
+    writer.appendFrames(labels.labeledFrames.slice(0, 1));
+    expect(() => writer.appendFrames(labels.labeledFrames.slice(1))).toThrow(
+      RangeError,
+    );
+    const back = await readSlp(writer.close(), {
+      ...KEEP,
+      h5: { filenameHint: "x.slp" },
+    });
+    expect(pointMetadataOf(back)).toEqual(expectedUneven(2));
   });
 });
 

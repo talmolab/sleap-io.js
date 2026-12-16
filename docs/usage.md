@@ -640,9 +640,13 @@ user instances share `/points/metadata/<key>` and predicted instances
 `Float64Array` and leave out the keys an instance's points don't hold. A
 column must keep one value per point: a save throws a `RangeError` for one
 that doesn't, and a `TypeError` for a key that mixes kinds, before anything
-is written. `Labels.merge` moves the values with the points when it maps them
-to another node order (a node the source lacks gets none); copies and
-extracts copy the columns.
+is written. An instance whose point count differs from its skeleton's node
+count is written with one row per node, padded or cut, and so are its
+columns. Integers are read as JavaScript numbers, so a value beyond 2^53 (in
+point or record metadata) is rounded, and a save writes it rounded.
+`Labels.merge` moves the values with the points when it maps them to another
+node order (a node the source lacks gets none); copies and extracts copy the
+columns.
 
 #### Which layout a save writes
 
