@@ -584,15 +584,15 @@ reads, of these tables, the links of instances and the session tables (it
 reads no ROIs, masks or label images in any layout), and the summary it gives
 for a 3.0 file lists the rest in `unreadTables` (below), as something an edit
 drops. `loadSlp` in a browser uses the streaming reader, except that in its
-default stream mode (`"auto"`) a 3.0 file holding ROIs, masks, label images,
-or links or embeddings of detections other than instances is read with the
-standard reader on the main thread, so nothing is lost. That read takes the
-whole file into memory (a URL is downloaded whole, a `File` read whole) and
-blocks the page while it runs; pass `h5: { stream: "range" }` with
+default stream mode (`"auto"`) a file holding ROIs, masks, label images, or
+links or embeddings of detections other than instances, in any format, is read
+with the standard reader on the main thread, so nothing is lost. That read
+takes the whole file into memory (a URL is downloaded whole, a `File` read
+whole) and blocks the page while it runs; pass `h5: { stream: "range" }` with
 `format3: "keep"` to keep streaming (without `format3`, such a file asks, see
-below), and the summary then lists what is not read. Files before 3.0 take
-the streaming route as before, which skips that content in them without a
-word. The lite `loadSlpMetadata` reads the session tables, and its
+below), and the summary then lists what is not read (a file before 3.0 has
+no summary, so with `"range"` that content is skipped without a word). The
+lite `loadSlpMetadata` reads the session tables, and its
 `streamingUnreadTables` lists what a streaming read would leave out, for files
 of any format (the link tables of Python-written 2.x files are listed whenever
 present, as the lite reader cannot read their owner types); its `format3`
