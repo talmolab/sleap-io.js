@@ -26,9 +26,17 @@ import {
   type HdfFilterInfo,
 } from "./format-check.js";
 import { LZF_PLUGIN_BASE64 } from "./lzf-plugin.generated.js";
+import {
+  ERRNO_MODULE_FILE,
+  errnoModuleBytes,
+  withNeededLibrary,
+} from "./h5-plugin-link.js";
 
 /** HDF5 filter id of LZF. */
 export const LZF_FILTER_ID = 32000;
+
+/** HDF5 datatype class of variable-length sequences. */
+const H5T_VLEN = 9;
 
 /** File name of the LZF plugin in a plugin directory. */
 export const LZF_PLUGIN_FILE = "libH5Zlzf.so";
@@ -80,7 +88,23 @@ const guarded = new WeakMap<object, Set<number>>();
 /** Modules the LZF plugin is registered with (in-memory filesystems). */
 const memfsRegistered = new WeakSet<object>();
 
-/** The embedded LZF plugin bytes. */
+/**
+ * The files to put in plugin directory `dir`: the LZF plugin, linked to the
+ * companion module that supplies `__errno_location` (see h5-plugin-link.ts).
+ */
+export function lzfPluginFiles(
+  dir: string,
+): Array<{ name: string; bytes: Uint8Array }> {
+  return [
+    { name: ERRNO_MODULE_FILE, bytes: errnoModuleBytes() },
+    {
+      name: LZF_PLUGIN_FILE,
+      bytes: withNeededLibrary(lzfPluginBytes(), `${dir}/${ERRNO_MODULE_FILE}`),
+    },
+  ];
+}
+
+/** The embedded LZF plugin bytes, as shipped by h5wasm-plugins. */
 export function lzfPluginBytes(): Uint8Array {
   const text = atob(LZF_PLUGIN_BASE64);
   const out = new Uint8Array(text.length);
@@ -167,7 +191,11 @@ function filterOf(
   fileId: unknown,
   path: string,
   registered: Set<number>,
-): { filter?: HdfFilterInfo; filterMissing?: boolean } {
+): {
+  filter?: HdfFilterInfo;
+  filterMissing?: boolean;
+  variableLength?: boolean;
+} {
   let filters: Array<{ id: number; name?: string }> = [];
   try {
     filters = m.get_dataset_filters?.(fileId, path) ?? [];
@@ -179,9 +207,19 @@ function filterOf(
   const pick = missing ?? extra[0];
   if (!pick) return {};
   const id = Number(pick.id);
+  let variableLength = false;
+  try {
+    const md = m.get_dataset_metadata?.(fileId, path) as
+      | { vlen?: boolean; type?: number }
+      | undefined;
+    variableLength = md?.vlen === true || md?.type === H5T_VLEN;
+  } catch {
+    // Only refines the message.
+  }
   return {
     filter: { id, name: hdfFilterName(id, pick.name) },
     filterMissing: !!missing,
+    variableLength,
   };
 }
 
@@ -202,7 +240,10 @@ export async function registerLzfPluginMemfs(
   if (memfsRegistered.has(m)) return true;
   try {
     fs.mkdirTree?.(MEMFS_PLUGIN_DIR);
-    const bytes = lzfPluginBytes();
+    const [errno, plugin] = lzfPluginFiles(MEMFS_PLUGIN_DIR);
+    // The companion first: loading the plugin loads it.
+    fs.writeFile(`${MEMFS_PLUGIN_DIR}/${errno.name}`, errno.bytes);
+    const bytes = plugin.bytes;
     if (typeof fs.createPreloadedFile === "function") {
       await new Promise<void>((resolve, reject) =>
         fs.createPreloadedFile!(

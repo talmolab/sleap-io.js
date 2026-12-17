@@ -14,7 +14,16 @@
  * whatever was in the wasm heap.
  */
 import { describe, it, expect, afterAll } from "./bun-test";
-import { copyFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+  copyFileSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -30,13 +39,23 @@ import {
 import {
   guardH5Reads,
   lzfPluginBytes,
+  lzfPluginFiles,
+  MEMFS_PLUGIN_DIR,
   prepareH5ModuleMemfs,
 } from "../src/codecs/slp/h5-read-guard.js";
+import {
+  ERRNO_MODULE_FILE,
+  toBase64,
+} from "../src/codecs/slp/h5-plugin-link.js";
 import {
   LZF_PLUGIN_BASE64,
   LZF_PLUGIN_SHA256,
 } from "../src/codecs/slp/lzf-plugin.generated.js";
-import { lzfDecompress } from "../src/codecs/slp/lzf.js";
+import {
+  LzfDecodeError,
+  lzfDecompress,
+  lzfFilter,
+} from "../src/codecs/slp/lzf.js";
 import { H5_WORKER_CODE } from "../src/codecs/slp/h5-worker.js";
 import { readStreamingOrNull } from "../src/io/load-route.js";
 import {
@@ -259,6 +278,16 @@ describe("the LZF decoder of the lite reader", () => {
     );
   });
 
+  it("refuses a chunk that decodes shorter than its stated size", () => {
+    // Three literal bytes, where the filter says the chunk holds nine.
+    const chunk = new Uint8Array([2, 1, 2, 3]).buffer;
+    expect(() => lzfFilter(chunk, 1, [4, 261, 9])).toThrow(LzfDecodeError);
+    // Longer is fine: variable-length data outgrows its stated size.
+    expect(new Uint8Array(lzfFilter(chunk, 1, [4, 261, 2]))).toEqual(
+      new Uint8Array([1, 2, 3]),
+    );
+  });
+
   it("refuses a reference before the start", () => {
     expect(() => lzfDecompress(new Uint8Array([0xff, 0xff, 0xff]), 8)).toThrow(
       "reference",
@@ -395,6 +424,63 @@ describe("a filter this build lacks", () => {
   });
 });
 
+describe("a failed read of variable-length strings", () => {
+  it("frees nothing it didn't allocate", async () => {
+    // h5wasm reclaims a vlen read's buffer even when the read failed. The
+    // guard zeroes it first; otherwise stale heap bytes are freed as pointers.
+    const factoryUrl = new URL(
+      "../node_modules/h5wasm/dist/esm/hdf5_util.js",
+      import.meta.url,
+    ).href;
+    const M = await (await import(factoryUrl)).default({ noInitialRun: true });
+    guardH5Reads(M); // no LZF plugin: every read of an LZF column fails
+    M.FS.writeFile("/lzf.slp", slpBytes(LZF));
+    M.FS.writeFile("/none.slp", slpBytes(NONE));
+    const column = "/instances/metadata/model/values";
+    const a = M.open("/lzf.slp", M.H5F_ACC_RDONLY);
+    const b = M.open("/none.slp", M.H5F_ACC_RDONLY);
+    const quiet = console.error;
+    console.error = () => {};
+    try {
+      const md = M.get_dataset_metadata(a, column);
+      expect(md.type).toBe(M.H5T_class_t.H5T_STRING.value);
+      const n = md.size * md.total_size;
+      let failures = 0;
+      for (let i = 0; i < 200; i += 1) {
+        // Leave pointer-like garbage where the read buffer will be.
+        const junk = M._malloc(n);
+        M.HEAPU8.fill(0x11 + (i % 7), junk, junk + n);
+        M._free(junk);
+        const ptr = M._malloc(n);
+        try {
+          M.get_dataset_data(a, column, null, null, null, BigInt(ptr));
+        } catch (e) {
+          if (e instanceof SlpReadError) failures += 1;
+        } finally {
+          M.reclaim_vlen_memory(a, column, "", BigInt(ptr));
+          M._free(ptr);
+        }
+      }
+      expect(failures).toBe(200);
+      // The heap is intact: the twin's strings still read.
+      const ptr = M._malloc(n);
+      try {
+        M.get_dataset_data(b, column, null, null, null, BigInt(ptr));
+        const view = new Uint32Array(M.HEAPU8.buffer, ptr, md.total_size);
+        const strings = Array.from(view, (q) => (q ? M.UTF8ToString(q) : ""));
+        expect(strings.filter(Boolean)).toContain("model_2");
+      } finally {
+        M.reclaim_vlen_memory(b, column, "", BigInt(ptr));
+        M._free(ptr);
+      }
+    } finally {
+      console.error = quiet;
+      M.close_file(a);
+      M.close_file(b);
+    }
+  });
+});
+
 describe("a corrupt LZF chunk", () => {
   const CORRUPT = {
     filterId: 32000,
@@ -415,6 +501,54 @@ describe("a corrupt LZF chunk", () => {
       await rejection(readStreaming(patched("corruptChunk"))),
       CORRUPT,
     );
+  });
+
+  it("fails cleanly over and over, and good reads still work", async () => {
+    // Without the errno companion each failure threw through HDF5 and leaked
+    // the module's stack, which ran out after about 1,900 failures.
+    const h5: any = await import("h5wasm/node");
+    await readSlp(slpPath(NONE), OPTS); // the shared, registered module
+    const dir = mkdtempSync(path.join(tmpdir(), "sleap-io-lzf-corrupt-"));
+    const file = path.join(dir, "corrupt.slp");
+    writeFileSync(file, patched("corruptChunk"));
+    const bad = new h5.File(file, "r");
+    const good = new h5.File(slpPath(NONE), "r");
+    const want = exact(good.get("pred_points/score").value);
+    const quiet = console.error;
+    console.error = () => {};
+    try {
+      for (let i = 0; i < 2500; i += 1) {
+        let caught: unknown;
+        try {
+          bad.get("pred_points/score").value;
+        } catch (e) {
+          caught = e;
+        }
+        expect((caught as SlpReadError)?.filterMissing).toBe(false);
+      }
+      expect(exact(good.get("pred_points/score").value)).toEqual(want);
+    } finally {
+      console.error = quiet;
+      bad.close();
+      good.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+    expect(summarize(await readSlp(slpPath(LZF), OPTS))).toEqual(
+      summarize(await readSlp(slpPath(NONE), OPTS)),
+    );
+  });
+});
+
+describe("the message of a failed LZF read", () => {
+  it("says variable-length LZF data needs h5wasm 0.11", () => {
+    const err = new SlpReadError({
+      datasetPath: "/instances/metadata/model/values",
+      filter: { id: 32000, name: "LZF" },
+      variableLength: true,
+    });
+    expect(err.variableLength).toBe(true);
+    expect(err.message).toContain("needs h5wasm 0.11 or newer");
+    expect(err.message).toContain('compression="gzip"');
   });
 });
 
@@ -502,6 +636,82 @@ describe("the embedded LZF plugin", () => {
       path.join(root, "node_modules/h5wasm-plugins/plugins/libH5Zlzf.so"),
     );
     expect(Buffer.from(bytes).equals(shipped)).toBe(true);
-    expect(H5_WORKER_CODE).toContain(LZF_PLUGIN_BASE64);
+    expect(LZF_PLUGIN_BASE64.length).toBeGreaterThan(8000);
+    // The worker carries the plugin linked to its errno companion.
+    for (const f of lzfPluginFiles(MEMFS_PLUGIN_DIR)) {
+      expect(H5_WORKER_CODE).toContain(toBase64(f.bytes));
+    }
+  });
+
+  it("is linked to a companion that supplies every symbol h5wasm lacks", async () => {
+    const [errno, plugin] = lzfPluginFiles("/d");
+    const companion = new WebAssembly.Module(errno.bytes as BufferSource);
+    expect(WebAssembly.Module.exports(companion)).toEqual([
+      { name: "__errno_location", kind: "function" },
+    ]);
+    // Same code and imports, plus the needed library in dylink.0.
+    const linked = new WebAssembly.Module(plugin.bytes as BufferSource);
+    const shipped = new WebAssembly.Module(lzfPluginBytes() as BufferSource);
+    expect(WebAssembly.Module.imports(linked)).toEqual(
+      WebAssembly.Module.imports(shipped),
+    );
+    expect(
+      new TextDecoder().decode(
+        WebAssembly.Module.customSections(linked, "dylink.0")[0],
+      ),
+    ).toContain(`/d/${ERRNO_MODULE_FILE}`);
+    // Every function the plugin imports from env is exported by h5wasm's
+    // main module or by the companion.
+    const h5wasm = await import("h5wasm");
+    const M: any = await h5wasm.ready;
+    const missing = WebAssembly.Module.imports(shipped)
+      .filter((i) => i.module === "env" && i.kind === "function")
+      .map((i) => i.name)
+      .filter((n) => typeof M[`_${n}`] !== "function");
+    expect(missing).toEqual(["__errno_location"]);
+  });
+});
+
+describe("the Node plugin directory", () => {
+  it("is private to this process and holds only our files", async () => {
+    const h5: any = await import("h5wasm/node");
+    await readSlp(slpPath(LZF), OPTS); // the first load registers it
+    const M = await h5.ready;
+    const dir = M.get_plugin_search_paths()[0] as string;
+    expect(path.basename(dir)).toMatch(/^sleap-io-h5plugins-/);
+    expect(readdirSync(dir).sort()).toEqual(
+      [ERRNO_MODULE_FILE, "libH5Zlzf.so"].sort(),
+    );
+    if (process.platform !== "win32") {
+      expect(statSync(dir).mode & 0o777).toBe(0o700);
+    }
+  });
+
+  it("an unusable temp dir leaves files without LZF readable", () => {
+    // A temp dir that is a file: the plugin can't be written.
+    const dir = mkdtempSync(path.join(tmpdir(), "sleap-io-lzf-tmp-"));
+    const notADir = path.join(dir, "file");
+    writeFileSync(notADir, "x");
+    const script = `
+      const { loadSlp } = await import(${JSON.stringify(path.join(root, "src/index.ts"))});
+      const none = await loadSlp(${JSON.stringify(slpPath(NONE))}, { openVideos: false });
+      let err;
+      try { await loadSlp(${JSON.stringify(slpPath(LZF))}, { openVideos: false }); } catch (e) { err = e; }
+      console.log(JSON.stringify({ frames: none.labeledFrames.length, name: err?.name, missing: err?.filterMissing }));
+    `;
+    try {
+      const out = execFileSync(process.execPath, ["-e", script], {
+        env: { ...process.env, TMPDIR: notADir, TMP: notADir, TEMP: notADir },
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      expect(JSON.parse(out.trim().split("\n").pop()!)).toEqual({
+        frames: 24,
+        name: "SlpReadError",
+        missing: true,
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

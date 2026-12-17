@@ -46,7 +46,8 @@ export type OpenH5Options = {
    * `importScripts`). Defaults to a CDN. Set this to a **same-origin** URL when
    * the page is cross-origin-isolated (COOP/COEP), since COEP blocks the
    * cross-origin CDN `importScripts` — e.g. a desktop app that serves its own
-   * bundled `h5wasm.js`.
+   * bundled `h5wasm.js`. Serve h5wasm 0.11 or newer (`dist/iife/h5wasm.js`):
+   * older builds can't read LZF-compressed variable-length columns.
    */
   h5wasmUrl?: string;
 };

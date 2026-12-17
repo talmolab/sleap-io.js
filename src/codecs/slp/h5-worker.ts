@@ -9,7 +9,16 @@
  */
 
 import { EMBED_ENCODE_WORKER_CODE } from "./embed-encode-worker.js";
-import { LZF_PLUGIN_BASE64 } from "./lzf-plugin.generated.js";
+import { lzfPluginFiles, MEMFS_PLUGIN_DIR } from "./h5-read-guard.js";
+import { toBase64 } from "./h5-plugin-link.js";
+
+/** The worker's plugin files (LZF linked to its errno companion), as base64. */
+const WORKER_PLUGIN_FILES = JSON.stringify(
+  lzfPluginFiles(MEMFS_PLUGIN_DIR).map((f) => ({
+    name: f.name,
+    base64: toBase64(f.bytes),
+  })),
+);
 
 /**
  * Worker code as a string for inline blob creation.
@@ -323,8 +332,9 @@ function respond(id, data, transferables) {
 // LOCKSTEP. The main thread rebuilds the SlpReadError from \`readError\`.
 var LZF_FILTER_ID = 32000;
 var LZF_PLUGIN_FILE = 'libH5Zlzf.so';
-var MEMFS_PLUGIN_DIR = '/sleap-io-h5plugins';
-var LZF_PLUGIN_BASE64 = '${LZF_PLUGIN_BASE64}';
+var MEMFS_PLUGIN_DIR = '${MEMFS_PLUGIN_DIR}';
+// [companion that supplies __errno_location, LZF plugin linked to it]
+var LZF_PLUGIN_FILES = ${WORKER_PLUGIN_FILES};
 var BUILTIN_HDF5_FILTERS = [1, 2, 3, 4, 5, 6];
 var HDF5_FILTER_NAMES = {
   307: 'bzip2', 32000: 'LZF', 32001: 'Blosc', 32004: 'LZ4', 32008: 'Bitshuffle',
@@ -332,12 +342,14 @@ var HDF5_FILTER_NAMES = {
 };
 var registeredFilters = [];
 
-function readErrorWorker(datasetPath, attribute, filter, filterMissing) {
+function readErrorWorker(datasetPath, attribute, filter, filterMissing, variableLength) {
   var where = attribute ? "the attribute '" + attribute + "' of '" + datasetPath + "'" : "'" + datasetPath + "'";
   var hint = 'Re-save the file with Python sleap-io using compression="gzip" (or no compression) to open it here.';
   var message;
   if (filter && filterMissing) {
     message = "Can't read an HDF5 file: " + where + ' uses ' + filter.name + ' compression (HDF5 filter ' + filter.id + "), which sleap-io.js can't read. " + hint;
+  } else if (filter && variableLength) {
+    message = "Can't read an HDF5 file: reading " + where + ' failed. It holds variable-length values compressed with ' + filter.name + ', which needs h5wasm 0.11 or newer (or the file is damaged). ' + hint;
   } else if (filter) {
     message = "Can't read an HDF5 file: reading " + where + ' failed. It uses ' + filter.name + ' compression: the file may be damaged, or the ' + filter.name + ' filter failed to load. ' + hint;
   } else {
@@ -345,7 +357,7 @@ function readErrorWorker(datasetPath, attribute, filter, filterMissing) {
   }
   var err = new Error(message);
   err.name = 'SlpReadError';
-  err.readError = { datasetPath: datasetPath, attribute: attribute, filter: filter, filterMissing: !!(filter && filterMissing) };
+  err.readError = { datasetPath: datasetPath, attribute: attribute, filter: filter, filterMissing: !!(filter && filterMissing), variableLength: !!variableLength };
   return err;
 }
 
@@ -365,8 +377,13 @@ function filterOfWorker(M, fileId, path) {
   var pick = missing || extra[0];
   if (!pick) return { filter: null, missing: false };
   var id = Number(pick.id);
+  var vlen = false;
+  try {
+    var md = M.get_dataset_metadata && M.get_dataset_metadata(fileId, path);
+    vlen = !!md && (md.vlen === true || md.type === 9);
+  } catch (e) { /* only refines the message */ }
   var stored = pick.name ? String(pick.name).trim() : '';
-  return { filter: { id: id, name: HDF5_FILTER_NAMES[id] || stored || ('HDF5 filter ' + id) }, missing: !!missing };
+  return { filter: { id: id, name: HDF5_FILTER_NAMES[id] || stored || ('HDF5 filter ' + id) }, missing: !!missing, vlen: vlen };
 }
 
 function guardH5ReadsWorker(M) {
@@ -392,11 +409,11 @@ function guardH5ReadsWorker(M) {
       // LZF plugin then calls __errno_location, which h5wasm doesn't export.
       var thrown = fail();
       if (!thrown.filter) throw e;
-      throw readErrorWorker(String(path), null, thrown.filter, thrown.missing);
+      throw readErrorWorker(String(path), null, thrown.filter, thrown.missing, thrown.vlen);
     }
     if (typeof status === 'number' && status < 0) {
       var f = fail();
-      throw readErrorWorker(String(path), null, f.filter, f.missing);
+      throw readErrorWorker(String(path), null, f.filter, f.missing, f.vlen);
     }
     return status;
   };
@@ -424,9 +441,15 @@ async function registerLzfPluginWorker(M) {
   if (!fs || typeof M.insert_plugin_search_path !== 'function') return false;
   try {
     if (fs.mkdirTree) fs.mkdirTree(MEMFS_PLUGIN_DIR);
-    var text = atob(LZF_PLUGIN_BASE64);
-    var bytes = new Uint8Array(text.length);
-    for (var i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i);
+    var files = LZF_PLUGIN_FILES.map(function(f) {
+      var text = atob(f.base64);
+      var b = new Uint8Array(text.length);
+      for (var i = 0; i < text.length; i++) b[i] = text.charCodeAt(i);
+      return b;
+    });
+    // The companion first: loading the plugin loads it.
+    fs.writeFile(MEMFS_PLUGIN_DIR + '/' + LZF_PLUGIN_FILES[0].name, files[0]);
+    var bytes = files[1];
     if (typeof fs.createPreloadedFile === 'function') {
       await new Promise(function(resolve, reject) {
         fs.createPreloadedFile(MEMFS_PLUGIN_DIR, LZF_PLUGIN_FILE, bytes, true, false, resolve, reject);
@@ -447,7 +470,7 @@ async function initH5Wasm(h5wasmUrl) {
   if (h5wasmModule) return;
 
   // Default to CDN if no URL provided
-  const url = h5wasmUrl || 'https://cdn.jsdelivr.net/npm/h5wasm@0.10.2/dist/iife/h5wasm.js';
+  const url = h5wasmUrl || 'https://cdn.jsdelivr.net/npm/h5wasm@0.11.1/dist/iife/h5wasm.js';
 
   // Import h5wasm IIFE
   importScripts(url);

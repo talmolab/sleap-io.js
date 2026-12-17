@@ -64,7 +64,17 @@ export function lzfFilter(
   _itemsize: number,
   clientData?: ArrayLike<number>,
 ): ArrayBuffer {
-  const size = Number(clientData?.[2] ?? 0) || buf.byteLength * 4;
-  const out = lzfDecompress(new Uint8Array(buf), size);
+  const expected = Number(clientData?.[2] ?? 0);
+  const out = lzfDecompress(
+    new Uint8Array(buf),
+    expected || buf.byteLength * 4,
+  );
+  // A chunk decodes to at least its stated size (more for variable-length
+  // data, whose stated size is too small); less means it is damaged.
+  if (out.length < expected) {
+    throw new LzfDecodeError(
+      `chunk decoded to ${out.length} of ${expected} bytes`,
+    );
+  }
   return out.slice().buffer;
 }

@@ -36,6 +36,7 @@ function workerError(data: { error?: unknown; readError?: unknown }): Error {
         attribute?: unknown;
         filter?: HdfFilterInfo | null;
         filterMissing?: unknown;
+        variableLength?: unknown;
       }
     | undefined;
   if (r && typeof r.datasetPath === "string") {
@@ -47,6 +48,7 @@ function workerError(data: { error?: unknown; readError?: unknown }): Error {
           ? { id: r.filter.id, name: String(r.filter.name) }
           : null,
       filterMissing: r.filterMissing === true,
+      variableLength: r.variableLength === true,
     });
   }
   // Ensure error is a string for the Error message

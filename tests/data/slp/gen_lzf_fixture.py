@@ -4,7 +4,9 @@ Writes these synthetic files next to this script:
 
 - `format3_lzf.slp`: SLP format 3.0 saved with `compression="lzf"` (shuffle +
   LZF, HDF5 filter 32000, which ships with h5py but not with HDF5). User and
-  predicted instances, tracks, categories, instance metadata and user
+  predicted instances, tracks, categories, instance metadata (a float and a
+  string key; strings are variable-length, so LZF needs a bigger buffer than
+  the filter's stored size) and user
   instances made from a prediction. `/pred_points/score` is then rewritten
   with 16-row chunks so it spans several chunks: its first chunks compress,
   its later ones hold random bits, which LZF stores uncompressed (the chunk's
@@ -68,7 +70,8 @@ def make_labels() -> sio.Labels:
             category=cats[i % 2],
             category_score=0.25 * (i % 4),
         )
-        pred.metadata.update({"quality": float(i) / 4})
+        # A string key: a variable-length string column, LZF compressed too.
+        pred.metadata.update({"quality": float(i) / 4, "model": f"model_{i % 3}"})
         instances = [pred]
         if i % 3 == 0:
             user = sio.Instance.from_numpy(base, skeleton=skeleton, track=tracks[0])
@@ -121,7 +124,13 @@ def main() -> None:
             shuffle=True,
         )
     with h5py.File(lzf, "r") as f:
-        for path in ("pred_points/x", "pred_points/score", "frames/frame_idx"):
+        assert f["instances/metadata/model/values"].dtype.kind == "O"
+        for path in (
+            "pred_points/x",
+            "pred_points/score",
+            "frames/frame_idx",
+            "instances/metadata/model/values",
+        ):
             p = f[path].id.get_create_plist()
             ids = [p.get_filter(i)[0] for i in range(p.get_nfilters())]
             assert ids == [2, 32000], (path, ids)

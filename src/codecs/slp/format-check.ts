@@ -237,20 +237,25 @@ const RESAVE_HINT =
  * not an `SlpTableError`), but the file cannot be read here.
  * `datasetPath` names the dataset (or the object holding `attribute`);
  * `filter` is the dataset's compression filter that is not built into HDF5,
- * when there is one. `labelsPath` is empty when the read happened outside a
- * labels file read (e.g. a video frame read later).
+ * when there is one. `variableLength` is true for a dataset of
+ * variable-length values (strings, ragged arrays): with LZF those need h5wasm
+ * 0.11 or newer, which gives the filter a big enough buffer. `labelsPath` is
+ * empty when the read happened outside a labels file read (e.g. a video frame
+ * read later).
  */
 export class SlpReadError extends SlpFormatError {
   readonly datasetPath: string;
   readonly attribute: string | null;
   readonly filter: HdfFilterInfo | null;
   readonly filterMissing: boolean;
+  readonly variableLength: boolean;
 
   constructor(options: {
     datasetPath: string;
     attribute?: string | null;
     filter?: HdfFilterInfo | null;
     filterMissing?: boolean;
+    variableLength?: boolean;
     labelsPath?: string;
     formatId?: number | null;
   }) {
@@ -259,6 +264,7 @@ export class SlpReadError extends SlpFormatError {
     const attribute = options.attribute ?? null;
     const filter = options.filter ?? null;
     const filterMissing = !!filter && options.filterMissing === true;
+    const variableLength = options.variableLength === true;
     super({
       message: readErrorMessage(
         labelsPath,
@@ -266,6 +272,7 @@ export class SlpReadError extends SlpFormatError {
         attribute,
         filter,
         filterMissing,
+        variableLength,
       ),
       labelsPath,
       formatId: options.formatId ?? null,
@@ -275,6 +282,7 @@ export class SlpReadError extends SlpFormatError {
     this.attribute = attribute;
     this.filter = filter;
     this.filterMissing = filterMissing;
+    this.variableLength = variableLength;
   }
 }
 
@@ -284,6 +292,7 @@ function readErrorMessage(
   attribute: string | null,
   filter: HdfFilterInfo | null,
   filterMissing: boolean,
+  variableLength: boolean,
 ): string {
   const where = attribute
     ? `the attribute '${attribute}' of '${datasetPath}'`
@@ -295,6 +304,13 @@ function readErrorMessage(
     return (
       `${prefix}${where} uses ${filter.name} compression (HDF5 filter ` +
       `${filter.id}), which sleap-io.js can't read. ${RESAVE_HINT}`
+    );
+  }
+  if (filter && variableLength) {
+    return (
+      `${prefix}reading ${where} failed. It holds variable-length values ` +
+      `compressed with ${filter.name}, which needs h5wasm 0.11 or newer ` +
+      `(or the file is damaged). ${RESAVE_HINT}`
     );
   }
   if (filter) {
@@ -341,6 +357,7 @@ export function withLabelsPath(
     attribute: err.attribute,
     filter: err.filter,
     filterMissing: err.filterMissing,
+    variableLength: err.variableLength,
     labelsPath,
     formatId,
   });

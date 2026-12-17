@@ -277,7 +277,7 @@ Browser usage requires an [import map](https://developer.mozilla.org/en-US/docs/
 <script type="importmap">
 {
   "imports": {
-    "h5wasm": "https://unpkg.com/h5wasm@0.10.2/dist/esm/hdf5_hl.js",
+    "h5wasm": "https://unpkg.com/h5wasm@0.11.1/dist/esm/hdf5_hl.js",
     "yaml": "https://esm.sh/yaml@2.6.1"
   }
 }
@@ -379,7 +379,7 @@ for (const frame of labels.labeledFrames) {
   <script type="importmap">
   {
     "imports": {
-      "h5wasm": "https://unpkg.com/h5wasm@0.10.2/dist/esm/hdf5_hl.js",
+      "h5wasm": "https://unpkg.com/h5wasm@0.11.1/dist/esm/hdf5_hl.js",
       "yaml": "https://esm.sh/yaml@2.6.1"
     }
   }
@@ -982,8 +982,9 @@ Every reader (`loadSlp`, `readSlp`, `readSlpLazy`, `readSlpStreaming`, and
   remote read. This is `SlpReadError`, a subclass of `SlpFormatError` (not
   of `SlpTableError`: the tables may be fine). The message names the dataset
   and, for a missing filter, the filter. `datasetPath`, `attribute`,
-  `filter` (`{ id, name }`) and `filterMissing` say which; a read that
-  fails in the streaming worker arrives on the main thread as the same class.
+  `filter` (`{ id, name }`), `filterMissing` and `variableLength` say
+  which; a read that fails in the streaming worker arrives on the main thread
+  as the same class.
 
 The message names the file and its format and says which tool can read it. The
 error also carries `formatId` and `unsupportedFeatures`.
@@ -993,6 +994,10 @@ every reader. LZF is an h5py filter, not part of HDF5: sleap-io.js embeds the
 LZF plugin of [h5wasm-plugins](https://github.com/h5wasm/h5wasm-plugins) and
 registers it in each h5wasm instance (Node, the browser and the streaming
 worker), with no download or setup; the lite build decodes LZF in JavaScript.
+Variable-length columns (string metadata, names) compressed with LZF need
+h5wasm 0.11 or newer: an app that serves its own `h5wasm.js` to the streaming
+worker (`h5wasmUrl`) must serve that version, or those reads fail with
+`SlpReadError` (`variableLength: true`).
 Other filters (Blosc, Zstandard, LZ4, bzip2, ...) raise `SlpReadError`;
 re-save such a file with Python sleap-io using `compression="gzip"` or no
 compression.

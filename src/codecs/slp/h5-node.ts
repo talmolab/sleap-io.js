@@ -23,11 +23,9 @@ import {
   addPluginPath,
   guardH5Reads,
   LZF_FILTER_ID,
-  LZF_PLUGIN_FILE,
-  lzfPluginBytes,
+  lzfPluginFiles,
   markFilterRegistered,
 } from "./h5-read-guard.js";
-import { LZF_PLUGIN_SHA256 } from "./lzf-plugin.generated.js";
 import { _registerFileWriter } from "./write.js";
 
 let modulePromise: Promise<H5Module> | null = null;
@@ -50,45 +48,30 @@ async function getH5ModuleNode(): Promise<H5Module> {
 
 /**
  * Register the embedded LZF plugin with h5wasm/node. Its filesystem is the
- * host's, so the plugin is written once to a directory in the OS temp dir named
- * by its hash. Returns whether it was registered.
+ * host's, so the plugin is written to a private directory made for this
+ * process (`mkdtemp`, mode 0700) and removed at exit: HDF5 loads every
+ * `lib*.so` in a plugin directory, so it must hold only ours. Returns whether
+ * it was registered.
  */
 async function registerLzfPluginNode(module: unknown): Promise<boolean> {
   try {
-    const {
-      existsSync,
-      mkdirSync,
-      readFileSync,
-      renameSync,
-      rmSync,
-      writeFileSync,
-    } = await import("node:fs");
+    const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
     const { tmpdir } = await import("node:os");
     const { join } = await import("node:path");
-    const dir = join(
-      tmpdir(),
-      "sleap-io-js-h5plugins",
-      LZF_PLUGIN_SHA256.slice(0, 16),
-    );
-    const target = join(dir, LZF_PLUGIN_FILE);
-    const bytes = lzfPluginBytes();
-    const intact = () =>
-      existsSync(target) && Buffer.compare(readFileSync(target), bytes) === 0;
-    if (!intact()) {
-      mkdirSync(dir, { recursive: true });
-      // Write then rename, so a concurrent process never loads half a file.
-      const part = `${target}.${process.pid}.${Date.now()}.part`;
-      writeFileSync(part, bytes);
+    const dir = mkdtempSync(join(tmpdir(), "sleap-io-h5plugins-"));
+    process.once("exit", () => {
       try {
-        renameSync(part, target);
-      } catch (e) {
-        // Another process won the race (Windows refuses to replace a file in use).
-        rmSync(part, { force: true });
-        if (!intact()) throw e;
+        rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // Best effort at exit.
       }
+    });
+    // HDF5 and the loader take forward slashes on every platform here.
+    const hdfDir = dir.replace(/\\/g, "/");
+    for (const { name, bytes } of lzfPluginFiles(hdfDir)) {
+      writeFileSync(join(dir, name), bytes, { mode: 0o600 });
     }
-    // HDF5 takes forward slashes on every platform here.
-    return addPluginPath(module, dir.replace(/\\/g, "/"));
+    return addPluginPath(module, hdfDir);
   } catch (e) {
     console.warn("[sleap-io] Could not register the HDF5 LZF filter:", e);
     return false;

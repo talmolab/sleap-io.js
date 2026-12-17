@@ -5,7 +5,7 @@
     "": {
       "name": "@talmolab/sleap-io.js",
       "dependencies": {
-        "h5wasm": "^0.10.2",
+        "h5wasm": "^0.11.1",
         "jsfive": "^0.3.10",
         "mediabunny": "^1.30.0",
         "mp4box": "^0.5.4",
@@ -209,7 +209,7 @@
 
     "fsevents": ["fsevents@2.3.3", "", { "os": "darwin" }, "sha512-5xoDfX+fL7faATnagmWPpbFtwh/R77WmMMqqHGS65C3vvB0YHrgF+B1YmZ3441tMj5n63k0212XNoJwzlhffQw=="],
 
-    "h5wasm": ["h5wasm@0.10.2", "", {}, "sha512-TeuuGEII+9o9rRNQ3Mr1XidStL6lj4eTqBuYrquOxzXtZLyEYAyffa4gh7kc/fdS8nXhQHtxQK61KwdUn31uEQ=="],
+    "h5wasm": ["h5wasm@0.11.1", "", { "peerDependencies": { "h5wasm-plugins": "^0.4.0" }, "optionalPeers": ["h5wasm-plugins"] }, "sha512-Q1dGlEFah+ulsRn1tMUjhnIk1jknhRsWMxNtkvCDFW9T5tsr7bOcFhPQ82wIpqCaIfyW524jn3/DmWtnoJEGPg=="],
 
     "h5wasm-plugins": ["h5wasm-plugins@0.4.0", "", {}, "sha512-Qn5CBa17j5SkYym1CAuXtYlBwIgQQWC5zBo7HD4hbIW2dw1pWHbaK6MmbGkXBfTxkzaTBM8qhOp/tXH/HGP+eQ=="],
 
