@@ -646,9 +646,13 @@ describe("the embedded LZF plugin", () => {
   it("is linked to a companion that supplies every symbol h5wasm lacks", async () => {
     const [errno, plugin] = lzfPluginFiles("/d");
     const companion = new WebAssembly.Module(errno.bytes as BufferSource);
-    expect(WebAssembly.Module.exports(companion)).toEqual([
-      { name: "__errno_location", kind: "function" },
-    ]);
+    // Some runtimes add a `type` field to the descriptors (Bun 1.3).
+    expect(
+      WebAssembly.Module.exports(companion).map(({ name, kind }) => ({
+        name,
+        kind,
+      })),
+    ).toEqual([{ name: "__errno_location", kind: "function" }]);
     // Same code and imports, plus the needed library in dylink.0.
     const linked = new WebAssembly.Module(plugin.bytes as BufferSource);
     const shipped = new WebAssembly.Module(lzfPluginBytes() as BufferSource);

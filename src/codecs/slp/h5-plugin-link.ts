@@ -3,14 +3,17 @@
  *
  * The LZF plugin (h5wasm-plugins) imports `__errno_location`, which no h5wasm
  * build exports (checked: 0.10.2 and 0.11.1, node/esm/iife). It is called when
- * LZF decompression fails or needs a bigger buffer (variable-length string
- * columns), so those reads threw from inside HDF5 instead of working or
+ * LZF decompression fails, so a failed read threw from inside HDF5 instead of
  * returning an error, and the unwinding leaked the module's stack.
  *
  * Emscripten loads a side module's `NEEDED` libraries (dylink.0) first, into
  * the same symbol scope. So the plugin is given a `NEEDED` entry naming a tiny
  * companion side module, built here, that exports `__errno_location` (a
- * pointer to its own 4 bytes). Nothing depends on the h5wasm version.
+ * pointer to its own 4 bytes). This works with both h5wasm versions.
+ *
+ * It doesn't make every LZF column readable on 0.10: variable-length columns
+ * (strings) need h5wasm 0.11, whose HDF5 gives the filter a large enough
+ * buffer. On 0.10 those reads fail with a clean error.
  */
 
 /** File name of the companion module. Not `lib*.so`, so HDF5's plugin scan skips it. */
