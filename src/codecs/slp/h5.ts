@@ -6,6 +6,7 @@ import {
   statusToMessage,
 } from "../../io/remote.js";
 import { openGdrive } from "../../io/gdrive.js";
+import { prepareH5ModuleMemfs } from "./h5-read-guard.js";
 
 export type H5Module = typeof import("h5wasm");
 export type H5File = InstanceType<H5Module["File"]>;
@@ -165,7 +166,8 @@ export async function getH5Module(): Promise<H5Module> {
   if (!modulePromise) {
     modulePromise = (async () => {
       const module = await import("h5wasm");
-      await module.ready;
+      // Failed reads throw; LZF tables can be read (see h5-read-guard.ts).
+      await prepareH5ModuleMemfs(await module.ready);
       return module as H5Module;
     })();
   }

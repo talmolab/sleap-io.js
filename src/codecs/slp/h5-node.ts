@@ -19,6 +19,15 @@ import {
   type H5File,
 } from "./h5.js";
 import { isUrl } from "../../io/remote.js";
+import {
+  addPluginPath,
+  guardH5Reads,
+  LZF_FILTER_ID,
+  LZF_PLUGIN_FILE,
+  lzfPluginBytes,
+  markFilterRegistered,
+} from "./h5-read-guard.js";
+import { LZF_PLUGIN_SHA256 } from "./lzf-plugin.generated.js";
 import { _registerFileWriter } from "./write.js";
 
 let modulePromise: Promise<H5Module> | null = null;
@@ -27,11 +36,63 @@ async function getH5ModuleNode(): Promise<H5Module> {
   if (!modulePromise) {
     modulePromise = (async () => {
       const module = await import("h5wasm/node");
-      await module.ready;
+      const emscripten = await module.ready;
+      // Failed reads throw; LZF tables can be read (see h5-read-guard.ts).
+      guardH5Reads(emscripten);
+      if (await registerLzfPluginNode(emscripten)) {
+        markFilterRegistered(emscripten, LZF_FILTER_ID);
+      }
       return module as H5Module;
     })();
   }
   return modulePromise;
+}
+
+/**
+ * Register the embedded LZF plugin with h5wasm/node. Its filesystem is the
+ * host's, so the plugin is written once to a directory in the OS temp dir named
+ * by its hash. Returns whether it was registered.
+ */
+async function registerLzfPluginNode(module: unknown): Promise<boolean> {
+  try {
+    const {
+      existsSync,
+      mkdirSync,
+      readFileSync,
+      renameSync,
+      rmSync,
+      writeFileSync,
+    } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const dir = join(
+      tmpdir(),
+      "sleap-io-js-h5plugins",
+      LZF_PLUGIN_SHA256.slice(0, 16),
+    );
+    const target = join(dir, LZF_PLUGIN_FILE);
+    const bytes = lzfPluginBytes();
+    const intact = () =>
+      existsSync(target) && Buffer.compare(readFileSync(target), bytes) === 0;
+    if (!intact()) {
+      mkdirSync(dir, { recursive: true });
+      // Write then rename, so a concurrent process never loads half a file.
+      const part = `${target}.${process.pid}.${Date.now()}.part`;
+      writeFileSync(part, bytes);
+      try {
+        renameSync(part, target);
+      } catch (e) {
+        // Another process won the race (Windows refuses to replace a file in use).
+        rmSync(part, { force: true });
+        if (!intact()) throw e;
+      }
+    }
+    // HDF5 takes forward slashes on every platform here.
+    return addPluginPath(module, dir.replace(/\\/g, "/"));
+  } catch (e) {
+    console.warn("[sleap-io] Could not register the HDF5 LZF filter:", e);
+    return false;
+  }
 }
 
 async function openH5FileNode(

@@ -4,6 +4,18 @@
  */
 
 import * as hdf5 from "jsfive";
+import { hdfFilterName, SlpReadError } from "./format-check.js";
+import { LzfDecodeError, lzfFilter } from "./lzf.js";
+
+const LZF_FILTER_ID = 32000;
+
+/** Teach jsfive to read LZF chunks (once; jsfive keeps one filter map). */
+function registerLzf(): void {
+  const filters = (hdf5 as { Filters?: Map<number, unknown> }).Filters;
+  if (filters && !filters.has(LZF_FILTER_ID)) {
+    filters.set(LZF_FILTER_ID, lzfFilter);
+  }
+}
 
 export type JsfiveSource = ArrayBuffer | Uint8Array;
 
@@ -48,6 +60,7 @@ export function openJsfiveFile(
   } else {
     buffer = source;
   }
+  registerLzf();
   const file = new hdf5.File(buffer, filename ?? "data.slp");
 
   return {
@@ -112,8 +125,33 @@ export function getValue(item: JsfiveDataset | JsfiveGroup | null): unknown {
   if (!item || !isDataset(item)) return null;
   try {
     return item.value;
-  } catch {
+  } catch (e) {
+    const readError = jsfiveReadError(item, e);
+    if (readError) throw readError;
     // jsfive throws on compound datasets
     return null;
   }
+}
+
+/**
+ * The {@link SlpReadError} for a jsfive read that failed on a compression
+ * filter: one jsfive lacks, or an LZF chunk that doesn't decode. `null` for
+ * any other failure.
+ */
+function jsfiveReadError(item: JsfiveDataset, e: unknown): SlpReadError | null {
+  const datasetPath = String((item as { name?: unknown }).name ?? "");
+  if (e instanceof LzfDecodeError) {
+    return new SlpReadError({
+      datasetPath,
+      filter: { id: LZF_FILTER_ID, name: hdfFilterName(LZF_FILTER_ID) },
+    });
+  }
+  const match = /Filter with id:\s*(\d+) not supported/.exec(String(e));
+  if (!match) return null;
+  const id = Number(match[1]);
+  return new SlpReadError({
+    datasetPath,
+    filter: { id, name: hdfFilterName(id) },
+    filterMissing: true,
+  });
 }

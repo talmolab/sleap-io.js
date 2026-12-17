@@ -9,6 +9,7 @@
  */
 
 import { EMBED_ENCODE_WORKER_CODE } from "./embed-encode-worker.js";
+import { LZF_PLUGIN_BASE64 } from "./lzf-plugin.generated.js";
 
 /**
  * Worker code as a string for inline blob creation.
@@ -291,7 +292,7 @@ self.onmessage = async function(e) {
       // Handle Emscripten errors which may be objects with various properties
       errorMessage = error.message || error.error || error.reason || JSON.stringify(error);
     }
-    respond(id, { success: false, error: errorMessage });
+    respond(id, { success: false, error: errorMessage, readError: error && error.readError });
   }
 };
 
@@ -304,7 +305,7 @@ function queueEncode(id, fn) {
   encodeChain = encodeChain.then(fn).then(
     function(result) { respond(id, result); },
     function(error) {
-      respond(id, { success: false, error: (error && error.message) || String(error) });
+      respond(id, { success: false, error: (error && error.message) || String(error), readError: error && error.readError });
     }
   );
 }
@@ -314,6 +315,131 @@ function respond(id, data, transferables) {
     self.postMessage({ id, ...data }, transferables);
   } else {
     self.postMessage({ id, ...data });
+  }
+}
+
+// Failed reads throw, and LZF tables can be read. Worker copy of
+// ./h5-read-guard.ts and SlpReadError's message (./format-check.ts) - KEEP IN
+// LOCKSTEP. The main thread rebuilds the SlpReadError from \`readError\`.
+var LZF_FILTER_ID = 32000;
+var LZF_PLUGIN_FILE = 'libH5Zlzf.so';
+var MEMFS_PLUGIN_DIR = '/sleap-io-h5plugins';
+var LZF_PLUGIN_BASE64 = '${LZF_PLUGIN_BASE64}';
+var BUILTIN_HDF5_FILTERS = [1, 2, 3, 4, 5, 6];
+var HDF5_FILTER_NAMES = {
+  307: 'bzip2', 32000: 'LZF', 32001: 'Blosc', 32004: 'LZ4', 32008: 'Bitshuffle',
+  32013: 'ZFP', 32015: 'Zstandard', 32017: 'SZ', 32026: 'Blosc2'
+};
+var registeredFilters = [];
+
+function readErrorWorker(datasetPath, attribute, filter, filterMissing) {
+  var where = attribute ? "the attribute '" + attribute + "' of '" + datasetPath + "'" : "'" + datasetPath + "'";
+  var hint = 'Re-save the file with Python sleap-io using compression="gzip" (or no compression) to open it here.';
+  var message;
+  if (filter && filterMissing) {
+    message = "Can't read an HDF5 file: " + where + ' uses ' + filter.name + ' compression (HDF5 filter ' + filter.id + "), which sleap-io.js can't read. " + hint;
+  } else if (filter) {
+    message = "Can't read an HDF5 file: reading " + where + ' failed. It uses ' + filter.name + ' compression: the file may be damaged, or the ' + filter.name + ' filter failed to load. ' + hint;
+  } else {
+    message = "Can't read an HDF5 file: reading " + where + ' failed. The file may be damaged or truncated, or a remote read failed.';
+  }
+  var err = new Error(message);
+  err.name = 'SlpReadError';
+  err.readError = { datasetPath: datasetPath, attribute: attribute, filter: filter, filterMissing: !!(filter && filterMissing) };
+  return err;
+}
+
+function zeroBufferWorker(M, ptr, nbytes) {
+  try {
+    var start = Number(ptr);
+    var n = nbytes();
+    if (M.HEAPU8 && start > 0 && n > 0) M.HEAPU8.fill(0, start, start + n);
+  } catch (e) { /* best effort */ }
+}
+
+function filterOfWorker(M, fileId, path) {
+  var filters = [];
+  try { filters = (M.get_dataset_filters && M.get_dataset_filters(fileId, path)) || []; } catch (e) { return { filter: null, missing: false }; }
+  var extra = filters.filter(function(f) { return BUILTIN_HDF5_FILTERS.indexOf(Number(f.id)) < 0; });
+  var missing = extra.find(function(f) { return registeredFilters.indexOf(Number(f.id)) < 0; });
+  var pick = missing || extra[0];
+  if (!pick) return { filter: null, missing: false };
+  var id = Number(pick.id);
+  var stored = pick.name ? String(pick.name).trim() : '';
+  return { filter: { id: id, name: HDF5_FILTER_NAMES[id] || stored || ('HDF5 filter ' + id) }, missing: !!missing };
+}
+
+function guardH5ReadsWorker(M) {
+  if (!M || M.__sleapIoReadGuard || typeof M.get_dataset_data !== 'function') return;
+  M.__sleapIoReadGuard = true;
+  var readDataset = M.get_dataset_data;
+  M.get_dataset_data = function(fileId, path, count, offset, strides, ptr) {
+    var fail = function() {
+      zeroBufferWorker(M, ptr, function() {
+        var md = M.get_dataset_metadata && M.get_dataset_metadata(fileId, path);
+        var n = Array.isArray(count)
+          ? count.reduce(function(a, c) { return a * Number(c); }, 1)
+          : Number((md && md.total_size) || 0);
+        return Number((md && md.size) || 0) * n;
+      });
+      return filterOfWorker(M, fileId, String(path));
+    };
+    var status;
+    try {
+      status = readDataset(fileId, path, count, offset, strides, ptr);
+    } catch (e) {
+      // A plugin that fails on bad data can throw from inside the read: the
+      // LZF plugin then calls __errno_location, which h5wasm doesn't export.
+      var thrown = fail();
+      if (!thrown.filter) throw e;
+      throw readErrorWorker(String(path), null, thrown.filter, thrown.missing);
+    }
+    if (typeof status === 'number' && status < 0) {
+      var f = fail();
+      throw readErrorWorker(String(path), null, f.filter, f.missing);
+    }
+    return status;
+  };
+  var readAttribute = M.get_attribute_data;
+  if (typeof readAttribute === 'function') {
+    M.get_attribute_data = function(fileId, path, name, ptr) {
+      var status = readAttribute(fileId, path, name, ptr);
+      if (typeof status === 'number' && status < 0) {
+        zeroBufferWorker(M, ptr, function() {
+          var md = M.get_attribute_metadata && M.get_attribute_metadata(fileId, path, name);
+          return Number((md && md.size) || 0) * Number((md && md.total_size) || 0);
+        });
+        throw readErrorWorker(String(path), String(name), null, false);
+      }
+      return status;
+    };
+  }
+}
+
+// Register the embedded LZF plugin (compiled asynchronously up front, so
+// HDF5's later dlopen needs no synchronous WebAssembly compile). On failure the
+// module is left as it was and LZF datasets fail with a clear SlpReadError.
+async function registerLzfPluginWorker(M) {
+  var fs = M && M.FS;
+  if (!fs || typeof M.insert_plugin_search_path !== 'function') return false;
+  try {
+    if (fs.mkdirTree) fs.mkdirTree(MEMFS_PLUGIN_DIR);
+    var text = atob(LZF_PLUGIN_BASE64);
+    var bytes = new Uint8Array(text.length);
+    for (var i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i);
+    if (typeof fs.createPreloadedFile === 'function') {
+      await new Promise(function(resolve, reject) {
+        fs.createPreloadedFile(MEMFS_PLUGIN_DIR, LZF_PLUGIN_FILE, bytes, true, false, resolve, reject);
+      });
+    } else {
+      fs.writeFile(MEMFS_PLUGIN_DIR + '/' + LZF_PLUGIN_FILE, bytes);
+    }
+    var paths = (M.get_plugin_search_paths && M.get_plugin_search_paths()) || [];
+    if (paths.indexOf(MEMFS_PLUGIN_DIR) < 0 && M.insert_plugin_search_path(MEMFS_PLUGIN_DIR, 0) < 0) return false;
+    return true;
+  } catch (e) {
+    console.warn('[sleap-io] Could not register the HDF5 LZF filter:', e);
+    return false;
   }
 }
 
@@ -327,7 +453,9 @@ async function initH5Wasm(h5wasmUrl) {
   importScripts(url);
 
   // Wait for module to be ready
-  await h5wasm.ready;
+  const M = await h5wasm.ready;
+  guardH5ReadsWorker(M);
+  if (await registerLzfPluginWorker(M)) registeredFilters.push(LZF_FILTER_ID);
   h5wasmModule = h5wasm;
   // FS is exposed directly on h5wasm module after ready
   FS = h5wasm.FS;

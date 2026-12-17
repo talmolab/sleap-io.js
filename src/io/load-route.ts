@@ -6,7 +6,7 @@
  */
 
 import type { Labels } from "../model/labels.js";
-import { SlpFormatError } from "../codecs/slp/format-check.js";
+import { SlpFormatError, SlpReadError } from "../codecs/slp/format-check.js";
 import { SlpPointSpanError } from "../codecs/slp/point-spans.js";
 import {
   StreamingIncompleteError,
@@ -31,7 +31,9 @@ export type StreamingReader = (
  * - in `"auto"` mode, when the worker fails for another reason.
  *
  * A file the readers refuse (`SlpFormatError`, `SlpPointSpanError`) is
- * rethrown: the main-thread reader would refuse it the same way.
+ * rethrown: the main-thread reader would refuse it the same way. Except, in
+ * `"auto"` mode, an `SlpReadError` that isn't a missing compression filter:
+ * the main thread reads the file again.
  */
 export async function readStreamingOrNull(
   source: string | ArrayBuffer | Uint8Array | File,
@@ -44,9 +46,17 @@ export async function readStreamingOrNull(
     return await read(source, { ...options, failIfIncomplete: auto });
   } catch (e) {
     if (e instanceof StreamingIncompleteError) return null;
+    // A failed read that isn't a missing filter may be the worker's own
+    // (e.g. a remote range read): the main thread reads the file again.
+    const workerRead = e instanceof SlpReadError && !e.filterMissing;
     // A bad file is not a worker failure: the main-thread reader would
     // reject it the same way, so don't read it twice.
-    if (e instanceof SlpPointSpanError || e instanceof SlpFormatError) throw e;
+    if (
+      !(auto && workerRead) &&
+      (e instanceof SlpPointSpanError || e instanceof SlpFormatError)
+    ) {
+      throw e;
+    }
     if (!auto) throw e;
     // Redact: the raw error can embed ?token= / userinfo (a remote URL).
     console.warn(

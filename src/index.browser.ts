@@ -198,7 +198,11 @@ export {
   SlpViewOnlyError,
   LOSSLESS_FORMAT3_ASKS,
 } from "./codecs/slp/format3.js";
-export { SlpTableError } from "./codecs/slp/format-check.js";
+export {
+  SlpTableError,
+  SlpReadError,
+  type HdfFilterInfo,
+} from "./codecs/slp/format-check.js";
 // How files older than SLP format 3.0 have their points cleaned up on read.
 export { LEGACY_HIDDEN_MODES } from "./codecs/slp/legacy-points.js";
 export type {

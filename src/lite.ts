@@ -56,7 +56,7 @@ import {
   PARTLY_READ_GROUPS,
   unreadMembers,
 } from "./codecs/slp/format3.js";
-import { checkSlpFormat } from "./codecs/slp/format-check.js";
+import { checkSlpFormat, withLabelsPath } from "./codecs/slp/format-check.js";
 import {
   CARRIED_TABLES,
   type DatasetInfo,
@@ -108,7 +108,11 @@ export {
   SlpViewOnlyError,
   LOSSLESS_FORMAT3_ASKS,
 } from "./codecs/slp/format3.js";
-export { SlpTableError } from "./codecs/slp/format-check.js";
+export {
+  SlpTableError,
+  SlpReadError,
+  type HdfFilterInfo,
+} from "./codecs/slp/format-check.js";
 export type {
   Format3Access,
   Format3Option,
@@ -756,6 +760,8 @@ export async function loadSlpMetadata(
           }
         : {}),
     };
+  } catch (e) {
+    throw withLabelsPath(e, options?.filename ?? "slp-data.slp");
   } finally {
     file.close();
   }

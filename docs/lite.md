@@ -52,6 +52,9 @@ application can ask the user before a full read.
 **Throws:** `SlpFormatError` (exported from the lite build too) for a file in a
 format this version cannot read: format 4 or higher, or a `required_features`
 attribute that names an unknown feature. `validateSlpBuffer` throws it as well.
+`SlpReadError` (a subclass, also exported) when a dataset it reads uses a
+compression filter jsfive can't decode. LZF (Python sleap-io's
+`compression="lzf"`) and gzip are read.
 See [Format 3.0 files, and formats this version cannot read](usage.md#format-30-files-and-formats-this-version-cannot-read).
 
 ### `loadSlpPreview(source, options?)`

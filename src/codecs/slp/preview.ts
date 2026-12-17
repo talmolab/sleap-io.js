@@ -9,6 +9,7 @@ import {
   createPreviewFrameFromVideoFrame,
 } from "../../model/preview.js";
 import type { StreamingH5File } from "./h5-streaming.js";
+import { rethrowReadError } from "./format-check.js";
 import {
   getValue,
   isGroup,
@@ -206,7 +207,8 @@ export async function readPreviewStreaming(
       }
     }
     return out;
-  } catch {
+  } catch (e) {
+    rethrowReadError(e);
     return [];
   }
 }
