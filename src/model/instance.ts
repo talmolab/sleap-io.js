@@ -1,7 +1,12 @@
 import type { Skeleton, Node } from "./skeleton.js";
 import type { Identity } from "./identity.js";
 import type { Embedding } from "./embedding.js";
-import type { RecordMetadata } from "./record-metadata.js";
+import {
+  checkPointMetadata,
+  copyPointMetadata,
+  type PointMetadata,
+  type RecordMetadata,
+} from "./record-metadata.js";
 
 // Late-binding factory to avoid circular imports with centroid.ts.
 // Set by centroid.ts when it is imported.
@@ -280,6 +285,14 @@ export class Instance {
    * writes format 3.0 for them (see `slpVersion` on `saveSlpToBytes`).
    */
   metadata: RecordMetadata = {};
+  /**
+   * Per-point values by key, one value per point (see {@link PointMetadata}),
+   * stored by SLP format 3.0 in `/points/metadata` (user instances) or
+   * `/pred_points/metadata` (predicted instances). The 2.x layout cannot
+   * store them, so a save writes format 3.0 for them. A column must keep one
+   * value per point: change it along with the points.
+   */
+  pointMetadata: PointMetadata = {};
 
   // Columnar keypoint storage (retained). Built once at construction from the
   // transient `Point[]`/dict, which is then discarded. `points` reads/writes go
@@ -300,6 +313,8 @@ export class Instance {
     fromPredicted?: PredictedInstance | null;
     trackingScore?: number;
     metadata?: RecordMetadata;
+    /** Per-point metadata, one value per point; the columns are copied. */
+    pointMetadata?: PointMetadata;
   }) {
     this.skeleton = options.skeleton;
     this.track = options.track ?? null;
@@ -320,6 +335,10 @@ export class Instance {
       pts = pointsFromDict(options.points, options.skeleton);
     }
     this._ingest(pts);
+    if (options.pointMetadata) {
+      checkPointMetadata(options.pointMetadata, this._n);
+      this.pointMetadata = copyPointMetadata(options.pointMetadata);
+    }
   }
 
   /** Pack a transient `Point[]` into the columnar typed-array storage. */
@@ -433,6 +452,8 @@ export class Instance {
     fromPredicted?: PredictedInstance | null;
     trackingScore?: number;
     metadata?: RecordMetadata;
+    /** Taken as is (the readers build it for this instance). */
+    pointMetadata?: PointMetadata;
   }): Instance {
     const inst = Object.create(Instance.prototype) as Instance;
     inst.skeleton = opts.skeleton;
@@ -441,6 +462,7 @@ export class Instance {
     inst.trackingScore = opts.trackingScore ?? 0;
     // Object.create skips the field initializers.
     inst.metadata = opts.metadata ?? {};
+    inst.pointMetadata = opts.pointMetadata ?? {};
     inst._labeled = null;
     inst._fillFromColumns(opts.columns, opts.start, opts.end, false);
     return inst;
@@ -509,6 +531,8 @@ export class Instance {
     track?: Track | null;
     fromPredicted?: PredictedInstance | null;
     trackingScore?: number;
+    /** Per-point metadata, one value per row of `pointsData`. */
+    pointMetadata?: PointMetadata;
   }): Instance {
     return new Instance({
       points: pointsFromArray(options.pointsData, options.skeleton.nodeNames),
@@ -516,6 +540,7 @@ export class Instance {
       track: options.track ?? null,
       fromPredicted: options.fromPredicted ?? null,
       trackingScore: options.trackingScore,
+      pointMetadata: options.pointMetadata,
     });
   }
 
@@ -807,6 +832,8 @@ export class PredictedInstance extends Instance {
     trackingScore?: number;
     fromPredicted?: PredictedInstance | null;
     metadata?: RecordMetadata;
+    /** Per-point metadata, one value per point; the columns are copied. */
+    pointMetadata?: PointMetadata;
   }) {
     const { score = 0, ...rest } = options;
     const pts = Array.isArray(rest.points)
@@ -822,6 +849,7 @@ export class PredictedInstance extends Instance {
       trackingScore: rest.trackingScore,
       fromPredicted: rest.fromPredicted,
       metadata: rest.metadata,
+      pointMetadata: rest.pointMetadata,
     });
     this.score = score;
   }
@@ -844,6 +872,8 @@ export class PredictedInstance extends Instance {
     track?: Track | null;
     score?: number;
     trackingScore?: number;
+    /** Per-point metadata, one value per row of `pointsData`. */
+    pointMetadata?: PointMetadata;
   }): PredictedInstance {
     return new PredictedInstance({
       points: predictedPointsFromArray(
@@ -854,6 +884,7 @@ export class PredictedInstance extends Instance {
       track: options.track ?? null,
       score: options.score,
       trackingScore: options.trackingScore,
+      pointMetadata: options.pointMetadata,
     });
   }
 
@@ -883,6 +914,8 @@ export class PredictedInstance extends Instance {
     trackingScore?: number;
     fromPredicted?: PredictedInstance | null;
     metadata?: RecordMetadata;
+    /** Taken as is (the readers build it for this instance). */
+    pointMetadata?: PointMetadata;
   }): PredictedInstance {
     const inst = Object.create(
       PredictedInstance.prototype,
@@ -894,6 +927,7 @@ export class PredictedInstance extends Instance {
     inst.score = opts.score ?? 0;
     // Object.create skips the field initializers.
     inst.metadata = opts.metadata ?? {};
+    inst.pointMetadata = opts.pointMetadata ?? {};
     inst._labeled = null;
     inst._fillFromColumns(opts.columns, opts.start, opts.end, true);
     return inst;

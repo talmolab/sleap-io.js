@@ -8,16 +8,20 @@
  * except that h5wasm cannot write HDF5 booleans: flags are written as `uint8`,
  * which Python's reading rules accept ("any numeric dtype is accepted").
  *
- * Record metadata (`<table>/metadata/<key>/{values,present}`) follows
- * Python's kinds and placeholders. A boolean key is written as `uint8` with
- * the attribute `kind = "bool"`, which this library's readers honour; Python
- * sleap-io reads such a key as the integers 0 and 1.
+ * Record and per-point metadata (`<table>/metadata/<key>/{values,present}`)
+ * follow Python's kinds and placeholders. A boolean key is written as `uint8`
+ * with the attribute `kind = "bool"`, which this library's readers honour;
+ * Python sleap-io reads such a key as the integers 0 and 1.
  */
 
-import type {
-  MetadataColumn,
-  MetadataKind,
-  RecordMetadata,
+import {
+  isMissingPointValue,
+  type MetadataColumn,
+  type MetadataKind,
+  mixMetadataKinds,
+  type PointMetadata,
+  pointMetadataKind,
+  type RecordMetadata,
 } from "../../model/record-metadata.js";
 import type { CarriedColumn } from "./column-carry.js";
 
@@ -311,6 +315,104 @@ export function metadataColumnsOf(
         present[row] = 1;
       });
       values = numbers;
+    }
+    out[key] = {
+      kind,
+      values,
+      present: present.every((p) => p === 1) ? null : present,
+    };
+  }
+  return out;
+}
+
+/**
+ * Build the per-point metadata columns of a point table (`points` or
+ * `pred_points`) from the instances owning its rows, as Python sleap-io does:
+ * each instance owns one row per point, in order; one kind per key across the
+ * table (`int` and `float` mix as `float`); a point without a value (null,
+ * undefined or NaN) gets a placeholder (`false`, `0`, NaN or `""`); `present`
+ * only when some point lacks the key; keys no point holds are not written.
+ * A column that holds no value at all (for example a `Float64Array` of NaN)
+ * counts as missing whatever the key's kind.
+ *
+ * An owner writes `rows` rows (default `length`): the point writers write one
+ * row per skeleton node, padding or truncating an instance whose point count
+ * differs. Its columns, one value per point (`length`), are cut or padded to
+ * those rows the same way, so later owners' values stay on their points.
+ *
+ * @param instances The instances owning the table's rows, in row order.
+ * @param table The table name, for messages.
+ * @param kindOf The kind a key was read as, if known (see
+ *   {@link metadataColumnsOf}).
+ * @throws {RangeError} If a column does not have one value per point.
+ * @throws {TypeError} If a key mixes kinds, naming the table and key.
+ */
+export function pointMetadataColumnsOf(
+  instances: ReadonlyArray<{
+    pointMetadata?: PointMetadata | null;
+    readonly length: number;
+    readonly rows?: number;
+  }>,
+  table: string,
+  kindOf?: (key: string) => MetadataKind | undefined,
+): Record<string, MetadataColumn> {
+  const kinds = new Map<string, MetadataKind>();
+  let n = 0;
+  for (const instance of instances) {
+    const nPoints = instance.length;
+    const rows = instance.rows ?? nPoints;
+    n += rows;
+    for (const [key, values] of Object.entries(instance.pointMetadata ?? {})) {
+      if (values.length !== nPoints) {
+        throw new RangeError(
+          `The point metadata key "${key}" of /${table} has ${values.length} ` +
+            `value(s) on an instance with ${nPoints} point(s); every column ` +
+            "needs one value per point.",
+        );
+      }
+      const kind = pointMetadataKind(values, key);
+      if (kind === null) continue;
+      const seen = kinds.get(key);
+      const mixed = mixMetadataKinds(seen, kind);
+      if (mixed === null) {
+        throw new TypeError(
+          `The point metadata key "${key}" of /${table} holds values of ` +
+            `different kinds (${seen} and ${kind}); every point must hold one ` +
+            "kind (bool, int, float or str) per key.",
+        );
+      }
+      kinds.set(key, mixed);
+    }
+  }
+  const out: Record<string, MetadataColumn> = {};
+  for (const [key, seenKind] of kinds) {
+    const kind =
+      seenKind === "int" && kindOf?.(key) === "float" ? "float" : seenKind;
+    const present = new Uint8Array(n);
+    const values: Array<number | string> = new Array(n).fill(
+      kind === "str" ? "" : kind === "float" ? Number.NaN : 0,
+    );
+    let row = 0;
+    for (const instance of instances) {
+      const column = instance.pointMetadata?.[key];
+      const rows = instance.rows ?? instance.length;
+      if (column) {
+        const end = Math.min(column.length, rows);
+        for (let i = 0; i < end; i++) {
+          const v = column[i];
+          if (isMissingPointValue(v)) continue;
+          values[row + i] =
+            kind === "str"
+              ? String(v)
+              : kind === "bool"
+                ? v
+                  ? 1
+                  : 0
+                : Number(v);
+          present[row + i] = 1;
+        }
+      }
+      row += rows;
     }
     out[key] = {
       kind,

@@ -1174,6 +1174,18 @@ export function inPlacePayload(update: LabelTableUpdate): {
       present: number[] | null;
     }> = [];
     const metadataPresence: Array<{ path: string; present: boolean }> = [];
+    // Per-point metadata is not patched in place: labels holding any go to a
+    // full save, and the worker refuses a file holding any (its keys must
+    // match this empty list).
+    for (const name of ["points", "pred_points"] as const) {
+      if (Object.keys(update.metadata?.[name] ?? {}).length > 0) {
+        throw new Error(
+          `in-place save: per-point metadata ("${name}/metadata") is not ` +
+            "patched in place — re-save the whole file instead",
+        );
+      }
+      metadataKeys[name] = [];
+    }
     for (const name of ["instances", "frames"] as const) {
       const meta = update.metadata?.[name] ?? {};
       metadataKeys[name] = Object.keys(meta);

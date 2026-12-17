@@ -63,10 +63,11 @@ import {
   checkMetadataColumns,
   chooseFormat3Access,
   type Format3Option,
-  metadataKindsOf,
   isFormat3,
   metadataColumn,
+  metadataKeysByTable,
   metadataKindFromH5,
+  metadataKindsByTable,
   PARTLY_READ_GROUPS,
   type SlpSourceFormat,
   unreadMembers,
@@ -75,6 +76,7 @@ import {
   type MetadataColumns,
   metadataKeys,
   metadataRecord,
+  pointMetadataOf,
 } from "../../model/record-metadata.js";
 import {
   markFrameSource,
@@ -850,6 +852,8 @@ export async function readFromStreamingFile(
         negativeFrames,
         instanceMetadata: format3?.instanceMetadata,
         frameMetadata: format3?.frameMetadata,
+        pointMetadata: format3?.pointMetadata,
+        predPointMetadata: format3?.predPointMetadata,
         sourceFormat: format3?.sourceFormat,
       })
     : undefined;
@@ -876,6 +880,8 @@ export async function readFromStreamingFile(
         instanceRows,
         instanceMetadata: format3?.instanceMetadata,
         frameMetadata: format3?.frameMetadata,
+        pointMetadata: format3?.pointMetadata,
+        predPointMetadata: format3?.predPointMetadata,
       });
   if (labeledFrames) {
     markNegativeFrames(labeledFrames, negativeFrames, framesData, videos);
@@ -2550,6 +2556,11 @@ async function membersStreaming(
  * `readMetadataColumns` in read.ts: members that are not a group with a 1-D
  * `values` dataset of a supported kind are ignored.
  *
+ * With `keysOnly`, the columns hold the keys and kinds alone: their rows are
+ * checked from the datasets' shapes and no value is fetched, so `values` and
+ * `present` are only good for their `length` (for the summary of a table the
+ * reader skips, never for building records).
+ *
  * @throws {Error} When a key does not have one row per record.
  */
 async function readMetadataColumnsStreaming(
@@ -2557,6 +2568,7 @@ async function readMetadataColumnsStreaming(
   table: string,
   rows: number,
   labelsPath: string,
+  keysOnly = false,
 ): Promise<MetadataColumns | null> {
   const base = `${table}/${METADATA_SUBGROUP}`;
   const columns: MetadataColumns = {};
@@ -2575,6 +2587,21 @@ async function readMetadataColumnsStreaming(
         : undefined;
     const kind = metadataKindFromH5(md, kindAttr);
     if (kind === null) continue;
+    if (keysOnly) {
+      const lengthOf = (shape: number[] | null | undefined) => ({
+        length: shape?.[0] ?? 0,
+      });
+      columns[key] = {
+        kind,
+        values: lengthOf(meta.shape),
+        present: datasets.includes("present")
+          ? lengthOf(
+              (await file.getDatasetMeta(`${base}/${key}/present`)).shape,
+            )
+          : null,
+      };
+      continue;
+    }
     const values = (await file.getDatasetValue(`${base}/${key}/values`)).value;
     const present = datasets.includes("present")
       ? (await file.getDatasetValue(`${base}/${key}/present`)).value
@@ -2592,6 +2619,9 @@ interface Format3ReadStreaming {
   instanceMetadata: MetadataColumns | null;
   frameMetadata: MetadataColumns | null;
   bboxMetadata: MetadataColumns | null;
+  /** Per-point metadata of `/points` and `/pred_points`, by point row. */
+  pointMetadata: MetadataColumns | null;
+  predPointMetadata: MetadataColumns | null;
 }
 
 /**
@@ -2661,6 +2691,37 @@ async function readFormat3Streaming(
         labelsPath,
       )
     : null;
+  const pointMetadata = await readMetadataColumnsStreaming(
+    file,
+    "points",
+    columnLength(pointsData),
+    labelsPath,
+  );
+  // Without `/pred_points` read (`userInstancesOnly`), its row count comes
+  // from the dataset's shape, and its keys and kinds are listed for the
+  // summary without fetching their values.
+  const nPredPoints = predPointsData
+    ? columnLength(predPointsData)
+    : root.includes("pred_points") &&
+        (await membersStreaming(file, "pred_points", "Dataset")).includes("x")
+      ? ((await file.getDatasetMeta("pred_points/x")).shape?.[0] ?? 0)
+      : 0;
+  const predPointMetadata = root.includes("pred_points")
+    ? await readMetadataColumnsStreaming(
+        file,
+        "pred_points",
+        nPredPoints,
+        labelsPath,
+        !predPointsData,
+      )
+    : null;
+  const metadata = {
+    instances: instanceMetadata,
+    frames: frameMetadata,
+    bboxes: bboxMetadata,
+    points: pointMetadata,
+    pred_points: predPointMetadata,
+  };
   const unknown: string[] = [];
   for (const table of [
     "frames",
@@ -2704,32 +2765,28 @@ async function readFormat3Streaming(
       }),
       ...(await unreadByStreaming(file, root)),
       ...unreadGroups,
-      ...(await uncarriedMembersStreaming(file, {
-        instances: instanceMetadata,
-        frames: frameMetadata,
-        bboxes: bboxMetadata,
-      })),
+      ...(await uncarriedMembersStreaming(file, metadata)),
     ],
     unlabeledUserPoints: countUnlabeledPoints(pointsData),
     unlabeledPredictedPoints: countUnlabeledPoints(
       predPointsData ?? tables.predPointFlags ?? undefined,
     ),
-    metadataKeys: {
-      instances: metadataKeys(instanceMetadata),
-      frames: metadataKeys(frameMetadata),
-      bboxes: metadataKeys(bboxMetadata),
-    },
+    metadataKeys: metadataKeysByTable(metadata),
     unknownColumns: unknown,
   });
   return {
-    sourceFormat: chooseFormat3Access(labelsPath, summary, tables.choice, {
-      instances: metadataKindsOf(instanceMetadata),
-      frames: metadataKindsOf(frameMetadata),
-      bboxes: metadataKindsOf(bboxMetadata),
-    }),
+    sourceFormat: chooseFormat3Access(
+      labelsPath,
+      summary,
+      tables.choice,
+      metadataKindsByTable(metadata),
+    ),
     instanceMetadata,
     frameMetadata,
     bboxMetadata,
+    pointMetadata,
+    // Listed without values when `/pred_points` was not read.
+    predPointMetadata: predPointsData ? predPointMetadata : null,
   };
 }
 
@@ -2991,6 +3048,9 @@ function buildLabeledFrames(options: {
   /** Format 3.0 record metadata, by `/instances` and `/frames` row. */
   instanceMetadata?: MetadataColumns | null;
   frameMetadata?: MetadataColumns | null;
+  /** Format 3.0 per-point metadata, by `/points` and `/pred_points` row. */
+  pointMetadata?: MetadataColumns | null;
+  predPointMetadata?: MetadataColumns | null;
 }): LabeledFrame[] {
   const frames: LabeledFrame[] = [];
   const {
@@ -3005,6 +3065,8 @@ function buildLabeledFrames(options: {
     userInstancesOnly = false,
     instanceMetadata,
     frameMetadata,
+    pointMetadata,
+    predPointMetadata,
   } = options;
   const frameIds = (framesData.frame_id ?? []) as number[];
   const videoIdToIndex = buildVideoIdMap(framesData, videos);
@@ -3076,6 +3138,7 @@ function buildLabeledFrames(options: {
           track,
           trackingScore,
           metadata,
+          pointMetadata: pointMetadataOf(pointMetadata, pointStart, pointEnd),
         });
         if (formatId < 1.1) {
           instance.points.forEach((point) => {
@@ -3095,6 +3158,11 @@ function buildLabeledFrames(options: {
           score,
           trackingScore,
           metadata,
+          pointMetadata: pointMetadataOf(
+            predPointMetadata,
+            pointStart,
+            pointEnd,
+          ),
         });
         if (formatId < 1.1) {
           instance.points.forEach((point) => {

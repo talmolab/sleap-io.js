@@ -28,6 +28,16 @@ Writes these small synthetic files next to this script:
   with its frame embedded, then its embedded group renamed `/video2`, as after
   removing videos from a package. `/frames/video` holds the list index (0),
   which no longer matches the group number.
+- `format3_point_metadata.slp`: the pose labels with per-point metadata
+  (`/points/metadata/<key>` and `/pred_points/metadata/<key>`, sleap-io PR
+  650) of every kind: dense and sparse keys, `None` and NaN for points
+  without a value, `int` widened to `float` across instances, and a key held
+  by one table only; plus members of `points/metadata` that readers ignore.
+  Written with sleap-io main at the merge of PR 650 (f377757), which has
+  `Instance.point_metadata`:
+
+      uv run --with "sleap-io @ git+https://github.com/talmolab/sleap-io@f377757" \
+          python tests/data/slp/gen_format3_pose_fixture.py format3_point_metadata.slp
 
 The committed fixtures were written with Python sleap-io 0.10.0 from the
 `release/0.10` branch (commit fe4f91c7b), which is not on PyPI yet:
@@ -36,7 +46,8 @@ The committed fixtures were written with Python sleap-io 0.10.0 from the
         python tests/data/slp/gen_format3_pose_fixture.py
 
 The script asks for each layout explicitly (see `save_as`) and stops if a file
-on disk is not in the layout it asked for.
+on disk is not in the layout it asked for. Name fixtures on the command line
+to write only those.
 """
 
 from __future__ import annotations
@@ -45,6 +56,7 @@ import inspect
 import json
 import os
 import shutil
+import sys
 from pathlib import Path
 
 import h5py
@@ -181,6 +193,55 @@ def make_metadata_fixture(path: Path) -> None:
             "values", data=np.zeros((5, 2))
         )
         f["frames/metadata"].create_group("no_values")
+
+
+def make_point_metadata_fixture(path: Path) -> None:
+    """Write `format3_point_metadata.slp` (see the module docstring)."""
+    assert hasattr(sio.Instance, "point_metadata"), (
+        "format3_point_metadata.slp needs a sleap-io with per-point metadata "
+        "(sleap-io PR 650)"
+    )
+    labels = make_labels()
+    f0, f5, f2, _ = labels.labeled_frames
+    user0, pred0 = f0.instances
+    source, corrected = f5.instances
+    (pred2,) = f2.instances
+    user0.point_metadata.update(
+        {
+            "conf": [0.5, 0.25, None],
+            "in_crop": np.array([True, True, False]),
+            "source_id": [10, 20, 30],
+            "tag": ["a", None, "c"],
+        }
+    )
+    corrected.point_metadata.update(
+        {"conf": [1, 2, 3], "in_crop": np.array([False, True, True])}
+    )
+    pred0.point_metadata.update(
+        {
+            "p_visible": np.array([0.875, np.nan, 0.75]),
+            "rank": [1, 2, 3],
+            "note": ["clear", "occluded", "clear"],
+        }
+    )
+    pred2.point_metadata.update({"p_visible": [0.5, 0.5, 0.5]})
+    # `source` (a prediction) holds no point metadata.
+    assert not source.point_metadata
+    save_as(labels, path, "v3")
+    with h5py.File(path, "r+") as f:
+        assert "metadata" in f["points"] and "metadata" in f["pred_points"]
+        # Members of `metadata/` that are not a key: readers ignore them.
+        f["points/metadata"].create_dataset("loose", data=np.zeros(3))
+        f["points/metadata"].create_group("no_values")
+        f["pred_points/metadata"].create_group("two_d").create_dataset(
+            "values", data=np.zeros((9, 2))
+        )
+    check = sio.load_slp(str(path))
+    assert check.labeled_frames[0].instances[0].point_metadata["tag"].tolist() == [
+        "a",
+        None,
+        "c",
+    ]
 
 
 def make_defaults_fixture(path: Path) -> None:
@@ -355,7 +416,14 @@ def make_embedded_fixture(path: Path) -> None:
     print(f"{path.name}: format_id 3, embedded under /video2 at index 0")
 
 
-def main() -> None:
+def main(only: list[str]) -> None:
+    if only:
+        makers = {"format3_point_metadata.slp": make_point_metadata_fixture}
+        for name in only:
+            makers[name](HERE / name)
+            assert_no_machine_paths(HERE / name)
+        print("sleap-io", sio.__version__)
+        return
     save_as(make_labels(), HERE / "format3_pose.slp", "v3")
     save_as(make_labels(), HERE / "format3_pose.v2.slp", "v2")
 
@@ -378,6 +446,7 @@ def main() -> None:
     make_bad_frame_id_fixture(HERE / "format3_bad_frame_id.slp")
     make_events_fixture(HERE / "format3_events.slp")
     make_embedded_fixture(HERE / "format3_embedded.pkg.slp")
+    make_point_metadata_fixture(HERE / "format3_point_metadata.slp")
 
     for name in (
         "format3_pose.slp",
@@ -411,8 +480,9 @@ WRITTEN = (
     "format3_bad_frame_id.slp",
     "format3_events.slp",
     "format3_embedded.pkg.slp",
+    "format3_point_metadata.slp",
 )
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1:])

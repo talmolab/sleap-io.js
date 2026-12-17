@@ -2,11 +2,11 @@
  * Opening SLP format 3.0 files: what the caller wants a save to do with them.
  *
  * Format 3.0 (Python sleap-io 0.10) can store what the 2.x layout cannot:
- * points marked as not labelled, metadata on instances, frames and bounding
- * boxes, and columns added by newer writers. sleap-io.js reads and writes both
- * layouts, and a save writes the 2.x layout unless the labels need format 3.0
- * (see `slpVersion` on the writers). Every reader takes a `format3` option
- * that says what a later save may do with a 3.0 file:
+ * points marked as not labelled, metadata on points, instances, frames and
+ * bounding boxes, and columns added by newer writers. sleap-io.js reads and
+ * writes both layouts, and a save writes the 2.x layout unless the labels
+ * need format 3.0 (see `slpVersion` on the writers). Every reader takes a
+ * `format3` option that says what a later save may do with a 3.0 file:
  *
  * - `format3: "keep"`, or no option: load it editable; a save keeps format
  *   3.0 (the labels and their records are marked `access: "keep"`). Without
@@ -66,8 +66,12 @@ export interface Format3Summary {
   unlabeledUserPoints: number;
   /** Of {@link unlabeledPoints}, those of predicted instances. */
   unlabeledPredictedPoints: number;
-  /** Metadata keys stored per table. */
-  metadataKeys: { instances: string[]; frames: string[]; bboxes: string[] };
+  /**
+   * Metadata keys stored per table: record metadata of `instances`, `frames`
+   * and `bboxes`, and per-point metadata of user points (`points`) and
+   * predicted points (`pred_points`).
+   */
+  metadataKeys: Record<MetadataTableName, string[]>;
   /** Columns this version does not know, as paths like `points/foo`. */
   unknownColumns: string[];
   /**
@@ -99,12 +103,36 @@ export interface SlpSourceFormat {
   metadataKinds?: MetadataKindsByTable;
 }
 
+/**
+ * The tables of a format 3.0 file that hold metadata columns
+ * (`<table>/metadata/<key>`): record metadata of instances, frames and
+ * bounding boxes, and per-point metadata of user and predicted points.
+ */
+export const METADATA_TABLE_NAMES = [
+  "instances",
+  "frames",
+  "bboxes",
+  "points",
+  "pred_points",
+] as const;
+
+/** A table that holds metadata columns (see {@link METADATA_TABLE_NAMES}). */
+export type MetadataTableName = (typeof METADATA_TABLE_NAMES)[number];
+
 /** The kind of each metadata key, per table. */
-export interface MetadataKindsByTable {
-  instances: Record<string, MetadataKind>;
-  frames: Record<string, MetadataKind>;
-  bboxes: Record<string, MetadataKind>;
-}
+export type MetadataKindsByTable = Record<
+  MetadataTableName,
+  Record<string, MetadataKind>
+>;
+
+/** What a table's metadata is called in messages. */
+const METADATA_TABLE_WORDS: Record<MetadataTableName, string> = {
+  instances: "instance",
+  frames: "frame",
+  bboxes: "bounding box",
+  points: "point",
+  pred_points: "predicted point",
+};
 
 /** `3` → `"3.0"`, so messages name formats the usual way. */
 function formatLabel(formatId: number): string {
@@ -125,11 +153,12 @@ export function describeDrops(summary: Format3Summary): string[] {
         "points with no location)",
     );
   }
-  for (const table of ["instances", "frames", "bboxes"] as const) {
+  for (const table of METADATA_TABLE_NAMES) {
     const keys = summary.metadataKeys[table];
     if (keys.length > 0) {
-      const what = table === "bboxes" ? "bounding box" : table.slice(0, -1);
-      drops.push(`${what} metadata (${keys.join(", ")})`);
+      drops.push(
+        `${METADATA_TABLE_WORDS[table]} metadata (${keys.join(", ")})`,
+      );
     }
   }
   if (summary.unknownColumns.length > 0) {
@@ -209,11 +238,14 @@ export class SlpViewOnlyError extends Error {
 function freezeSummary(summary: Format3Summary): Format3Summary {
   return Object.freeze({
     ...summary,
-    metadataKeys: Object.freeze({
-      instances: Object.freeze([...summary.metadataKeys.instances]),
-      frames: Object.freeze([...summary.metadataKeys.frames]),
-      bboxes: Object.freeze([...summary.metadataKeys.bboxes]),
-    }) as Format3Summary["metadataKeys"],
+    metadataKeys: Object.freeze(
+      Object.fromEntries(
+        METADATA_TABLE_NAMES.map((table) => [
+          table,
+          Object.freeze([...summary.metadataKeys[table]]),
+        ]),
+      ),
+    ) as Format3Summary["metadataKeys"],
     unknownColumns: Object.freeze([
       ...summary.unknownColumns,
     ]) as unknown as string[],
@@ -338,28 +370,29 @@ export function buildFormat3Summary(options: {
   formatId: number;
   unlabeledUserPoints: number;
   unlabeledPredictedPoints: number;
-  metadataKeys: { instances: string[]; frames: string[]; bboxes: string[] };
+  metadataKeys: Record<MetadataTableName, string[]>;
   unknownColumns: string[];
   unreadTables?: string[];
 }): Format3Summary {
   const unlabeledPoints =
     options.unlabeledUserPoints + options.unlabeledPredictedPoints;
-  const { instances, frames, bboxes } = options.metadataKeys;
+  const metadataKeys = Object.fromEntries(
+    METADATA_TABLE_NAMES.map((table) => [
+      table,
+      [...options.metadataKeys[table]].sort(),
+    ]),
+  ) as Record<MetadataTableName, string[]>;
   return {
     formatId: options.formatId,
     unlabeledPoints,
     unlabeledUserPoints: options.unlabeledUserPoints,
     unlabeledPredictedPoints: options.unlabeledPredictedPoints,
-    metadataKeys: {
-      instances: [...instances].sort(),
-      frames: [...frames].sort(),
-      bboxes: [...bboxes].sort(),
-    },
+    metadataKeys,
     unknownColumns: [...options.unknownColumns].sort(),
     unreadTables: [...(options.unreadTables ?? [])].sort(),
     lossless:
       unlabeledPoints === 0 &&
-      instances.length + frames.length + bboxes.length === 0 &&
+      METADATA_TABLE_NAMES.every((t) => metadataKeys[t].length === 0) &&
       options.unknownColumns.length === 0 &&
       (options.unreadTables ?? []).length === 0,
   };
@@ -401,15 +434,17 @@ export function chooseFormat3Access(
   // changed with setSourceAccess, never by mutating this object.
   const kinds =
     metadataKinds &&
-    Object.keys(metadataKinds.instances).length +
-      Object.keys(metadataKinds.frames).length +
-      Object.keys(metadataKinds.bboxes).length >
-      0
-      ? Object.freeze({
-          instances: Object.freeze({ ...metadataKinds.instances }),
-          frames: Object.freeze({ ...metadataKinds.frames }),
-          bboxes: Object.freeze({ ...metadataKinds.bboxes }),
-        })
+    METADATA_TABLE_NAMES.some(
+      (t) => Object.keys(metadataKinds[t] ?? {}).length > 0,
+    )
+      ? (Object.freeze(
+          Object.fromEntries(
+            METADATA_TABLE_NAMES.map((t) => [
+              t,
+              Object.freeze({ ...(metadataKinds[t] ?? {}) }),
+            ]),
+          ),
+        ) as MetadataKindsByTable)
       : undefined;
   return Object.freeze({
     formatId: summary.formatId,
@@ -559,6 +594,29 @@ export function metadataKindsOf(
     out[key] = column.kind;
   }
   return out;
+}
+
+/** The metadata columns a reader read, by table (absent tables have none). */
+export type MetadataColumnsByTable = Partial<
+  Record<MetadataTableName, MetadataColumns | null>
+>;
+
+/** The keys of each table's metadata columns, for the summary. */
+export function metadataKeysByTable(
+  columns: MetadataColumnsByTable,
+): Record<MetadataTableName, string[]> {
+  return Object.fromEntries(
+    METADATA_TABLE_NAMES.map((t) => [t, metadataKeys(columns[t])]),
+  ) as Record<MetadataTableName, string[]>;
+}
+
+/** The kinds of each table's metadata columns (see `SlpSourceFormat`). */
+export function metadataKindsByTable(
+  columns: MetadataColumnsByTable,
+): MetadataKindsByTable {
+  return Object.fromEntries(
+    METADATA_TABLE_NAMES.map((t) => [t, metadataKindsOf(columns[t])]),
+  ) as MetadataKindsByTable;
 }
 
 export { metadataKeys };
