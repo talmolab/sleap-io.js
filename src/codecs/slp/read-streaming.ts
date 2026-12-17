@@ -49,7 +49,12 @@ import {
   unknownTableColumns,
   unknownTableGroups,
 } from "./columnar-tables.js";
-import { checkSlpFormat, SlpFormatError } from "./format-check.js";
+import {
+  checkSlpFormat,
+  rethrowReadError,
+  SlpFormatError,
+  withLabelsPath,
+} from "./format-check.js";
 import { streamingUnreadMembers } from "./streaming-coverage.js";
 import {
   checkLegacyPointsOptions,
@@ -321,7 +326,8 @@ async function readCentroidsStreaming(
       try {
         const d = await file.getDatasetValue(`centroids/${name}`);
         return normalizeDatasetArray(d.value) as ArrayLike<number>;
-      } catch {
+      } catch (e) {
+        rethrowReadError(e);
         return [];
       }
     };
@@ -347,7 +353,8 @@ async function readCentroidsStreaming(
               ? new TextDecoder().decode(v)
               : String(v ?? ""),
         );
-      } catch {
+      } catch (e) {
+        rethrowReadError(e);
         return [];
       }
     };
@@ -355,7 +362,8 @@ async function readCentroidsStreaming(
     const names = await strCol("name");
     const sources = await strCol("source");
     return buildCentroidTuples(data, categories, names, sources, tracks);
-  } catch {
+  } catch (e) {
+    rethrowReadError(e);
     return [];
   }
 }
@@ -399,7 +407,8 @@ async function readBboxesStreaming(
         try {
           const d = await file.getDatasetValue(`bboxes/${name}`);
           data[name] = normalizeDatasetArray(d.value) as ArrayLike<number>;
-        } catch {
+        } catch (e) {
+          rethrowReadError(e);
           data[name] = [];
         }
       }
@@ -407,7 +416,8 @@ async function readBboxesStreaming(
         try {
           const d = await file.getDatasetValue(`bboxes/${name}`);
           return normalizeDatasetArray(d.value).map(decode);
-        } catch {
+        } catch (e) {
+          rethrowReadError(e);
           return [];
         }
       };
@@ -432,7 +442,8 @@ async function readBboxesStreaming(
     let bboxAttrs: Record<string, unknown> = {};
     try {
       bboxAttrs = await file.getAttrs("bboxes");
-    } catch {
+    } catch (e) {
+      rethrowReadError(e);
       bboxAttrs = {};
     }
     const keys = file.keys();
@@ -463,7 +474,8 @@ async function readBboxesStreaming(
           const attrs = await file.getAttrs(rootName);
           const fromAttr = parseJsonList(attrs.json);
           if (fromAttr.length) return fromAttr;
-        } catch {
+        } catch (e) {
+          rethrowReadError(e);
           /* fall through to the dataset bytes */
         }
         try {
@@ -479,7 +491,8 @@ async function readBboxesStreaming(
             const fromData = parseJsonList(bytes);
             if (fromData.length) return fromData;
           }
-        } catch {
+        } catch (e) {
+          rethrowReadError(e);
           /* fall through to the attr on /bboxes */
         }
       }
@@ -489,7 +502,8 @@ async function readBboxesStreaming(
     const names = await strMeta("bbox_names", "names");
     const sources = await strMeta("bbox_sources", "sources");
     return buildBboxTuples(data, categories, names, sources, tracks);
-  } catch {
+  } catch (e) {
+    rethrowReadError(e);
     return [];
   }
 }
@@ -633,7 +647,7 @@ export async function readSlpStreaming(
     // Close it, which also ends its worker: a refused file (SlpFormatError) is
     // an ordinary outcome and must not leave a worker running each time.
     await file.close().catch(() => {});
-    throw e;
+    throw withLabelsPath(e, sourcePath);
   }
   // Keep the file open when video backends need it: eager (openVideos) OR
   // deferred (lazyVideoMetadata), whose per-video backends read frame data on
@@ -710,7 +724,8 @@ export async function readFromStreamingFile(
   let metadataAttrs: Record<string, unknown>;
   try {
     metadataAttrs = await file.getAttrs("metadata");
-  } catch {
+  } catch (e) {
+    rethrowReadError(e);
     throw missingMetadataJsonError(labelsPath);
   }
   // Refuse formats this version can't read before touching anything else; a
@@ -1133,7 +1148,8 @@ async function readTracksStreaming(file: StreamingH5File): Promise<Track[]> {
     const data = await file.getDatasetValue("tracks_json");
     const values = normalizeDatasetArray(data.value);
     return parseTracks(values);
-  } catch {
+  } catch (e) {
+    rethrowReadError(e);
     return [];
   }
 }
@@ -1199,7 +1215,8 @@ export async function readVideoCropsStreaming(
       out.set(videoIdx, { crop, fill });
     }
     return out;
-  } catch {
+  } catch (e) {
+    rethrowReadError(e);
     return out;
   }
 }
@@ -1228,7 +1245,8 @@ export async function readSourceVideoGroupJsonStreaming(
       try {
         const { value } = await file.getDatasetValue(`${svPath}/json`);
         raw = datasetValueToString(value);
-      } catch {
+      } catch (e) {
+        rethrowReadError(e);
         raw = undefined;
       }
     }
@@ -1236,7 +1254,8 @@ export async function readSourceVideoGroupJsonStreaming(
       const attrs = await file.getAttrs(svPath);
       raw = attrToString(attrs.json);
     }
-  } catch {
+  } catch (e) {
+    rethrowReadError(e);
     return null;
   }
   if (raw === undefined) return null;
@@ -1375,7 +1394,8 @@ async function readVideosStreaming(
           if (!meta.height) meta.height = readNumAttr(attrs.height);
           if (!meta.width) meta.width = readNumAttr(attrs.width);
           if (!meta.channels) meta.channels = readNumAttr(attrs.channels);
-        } catch {
+        } catch (e) {
+          rethrowReadError(e);
           // Ignore attribute read errors
         }
       }
@@ -1517,7 +1537,8 @@ async function readVideosStreaming(
     }
 
     return videos;
-  } catch {
+  } catch (e) {
+    rethrowReadError(e);
     return [];
   }
 }
@@ -1555,7 +1576,8 @@ async function readFrameNumbersStreaming(
       return Array.from(values as unknown as ArrayLike<number>).map(Number);
     }
     return [];
-  } catch {
+  } catch (e) {
+    rethrowReadError(e);
     return [];
   }
 }
@@ -1592,7 +1614,8 @@ async function readFrameSizesStreaming(
       return Array.from(values as unknown as ArrayLike<number>).map(Number);
     }
     return undefined;
-  } catch {
+  } catch (e) {
+    rethrowReadError(e);
     return undefined;
   }
 }
@@ -1674,7 +1697,8 @@ async function readSuggestionsStreaming(
         });
       })
       .filter((s): s is SuggestionFrame => s !== null);
-  } catch {
+  } catch (e) {
+    rethrowReadError(e);
     return [];
   }
 }
@@ -1735,7 +1759,8 @@ async function readIdentitiesStreaming(
       }
     }
     return [];
-  } catch {
+  } catch (e) {
+    rethrowReadError(e);
     return [];
   }
 }
@@ -1862,7 +1887,8 @@ async function readStreamingInstanceIdentity(
         for (let j = 0; j < dim; j += 1) vec[j] = Number(flat[i * dim + j]);
         out.set(Number(oid[i]), new Embedding(vec));
       }
-    } catch {
+    } catch (e) {
+      rethrowReadError(e);
       /* optional */
     }
     return out;
@@ -1878,7 +1904,8 @@ async function readStreamingInstanceIdentity(
         (await file.getDatasetValue("categories/name")).value,
       ).map((n) => decodeEntryText(n) ?? "");
     }
-  } catch {
+  } catch (e) {
+    rethrowReadError(e);
     /* optional */
   }
 
@@ -2583,7 +2610,10 @@ async function readMetadataColumnsStreaming(
         ? await file
             .getAttrs(`${base}/${key}/values`)
             .then((attrs) => attrs.kind ?? null)
-            .catch(() => null)
+            .catch((e) => {
+              rethrowReadError(e);
+              return null;
+            })
         : undefined;
     const kind = metadataKindFromH5(md, kindAttr);
     if (kind === null) continue;
@@ -2884,13 +2914,15 @@ async function readStructDatasetStreaming(
             fieldNames = raw.map(String);
           }
         }
-      } catch {
+      } catch (e) {
+        rethrowReadError(e);
         /* ignore attribute read errors */
       }
     }
 
     return normalizeStructData(data.value, data.shape, fieldNames);
-  } catch {
+  } catch (e) {
+    rethrowReadError(e);
     return {};
   }
 }

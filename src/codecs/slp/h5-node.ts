@@ -19,6 +19,13 @@ import {
   type H5File,
 } from "./h5.js";
 import { isUrl } from "../../io/remote.js";
+import {
+  addPluginPath,
+  guardH5Reads,
+  LZF_FILTER_ID,
+  lzfPluginFiles,
+  markFilterRegistered,
+} from "./h5-read-guard.js";
 import { _registerFileWriter } from "./write.js";
 
 let modulePromise: Promise<H5Module> | null = null;
@@ -27,11 +34,48 @@ async function getH5ModuleNode(): Promise<H5Module> {
   if (!modulePromise) {
     modulePromise = (async () => {
       const module = await import("h5wasm/node");
-      await module.ready;
+      const emscripten = await module.ready;
+      // Failed reads throw; LZF tables can be read (see h5-read-guard.ts).
+      guardH5Reads(emscripten);
+      if (await registerLzfPluginNode(emscripten)) {
+        markFilterRegistered(emscripten, LZF_FILTER_ID);
+      }
       return module as H5Module;
     })();
   }
   return modulePromise;
+}
+
+/**
+ * Register the embedded LZF plugin with h5wasm/node. Its filesystem is the
+ * host's, so the plugin is written to a private directory made for this
+ * process (`mkdtemp`, mode 0700) and removed at exit: HDF5 loads every
+ * `lib*.so` in a plugin directory, so it must hold only ours. Returns whether
+ * it was registered.
+ */
+async function registerLzfPluginNode(module: unknown): Promise<boolean> {
+  try {
+    const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const dir = mkdtempSync(join(tmpdir(), "sleap-io-h5plugins-"));
+    process.once("exit", () => {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // Best effort at exit.
+      }
+    });
+    // HDF5 and the loader take forward slashes on every platform here.
+    const hdfDir = dir.replace(/\\/g, "/");
+    for (const { name, bytes } of lzfPluginFiles(hdfDir)) {
+      writeFileSync(join(dir, name), bytes, { mode: 0o600 });
+    }
+    return addPluginPath(module, hdfDir);
+  } catch (e) {
+    console.warn("[sleap-io] Could not register the HDF5 LZF filter:", e);
+    return false;
+  }
 }
 
 async function openH5FileNode(

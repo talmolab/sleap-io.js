@@ -10,6 +10,7 @@ import {
   readEmbeddedFrameBytes,
 } from "./embedded-frame.js";
 import { decodeEmbeddedImage, decodeEmbeddedRaw } from "./image-decode.js";
+import { rethrowReadError } from "../codecs/slp/format-check.js";
 
 /**
  * Video backend for embedded images in HDF5 files accessed via streaming.
@@ -120,7 +121,10 @@ export class StreamingHdf5VideoBackend implements VideoBackend {
           );
           this.frameSizes = toNumberArray(fs.value);
         }
-      } catch {
+      } catch (e) {
+        // A failed read must not fall back to a direct index: that shows (and
+        // saves) the wrong image for a frame. Only an absent group does.
+        rethrowReadError(e);
         /* leave frame maps empty; getFrame falls back to a direct index */
       }
       try {

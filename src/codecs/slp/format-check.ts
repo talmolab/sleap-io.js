@@ -189,3 +189,178 @@ export function checkSlpFormat(
     });
   }
 }
+
+/** A compression filter in an HDF5 dataset's filter pipeline. */
+export interface HdfFilterInfo {
+  /** The HDF5 filter id (e.g. 32000 for LZF, 32001 for Blosc). */
+  id: number;
+  /** A readable name for the filter. */
+  name: string;
+}
+
+/** Names of registered HDF5 filters that files written with h5py may use. */
+const FILTER_NAMES: Record<number, string> = {
+  307: "bzip2",
+  32000: "LZF",
+  32001: "Blosc",
+  32004: "LZ4",
+  32008: "Bitshuffle",
+  32013: "ZFP",
+  32015: "Zstandard",
+  32017: "SZ",
+  32026: "Blosc2",
+};
+
+/** Filters every HDF5 build has: deflate (gzip), shuffle, fletcher32, szip, n-bit, scale-offset. */
+export const BUILTIN_HDF5_FILTERS: ReadonlySet<number> = new Set([
+  1, 2, 3, 4, 5, 6,
+]);
+
+/** A readable name for HDF5 filter `id`, falling back to the name stored in the file. */
+export function hdfFilterName(id: number, stored?: string): string {
+  return FILTER_NAMES[id] ?? (stored?.trim() || `HDF5 filter ${id}`);
+}
+
+const RESAVE_HINT =
+  'Re-save the file with Python sleap-io using compression="gzip" (or no ' +
+  "compression) to open it here.";
+
+/**
+ * Thrown when part of an SLP file cannot be read from disk: the HDF5 library
+ * reported a failed read of a dataset or an attribute. The usual cause is a
+ * compression filter this version of sleap-io.js does not have (`filter` is
+ * set and `filterMissing` is true; re-saving the file with Python sleap-io
+ * using `compression="gzip"` fixes it). Otherwise the file is damaged or
+ * truncated, or a remote read failed.
+ *
+ * A subclass of {@link SlpFormatError}: the tables are not inconsistent (it is
+ * not an `SlpTableError`), but the file cannot be read here.
+ * `datasetPath` names the dataset (or the object holding `attribute`);
+ * `filter` is the dataset's compression filter that is not built into HDF5,
+ * when there is one. `variableLength` is true for a dataset of
+ * variable-length values (strings, ragged arrays): with LZF those need h5wasm
+ * 0.11 or newer, which gives the filter a big enough buffer. `labelsPath` is
+ * empty when the read happened outside a labels file read (e.g. a video frame
+ * read later).
+ */
+export class SlpReadError extends SlpFormatError {
+  readonly datasetPath: string;
+  readonly attribute: string | null;
+  readonly filter: HdfFilterInfo | null;
+  readonly filterMissing: boolean;
+  readonly variableLength: boolean;
+
+  constructor(options: {
+    datasetPath: string;
+    attribute?: string | null;
+    filter?: HdfFilterInfo | null;
+    filterMissing?: boolean;
+    variableLength?: boolean;
+    labelsPath?: string;
+    formatId?: number | null;
+  }) {
+    const raw = options.labelsPath ?? "";
+    const labelsPath = isUrl(raw) ? redactUrl(raw) : raw;
+    const attribute = options.attribute ?? null;
+    const filter = options.filter ?? null;
+    const filterMissing = !!filter && options.filterMissing === true;
+    const variableLength = options.variableLength === true;
+    super({
+      message: readErrorMessage(
+        labelsPath,
+        options.datasetPath,
+        attribute,
+        filter,
+        filterMissing,
+        variableLength,
+      ),
+      labelsPath,
+      formatId: options.formatId ?? null,
+    });
+    this.name = "SlpReadError";
+    this.datasetPath = options.datasetPath;
+    this.attribute = attribute;
+    this.filter = filter;
+    this.filterMissing = filterMissing;
+    this.variableLength = variableLength;
+  }
+}
+
+function readErrorMessage(
+  labelsPath: string,
+  datasetPath: string,
+  attribute: string | null,
+  filter: HdfFilterInfo | null,
+  filterMissing: boolean,
+  variableLength: boolean,
+): string {
+  const where = attribute
+    ? `the attribute '${attribute}' of '${datasetPath}'`
+    : `'${datasetPath}'`;
+  const prefix = labelsPath
+    ? `The SLEAP labels file '${labelsPath}' can't be read: `
+    : "Can't read an HDF5 file: ";
+  if (filter && filterMissing) {
+    return (
+      `${prefix}${where} uses ${filter.name} compression (HDF5 filter ` +
+      `${filter.id}), which sleap-io.js can't read. ${RESAVE_HINT}`
+    );
+  }
+  if (filter && variableLength) {
+    return (
+      `${prefix}reading ${where} failed. It holds variable-length values ` +
+      `compressed with ${filter.name}, which needs h5wasm 0.11 or newer ` +
+      `(or the file is damaged). ${RESAVE_HINT}`
+    );
+  }
+  if (filter) {
+    return (
+      `${prefix}reading ${where} failed. It uses ${filter.name} compression: ` +
+      `the file may be damaged, or the ${filter.name} filter failed to load. ` +
+      RESAVE_HINT
+    );
+  }
+  return (
+    `${prefix}reading ${where} failed. The file may be damaged or ` +
+    "truncated, or a remote read failed."
+  );
+}
+
+/** True for an {@link SlpReadError}, or a copy of one that kept only its name. */
+export function isSlpReadError(err: unknown): err is SlpReadError {
+  return (
+    err instanceof SlpReadError ||
+    (typeof err === "object" &&
+      err !== null &&
+      (err as { name?: unknown }).name === "SlpReadError")
+  );
+}
+
+/** Rethrow `err` when it is an {@link SlpReadError}; for fallbacks that must not hide one. */
+export function rethrowReadError(err: unknown): void {
+  if (isSlpReadError(err)) throw err;
+}
+
+/**
+ * `err` with the labels file named, when it is an {@link SlpReadError} raised
+ * below the reader (which doesn't know the file). Anything else is returned
+ * unchanged.
+ */
+export function withLabelsPath(
+  err: unknown,
+  labelsPath: string,
+  formatId: number | null = null,
+): unknown {
+  if (!(err instanceof SlpReadError) || err.labelsPath) return err;
+  const named = new SlpReadError({
+    datasetPath: err.datasetPath,
+    attribute: err.attribute,
+    filter: err.filter,
+    filterMissing: err.filterMissing,
+    variableLength: err.variableLength,
+    labelsPath,
+    formatId,
+  });
+  named.stack = err.stack;
+  return named;
+}

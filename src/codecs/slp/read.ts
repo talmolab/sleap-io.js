@@ -46,7 +46,11 @@ import {
   unknownTableColumns,
   unknownTableGroups,
 } from "./columnar-tables.js";
-import { checkSlpFormat } from "./format-check.js";
+import {
+  checkSlpFormat,
+  rethrowReadError,
+  withLabelsPath,
+} from "./format-check.js";
 import {
   buildFormat3Summary,
   checkFormat3Option,
@@ -648,6 +652,14 @@ export async function readSlp(
     // resolver now so ref-backed grouping resolves against labels.labeledFrames.
     injectSessionFrameResolver(labels);
     return labels;
+  } catch (e) {
+    // Name the file in a failed read (the HDF5 layer doesn't know it).
+    throw withLabelsPath(
+      e,
+      typeof source === "string"
+        ? source
+        : (options?.h5?.filenameHint ?? "slp-data.slp"),
+    );
   } finally {
     close();
   }
@@ -1093,6 +1105,14 @@ export async function readSlpLazy(
 
     onProgress?.(total, total, "Finalizing");
     return labels;
+  } catch (e) {
+    // Name the file in a failed read (the HDF5 layer doesn't know it).
+    throw withLabelsPath(
+      e,
+      typeof source === "string"
+        ? source
+        : (options?.h5?.filenameHint ?? "slp-data.slp"),
+    );
   } finally {
     close();
   }
@@ -1154,7 +1174,8 @@ export function readVideoCrops(file: any): Map<number, VideoCropEntry> {
   let json: string | undefined;
   try {
     json = datasetValueToString((ds as { value?: unknown }).value);
-  } catch {
+  } catch (e) {
+    rethrowReadError(e);
     json = undefined;
   }
   if (json === undefined) return out;
@@ -1229,7 +1250,8 @@ export function readSourceVideoGroupJson(
   try {
     const ds = file.get(`${groupPath}/source_video/json`);
     if (ds) raw = datasetValueToString((ds as { value?: unknown }).value);
-  } catch {
+  } catch (e) {
+    rethrowReadError(e);
     raw = undefined;
   }
   if (raw === undefined) {
@@ -2568,7 +2590,8 @@ function readBboxes(
         return ((ds.value as ArrayLike<unknown>) ?? []).length
           ? Array.from(ds.value as ArrayLike<unknown>, decodeStr)
           : [];
-      } catch {
+      } catch (e) {
+        rethrowReadError(e);
         // Python stores these as vlen-str, which h5wasm can't always read; the
         // box geometry/type/links still round-trip without them.
         return [];
@@ -3275,7 +3298,8 @@ function columnH5(
     const ds = file.get(path);
     if (!ds || ds.type === "Group") return undefined;
     return Array.from(ds.value as ArrayLike<unknown>, Number);
-  } catch {
+  } catch (e) {
+    rethrowReadError(e);
     return undefined;
   }
 }
@@ -3419,7 +3443,8 @@ function readMetadataColumns(
     let kindAttr: unknown;
     try {
       kindAttr = values.attrs?.kind?.value;
-    } catch {
+    } catch (e) {
+      rethrowReadError(e);
       kindAttr = undefined;
     }
     const column = metadataColumn(
@@ -3885,7 +3910,8 @@ function readCentroids(
         return ((ds.value as ArrayLike<unknown>) ?? []).length
           ? Array.from(ds.value as ArrayLike<unknown>, decodeStr)
           : [];
-      } catch {
+      } catch (e) {
+        rethrowReadError(e);
         // Python may store these as vlen-str, which h5wasm can't always read;
         // the centroid position/type/link still round-trips without them.
         return [];

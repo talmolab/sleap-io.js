@@ -31,6 +31,7 @@ import {
   needsRedBlueSwap,
 } from "../../video/image-decode.js";
 import { getH5Module, getH5FileSystem, ensureH5StagingDir } from "./h5.js";
+import { rethrowReadError } from "./format-check.js";
 import { type ROI, type PredictedROI, encodeWkb } from "../../model/roi.js";
 import type {
   SegmentationMask,
@@ -6652,7 +6653,8 @@ export function onDiskTablesFromFile(file: any): OnDiskTables {
           let kindAttr: unknown;
           try {
             kindAttr = values.attrs?.kind?.value;
-          } catch {
+          } catch (e) {
+            rethrowReadError(e);
             kindAttr = undefined;
           }
           metadata[key] = {
@@ -7691,7 +7693,8 @@ function readMetadataKeysInPlace(file: any, table: string): string[] {
     let kindAttr: unknown;
     try {
       kindAttr = values.attrs?.kind?.value;
-    } catch {
+    } catch (e) {
+      rethrowReadError(e);
       kindAttr = undefined;
     }
     const kind = metadataKindFromH5(

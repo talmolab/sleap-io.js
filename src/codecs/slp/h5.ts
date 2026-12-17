@@ -6,6 +6,7 @@ import {
   statusToMessage,
 } from "../../io/remote.js";
 import { openGdrive } from "../../io/gdrive.js";
+import { prepareH5ModuleMemfs } from "./h5-read-guard.js";
 
 export type H5Module = typeof import("h5wasm");
 export type H5File = InstanceType<H5Module["File"]>;
@@ -45,7 +46,8 @@ export type OpenH5Options = {
    * `importScripts`). Defaults to a CDN. Set this to a **same-origin** URL when
    * the page is cross-origin-isolated (COOP/COEP), since COEP blocks the
    * cross-origin CDN `importScripts` — e.g. a desktop app that serves its own
-   * bundled `h5wasm.js`.
+   * bundled `h5wasm.js`. Serve h5wasm 0.11 or newer (`dist/iife/h5wasm.js`):
+   * older builds can't read LZF-compressed variable-length columns.
    */
   h5wasmUrl?: string;
 };
@@ -165,7 +167,8 @@ export async function getH5Module(): Promise<H5Module> {
   if (!modulePromise) {
     modulePromise = (async () => {
       const module = await import("h5wasm");
-      await module.ready;
+      // Failed reads throw; LZF tables can be read (see h5-read-guard.ts).
+      await prepareH5ModuleMemfs(await module.ready);
       return module as H5Module;
     })();
   }

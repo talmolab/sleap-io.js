@@ -22,6 +22,44 @@ import type {
 } from "./write.js";
 import type { EncodeFramePayload } from "./stream-embed.js";
 import { SlpViewOnlyError } from "./format3.js";
+import { SlpReadError, type HdfFilterInfo } from "./format-check.js";
+
+/**
+ * The error a failed worker response stands for. A read the worker's HDF5
+ * guard refused comes back as its fields (`readError`) and is rebuilt as an
+ * {@link SlpReadError}; anything else becomes an `Error` with the message.
+ */
+function workerError(data: { error?: unknown; readError?: unknown }): Error {
+  const r = data.readError as
+    | {
+        datasetPath?: unknown;
+        attribute?: unknown;
+        filter?: HdfFilterInfo | null;
+        filterMissing?: unknown;
+        variableLength?: unknown;
+      }
+    | undefined;
+  if (r && typeof r.datasetPath === "string") {
+    return new SlpReadError({
+      datasetPath: r.datasetPath,
+      attribute: typeof r.attribute === "string" ? r.attribute : null,
+      filter:
+        r.filter && typeof r.filter.id === "number"
+          ? { id: r.filter.id, name: String(r.filter.name) }
+          : null,
+      filterMissing: r.filterMissing === true,
+      variableLength: r.variableLength === true,
+    });
+  }
+  // Ensure error is a string for the Error message
+  let errorMessage = "Worker operation failed";
+  if (typeof data.error === "string") {
+    errorMessage = data.error;
+  } else if (data.error && typeof data.error === "object") {
+    errorMessage = JSON.stringify(data.error);
+  }
+  return new Error(errorMessage);
+}
 
 /**
  * Options for opening a streaming HDF5 file.
@@ -317,14 +355,7 @@ export class StreamingH5File {
       if (data.success) {
         pending.resolve(e.data);
       } else {
-        // Ensure error is a string for the Error message
-        let errorMessage = "Worker operation failed";
-        if (typeof data.error === "string") {
-          errorMessage = data.error;
-        } else if (data.error && typeof data.error === "object") {
-          errorMessage = JSON.stringify(data.error);
-        }
-        pending.reject(new Error(errorMessage));
+        pending.reject(workerError(data));
       }
     }
   }
@@ -741,13 +772,7 @@ export class StreamingH5Writer {
       if (data.success) {
         pending.resolve(e.data);
       } else {
-        let errorMessage = "Worker operation failed";
-        if (typeof data.error === "string") {
-          errorMessage = data.error;
-        } else if (data.error && typeof data.error === "object") {
-          errorMessage = JSON.stringify(data.error);
-        }
-        pending.reject(new Error(errorMessage));
+        pending.reject(workerError(data));
       }
     }
   }
