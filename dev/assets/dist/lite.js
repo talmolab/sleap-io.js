@@ -5,6 +5,7 @@ import {
   LOSSLESS_FORMAT3_ASKS,
   METADATA_SUBGROUP,
   METADATA_TABLES,
+  METADATA_TABLE_NAMES,
   Node,
   PARTLY_READ_GROUPS,
   SKELETONS_JSON_DATASET,
@@ -46,7 +47,7 @@ import {
   unreadMembers,
   unreadMetadataMembers,
   unreadTableMembers
-} from "./chunk-PNRJVY7Q.js";
+} from "./chunk-OMNID2WO.js";
 import "./chunk-3UBNQTMV.js";
 
 // src/lite.ts
@@ -219,11 +220,9 @@ function format3SummaryJsfive(file, formatId, provenanceInMetadata) {
     ],
     unlabeledUserPoints: unlabeled("points"),
     unlabeledPredictedPoints: unlabeled("pred_points"),
-    metadataKeys: {
-      instances: keys("instances"),
-      frames: keys("frames"),
-      bboxes: keys("bboxes")
-    },
+    metadataKeys: Object.fromEntries(
+      METADATA_TABLE_NAMES.map((table) => [table, keys(table)])
+    ),
     unknownColumns: [
       ...poseTables.flatMap((table) => unknownColumns(table, datasets(table))),
       ...unknownColumns("bboxes", datasets("bboxes")),

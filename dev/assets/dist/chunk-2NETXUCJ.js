@@ -15,6 +15,7 @@ import {
   MAX_PAGE_BYTES,
   METADATA_SUBGROUP,
   METADATA_TABLES,
+  METADATA_TABLE_NAMES,
   Node,
   PARTLY_READ_GROUPS,
   POSE_TABLES,
@@ -51,6 +52,7 @@ import {
   chooseFormat3Access,
   clonePoint,
   cloneRecordingSession,
+  copyPointMetadata,
   copySourceMark,
   countUnlabeledPoints,
   createFileByteSource,
@@ -81,6 +83,7 @@ import {
   isImageDataLike,
   isKnownPoseColumn,
   isKnownTableColumn,
+  isMissingPointValue,
   isRangeSource,
   isTiffBytes,
   isUnknownColumn,
@@ -96,11 +99,13 @@ import {
   maskProblems,
   metadataColumn,
   metadataKeys,
+  metadataKeysByTable,
   metadataKeysOf,
   metadataKindFromH5,
-  metadataKindsOf,
+  metadataKindsByTable,
   metadataRecord,
   missingMetadataJsonError,
+  mixMetadataKinds,
   needsRedBlueSwap,
   negativeFrameKeysFromFrames,
   normalizeCameraSize,
@@ -112,6 +117,9 @@ import {
   parseSuggestions,
   parseTracks,
   parseVideosMetadata,
+  pointMetadataKeysOf,
+  pointMetadataKind,
+  pointMetadataOf,
   pointsFromArray,
   poseTableFromColumns,
   predictedPointsFromArray,
@@ -122,6 +130,7 @@ import {
   recodeAsciiCharset,
   reconstructColumnarFrameGroups,
   reconstructInstance3D,
+  remapPointMetadata,
   reportTableProblems,
   resolveCameraKey,
   resolveIdentity,
@@ -152,7 +161,7 @@ import {
   warnDropped,
   warnDroppedCarry,
   writePreviewH5
-} from "./chunk-PNRJVY7Q.js";
+} from "./chunk-OMNID2WO.js";
 import {
   openGdrive
 } from "./chunk-RC2FIFDH.js";
@@ -7120,6 +7129,14 @@ var LazyDataStore = class _LazyDataStore {
   instanceMetadata;
   frameMetadata;
   /**
+   * Per-point metadata columns of a format 3.0 file, by `/points` and
+   * `/pred_points` row. Sliced onto each instance as it materializes, and
+   * written back with the raw point rows by a lazy save. `null` when the
+   * file has none.
+   */
+  pointMetadata;
+  predPointMetadata;
+  /**
    * The source format of the labels this store was loaded with (see
    * `Labels.sourceFormat`), so writers given the store alone can refuse a
    * view-only file.
@@ -7174,6 +7191,8 @@ var LazyDataStore = class _LazyDataStore {
     this.negativeFrames = options.negativeFrames ?? /* @__PURE__ */ new Set();
     this.instanceMetadata = options.instanceMetadata ?? null;
     this.frameMetadata = options.frameMetadata ?? null;
+    this.pointMetadata = options.pointMetadata ?? null;
+    this.predPointMetadata = options.predPointMetadata ?? null;
     this.sourceFormat = options.sourceFormat ?? null;
     this.identities = options.identities;
     this._instanceIdentityLinks = options.instanceIdentityLinks;
@@ -7247,6 +7266,8 @@ var LazyDataStore = class _LazyDataStore {
       // Read-only after loading, so shared like the identity maps below.
       instanceMetadata: this.instanceMetadata,
       frameMetadata: this.frameMetadata,
+      pointMetadata: this.pointMetadata,
+      predPointMetadata: this.predPointMetadata,
       sourceFormat: this.sourceFormat,
       identities: this.identities,
       instanceIdentityLinks: this._instanceIdentityLinks,
@@ -7332,7 +7353,12 @@ var LazyDataStore = class _LazyDataStore {
           skeleton,
           track,
           trackingScore,
-          metadata
+          metadata,
+          pointMetadata: pointMetadataOf(
+            this.pointMetadata,
+            pointStart,
+            pointEnd
+          )
         });
         if (this.formatId < 1.1) {
           instance.points.forEach((point) => {
@@ -7351,7 +7377,12 @@ var LazyDataStore = class _LazyDataStore {
           track,
           score,
           trackingScore,
-          metadata
+          metadata,
+          pointMetadata: pointMetadataOf(
+            this.predPointMetadata,
+            pointStart,
+            pointEnd
+          )
         });
         if (this.formatId < 1.1) {
           instance.points.forEach((point) => {
@@ -8872,6 +8903,7 @@ To use, first materialize:
           trackingScore: inst.trackingScore,
           metadata: inst.metadata
         });
+        np.pointMetadata = copyPointMetadata(inst.pointMetadata);
         copyDetectionLinks(inst, np, identityMap);
         return withSourceMark(inst, np);
       }
@@ -8882,6 +8914,7 @@ To use, first materialize:
         trackingScore: inst.trackingScore,
         metadata: inst.metadata
       });
+      ni.pointMetadata = copyPointMetadata(inst.pointMetadata);
       copyDetectionLinks(inst, ni, identityMap);
       return withSourceMark(inst, ni);
     };
@@ -9365,6 +9398,20 @@ To use, first materialize:
         fromPredicted: instance.fromPredicted,
         metadata: instance.metadata
       });
+    }
+    if (sameOrder) {
+      newInstance.pointMetadata = copyPointMetadata(instance.pointMetadata);
+    } else if (Object.keys(instance.pointMetadata ?? {}).length > 0) {
+      const sourceIndexOf = /* @__PURE__ */ new Map();
+      sourcePoints.forEach((p, i) => {
+        if (p.name !== void 0 && !sourceIndexOf.has(p.name)) {
+          sourceIndexOf.set(p.name, i);
+        }
+      });
+      newInstance.pointMetadata = remapPointMetadata(
+        instance.pointMetadata,
+        mappedNames.map((name) => sourceIndexOf.get(name) ?? -1)
+      );
     }
     copyDetectionLinks(instance, newInstance);
     copySourceMark(instance, newInstance);
@@ -10391,6 +10438,7 @@ To use, first materialize:
           trackingScore: predicted.trackingScore,
           metadata: predicted.metadata
         });
+        np.pointMetadata = copyPointMetadata(inst.pointMetadata);
         copyDetectionLinks(inst, np);
         return withSourceMark(inst, np);
       }
@@ -10401,6 +10449,7 @@ To use, first materialize:
         trackingScore: inst.trackingScore,
         metadata: inst.metadata
       });
+      ni.pointMetadata = copyPointMetadata(inst.pointMetadata);
       copyDetectionLinks(inst, ni);
       return withSourceMark(inst, ni);
     };
@@ -17275,7 +17324,10 @@ function writeLabelColumnsInPlaceWorker(file, payload) {
   for (var t = 0; t < tables.length; t++) {
     var onDisk = metadataKeysWorker(file, tables[t]).sort().join('|');
     var want = keyLists[tables[t]].slice().sort().join('|');
-    if (onDisk !== want) fail('the metadata keys of ' + tables[t] + ' changed');
+    if (onDisk !== want) {
+      if (tables[t] === 'points' || tables[t] === 'pred_points') fail('per-point metadata (' + tables[t] + '/metadata) is not patched in place');
+      fail('the metadata keys of ' + tables[t] + ' changed');
+    }
   }
   var strings = payload.metadataStrings || [];
   for (var si = 0; si < strings.length; si++) {
@@ -18546,6 +18598,14 @@ function inPlacePayload(update) {
     const metadataKeys2 = {};
     const metadataStrings = [];
     const metadataPresence = [];
+    for (const name of ["points", "pred_points"]) {
+      if (Object.keys(update.metadata?.[name] ?? {}).length > 0) {
+        throw new Error(
+          `in-place save: per-point metadata ("${name}/metadata") is not patched in place \u2014 re-save the whole file instead`
+        );
+      }
+      metadataKeys2[name] = [];
+    }
     for (const name of ["instances", "frames"]) {
       const meta = update.metadata?.[name] ?? {};
       metadataKeys2[name] = Object.keys(meta);
@@ -19981,6 +20041,8 @@ async function readFromStreamingFile(file, url, filenameHint, openVideos = false
     negativeFrames,
     instanceMetadata: format3?.instanceMetadata,
     frameMetadata: format3?.frameMetadata,
+    pointMetadata: format3?.pointMetadata,
+    predPointMetadata: format3?.predPointMetadata,
     sourceFormat: format3?.sourceFormat
   }) : void 0;
   const instanceRows = /* @__PURE__ */ new Map();
@@ -19997,7 +20059,9 @@ async function readFromStreamingFile(file, url, filenameHint, openVideos = false
     userInstancesOnly,
     instanceRows,
     instanceMetadata: format3?.instanceMetadata,
-    frameMetadata: format3?.frameMetadata
+    frameMetadata: format3?.frameMetadata,
+    pointMetadata: format3?.pointMetadata,
+    predPointMetadata: format3?.predPointMetadata
   });
   if (labeledFrames) {
     markNegativeFrames(labeledFrames, negativeFrames, framesData, videos);
@@ -21132,7 +21196,7 @@ async function membersStreaming(file, path, type) {
   }
   return out;
 }
-async function readMetadataColumnsStreaming(file, table, rows, labelsPath) {
+async function readMetadataColumnsStreaming(file, table, rows, labelsPath, keysOnly = false) {
   const base = `${table}/${METADATA_SUBGROUP}`;
   const columns = {};
   for (const key of await membersStreaming(file, base, "Group")) {
@@ -21143,6 +21207,19 @@ async function readMetadataColumnsStreaming(file, table, rows, labelsPath) {
     const kindAttr = md?.type === 0 ? await file.getAttrs(`${base}/${key}/values`).then((attrs) => attrs.kind ?? null).catch(() => null) : void 0;
     const kind = metadataKindFromH5(md, kindAttr);
     if (kind === null) continue;
+    if (keysOnly) {
+      const lengthOf = (shape) => ({
+        length: shape?.[0] ?? 0
+      });
+      columns[key] = {
+        kind,
+        values: lengthOf(meta.shape),
+        present: datasets.includes("present") ? lengthOf(
+          (await file.getDatasetMeta(`${base}/${key}/present`)).shape
+        ) : null
+      };
+      continue;
+    }
     const values = (await file.getDatasetValue(`${base}/${key}/values`)).value;
     const present = datasets.includes("present") ? (await file.getDatasetValue(`${base}/${key}/present`)).value : null;
     const column = metadataColumn(kind, values, present);
@@ -21184,6 +21261,27 @@ async function readFormat3Streaming(file, labelsPath, formatId, tables) {
     (await file.getDatasetMeta("bboxes/x1")).shape?.[0] ?? 0,
     labelsPath
   ) : null;
+  const pointMetadata = await readMetadataColumnsStreaming(
+    file,
+    "points",
+    columnLength(pointsData),
+    labelsPath
+  );
+  const nPredPoints = predPointsData ? columnLength(predPointsData) : root.includes("pred_points") && (await membersStreaming(file, "pred_points", "Dataset")).includes("x") ? (await file.getDatasetMeta("pred_points/x")).shape?.[0] ?? 0 : 0;
+  const predPointMetadata = root.includes("pred_points") ? await readMetadataColumnsStreaming(
+    file,
+    "pred_points",
+    nPredPoints,
+    labelsPath,
+    !predPointsData
+  ) : null;
+  const metadata = {
+    instances: instanceMetadata,
+    frames: frameMetadata,
+    bboxes: bboxMetadata,
+    points: pointMetadata,
+    pred_points: predPointMetadata
+  };
   const unknown = [];
   for (const table of [
     "frames",
@@ -21227,32 +21325,28 @@ async function readFormat3Streaming(file, labelsPath, formatId, tables) {
       }),
       ...await unreadByStreaming(file, root),
       ...unreadGroups,
-      ...await uncarriedMembersStreaming(file, {
-        instances: instanceMetadata,
-        frames: frameMetadata,
-        bboxes: bboxMetadata
-      })
+      ...await uncarriedMembersStreaming(file, metadata)
     ],
     unlabeledUserPoints: countUnlabeledPoints(pointsData),
     unlabeledPredictedPoints: countUnlabeledPoints(
       predPointsData ?? tables.predPointFlags ?? void 0
     ),
-    metadataKeys: {
-      instances: metadataKeys(instanceMetadata),
-      frames: metadataKeys(frameMetadata),
-      bboxes: metadataKeys(bboxMetadata)
-    },
+    metadataKeys: metadataKeysByTable(metadata),
     unknownColumns: unknown
   });
   return {
-    sourceFormat: chooseFormat3Access(labelsPath, summary, tables.choice, {
-      instances: metadataKindsOf(instanceMetadata),
-      frames: metadataKindsOf(frameMetadata),
-      bboxes: metadataKindsOf(bboxMetadata)
-    }),
+    sourceFormat: chooseFormat3Access(
+      labelsPath,
+      summary,
+      tables.choice,
+      metadataKindsByTable(metadata)
+    ),
     instanceMetadata,
     frameMetadata,
-    bboxMetadata
+    bboxMetadata,
+    pointMetadata,
+    // Listed without values when `/pred_points` was not read.
+    predPointMetadata: predPointsData ? predPointMetadata : null
   };
 }
 async function ownerTypesStreaming(file, path, column) {
@@ -21412,7 +21506,9 @@ function buildLabeledFrames(options) {
     formatId,
     userInstancesOnly = false,
     instanceMetadata,
-    frameMetadata
+    frameMetadata,
+    pointMetadata,
+    predPointMetadata
   } = options;
   const frameIds = framesData.frame_id ?? [];
   const videoIdToIndex = buildVideoIdMap(framesData, videos);
@@ -21469,7 +21565,8 @@ function buildLabeledFrames(options) {
           skeleton,
           track,
           trackingScore,
-          metadata
+          metadata,
+          pointMetadata: pointMetadataOf(pointMetadata, pointStart, pointEnd)
         });
         if (formatId < 1.1) {
           instance.points.forEach((point) => {
@@ -21488,7 +21585,12 @@ function buildLabeledFrames(options) {
           track,
           score,
           trackingScore,
-          metadata
+          metadata,
+          pointMetadata: pointMetadataOf(
+            predPointMetadata,
+            pointStart,
+            pointEnd
+          )
         });
         if (formatId < 1.1) {
           instance.points.forEach((point) => {
@@ -21900,6 +22002,61 @@ function metadataColumnsOf(records, table, kindOf) {
   }
   return out;
 }
+function pointMetadataColumnsOf(instances, table, kindOf) {
+  const kinds = /* @__PURE__ */ new Map();
+  let n = 0;
+  for (const instance of instances) {
+    const nPoints = instance.length;
+    const rows = instance.rows ?? nPoints;
+    n += rows;
+    for (const [key, values] of Object.entries(instance.pointMetadata ?? {})) {
+      if (values.length !== nPoints) {
+        throw new RangeError(
+          `The point metadata key "${key}" of /${table} has ${values.length} value(s) on an instance with ${nPoints} point(s); every column needs one value per point.`
+        );
+      }
+      const kind = pointMetadataKind(values, key);
+      if (kind === null) continue;
+      const seen = kinds.get(key);
+      const mixed = mixMetadataKinds(seen, kind);
+      if (mixed === null) {
+        throw new TypeError(
+          `The point metadata key "${key}" of /${table} holds values of different kinds (${seen} and ${kind}); every point must hold one kind (bool, int, float or str) per key.`
+        );
+      }
+      kinds.set(key, mixed);
+    }
+  }
+  const out = {};
+  for (const [key, seenKind] of kinds) {
+    const kind = seenKind === "int" && kindOf?.(key) === "float" ? "float" : seenKind;
+    const present = new Uint8Array(n);
+    const values = new Array(n).fill(
+      kind === "str" ? "" : kind === "float" ? Number.NaN : 0
+    );
+    let row = 0;
+    for (const instance of instances) {
+      const column = instance.pointMetadata?.[key];
+      const rows = instance.rows ?? instance.length;
+      if (column) {
+        const end = Math.min(column.length, rows);
+        for (let i = 0; i < end; i++) {
+          const v = column[i];
+          if (isMissingPointValue(v)) continue;
+          values[row + i] = kind === "str" ? String(v) : kind === "bool" ? v ? 1 : 0 : Number(v);
+          present[row + i] = 1;
+        }
+      }
+      row += rows;
+    }
+    out[key] = {
+      kind,
+      values,
+      present: present.every((p) => p === 1) ? null : present
+    };
+  }
+  return out;
+}
 var boolKeysWritten = null;
 function withBoolMetadataNotice(write) {
   const outer = boolKeysWritten;
@@ -22176,7 +22333,19 @@ function framesLegacyLosses(frames, staticRois = [], rawLegacyPoints = false) {
     metadataKeys: tablesWithKeys([
       ["instances", metadataKeysOf(ownInstances)],
       ["frames", metadataKeysOf(ownFrames)],
-      ["bboxes", metadataKeysOf(ownBoxes)]
+      ["bboxes", metadataKeysOf(ownBoxes)],
+      [
+        "points",
+        pointMetadataKeysOf(
+          ownInstances.filter((i) => !(i instanceof PredictedInstance))
+        )
+      ],
+      [
+        "pred_points",
+        pointMetadataKeysOf(
+          ownInstances.filter((i) => i instanceof PredictedInstance)
+        )
+      ]
     ]),
     keep,
     occluded: once(
@@ -22237,6 +22406,8 @@ function storeLegacyLosses(store) {
     metadataKeys: tablesWithKeys([
       ["instances", edit ? [] : metadataKeys(store.instanceMetadata)],
       ["frames", edit ? [] : metadataKeys(store.frameMetadata)],
+      ["points", edit ? [] : metadataKeys(store.pointMetadata)],
+      ["pred_points", edit ? [] : metadataKeys(store.predPointMetadata)],
       ["bboxes", metadataKeysOf(ownBoxes)]
     ]),
     keep,
@@ -22264,7 +22435,7 @@ function enforceLegacyLayout(losses, unlabeledAs, options) {
   if (losses.metadataKeys.length > 0) {
     const named = losses.metadataKeys.map(([table, keys]) => `${table}: ${keys.join(", ")}`).join("; ");
     console.warn(
-      `Instance, frame and bounding box metadata can't be stored in the SLP 2.x layout and was not saved (${named}).`
+      `Point, instance, frame and bounding box metadata can't be stored in the SLP 2.x layout and was not saved (${named}).`
     );
   }
   warnOccludedInLegacyLayout(losses.occluded());
@@ -22309,7 +22480,9 @@ function contentReasons(losses, carriedTables) {
   const occludedAt = reasons.length;
   if (losses.metadataKeys.length > 0) {
     const named = losses.metadataKeys.map(([table, keys]) => `${table}: ${keys.join(", ")}`).join("; ");
-    reasons.push(`metadata on instances, frames or bounding boxes (${named})`);
+    reasons.push(
+      `metadata on points, instances, frames or bounding boxes (${named})`
+    );
   }
   if (carriedTables.length > 0) {
     reasons.push(
@@ -23039,11 +23212,17 @@ var SlpStreamWriter = class {
   /** Format 3.0: metadata of frame and instance rows, by output row. */
   frameMeta = /* @__PURE__ */ new Map();
   instanceMeta = /* @__PURE__ */ new Map();
-  metaKinds = {
-    instances: /* @__PURE__ */ new Map(),
-    frames: /* @__PURE__ */ new Map(),
-    bboxes: /* @__PURE__ */ new Map()
+  /**
+   * Format 3.0: the owners of the point rows written, in row order, with
+   * their per-point metadata (runs of rows without any are merged).
+   */
+  pointRowOwners = {
+    points: [],
+    pred_points: []
   };
+  metaKinds = Object.fromEntries(
+    METADATA_TABLE_NAMES.map((t) => [t, /* @__PURE__ */ new Map()])
+  );
   /**
    * The header labels, which record layout and source state when the writer
    * was opened with `savedToSource: true` and finishes.
@@ -23116,12 +23295,35 @@ var SlpStreamWriter = class {
     }
     return this.layout;
   }
+  /**
+   * Format 3.0: record the owner of the next `rows` rows of a point table, an
+   * instance with `nPoints` points (`rows` unless the writer padded or
+   * truncated it to its skeleton), and its per-point metadata, if any.
+   */
+  notePointRows(table, rows, pointMetadata, nPoints = rows) {
+    const runs = this.pointRowOwners[table];
+    const hasMetadata = Object.keys(pointMetadata ?? {}).length > 0;
+    if (!hasMetadata && rows === 0) return;
+    const last = runs[runs.length - 1];
+    if (!hasMetadata && last && !last.pointMetadata) {
+      last.length += rows;
+      last.rows += rows;
+      return;
+    }
+    runs.push(
+      hasMetadata ? {
+        length: nPoints,
+        rows,
+        pointMetadata: copyPointMetadata(pointMetadata)
+      } : { length: rows, rows }
+    );
+  }
   /** Format 3.0: remember metadata kinds read from a source. */
   noteKinds(mark) {
     const kinds = mark?.metadataKinds;
     if (!kinds) return;
-    for (const table of ["instances", "frames", "bboxes"]) {
-      for (const [key, kind] of Object.entries(kinds[table])) {
+    for (const table of METADATA_TABLE_NAMES) {
+      for (const [key, kind] of Object.entries(kinds[table] ?? {})) {
         if (this.metaKinds[table].get(key) !== "float") {
           this.metaKinds[table].set(key, kind);
         }
@@ -23382,6 +23584,13 @@ var SlpStreamWriter = class {
             if (type === 1) {
               instFlat[ii++] = predBase + predWritten;
               instFlat[ii++] = predBase + predWritten + (ptEnd - ptStart);
+              if (extra) {
+                this.notePointRows(
+                  "pred_points",
+                  ptEnd - ptStart,
+                  pointMetadataOf(store.predPointMetadata, ptStart, ptEnd)
+                );
+              }
               for (let p = ptStart; p < ptEnd; p++) {
                 predPtsFlat[ppi++] = numAt(qx, p);
                 predPtsFlat[ppi++] = numAt(qy, p);
@@ -23394,6 +23603,13 @@ var SlpStreamWriter = class {
             } else {
               instFlat[ii++] = pointBase + userWritten;
               instFlat[ii++] = pointBase + userWritten + (ptEnd - ptStart);
+              if (extra) {
+                this.notePointRows(
+                  "points",
+                  ptEnd - ptStart,
+                  pointMetadataOf(store.pointMetadata, ptStart, ptEnd)
+                );
+              }
               for (let p = ptStart; p < ptEnd; p++) {
                 userPtsFlat[upi++] = numAt(px, p);
                 userPtsFlat[upi++] = numAt(py, p);
@@ -23500,11 +23716,27 @@ var SlpStreamWriter = class {
             ptStart = predPts.length;
             emitInstancePoints(predPts, inst, true);
             ptEnd = predPts.length;
+            if (extra) {
+              this.notePointRows(
+                "pred_points",
+                ptEnd - ptStart,
+                inst.pointMetadata,
+                inst.length
+              );
+            }
             if (extra) pushLabeled(extra.predLabeled, inst);
           } else {
             ptStart = userPts.length;
             emitInstancePoints(userPts, inst, false);
             ptEnd = userPts.length;
+            if (extra) {
+              this.notePointRows(
+                "points",
+                ptEnd - ptStart,
+                inst.pointMetadata,
+                inst.length
+              );
+            }
             if (extra) pushLabeled(extra.userLabeled, inst);
             if (inst.fromPredicted)
               links.push([localInstId, inst.fromPredicted]);
@@ -23780,6 +24012,16 @@ var SlpStreamWriter = class {
           this.file,
           table,
           metadataColumnsOf(records, table, (key) => kinds.get(key))
+        );
+      }
+      for (const table of ["points", "pred_points"]) {
+        const runs = this.pointRowOwners[table];
+        if (!runs.some((run) => run.pointMetadata)) continue;
+        const kinds = this.metaKinds[table];
+        writeMetadataColumns(
+          this.file,
+          table,
+          pointMetadataColumnsOf(runs, table, (key) => kinds.get(key))
         );
       }
     }
@@ -25410,7 +25652,7 @@ function metadataKindHint(records, table) {
     const mark = sourceMarkOf(record);
     if (!mark?.metadataKinds || seen.has(mark)) continue;
     seen.add(mark);
-    for (const [key, kind] of Object.entries(mark.metadataKinds[table])) {
+    for (const [key, kind] of Object.entries(mark.metadataKinds[table] ?? {})) {
       if (kinds.get(key) !== "float") kinds.set(key, kind);
     }
   }
@@ -25440,15 +25682,18 @@ function writePoseTablesV3(file, labels, carry) {
   const pose = buildPoseColumnsV3(labels);
   const keys = poseCarryKeys(labels);
   const allInstances = labels.labeledFrames.flatMap((f) => f.instances);
+  const owners = pointTableOwners(labels.labeledFrames);
   writeColumnTable(file, "points", specColumns(V3_POINT_COLUMNS, pose.points), {
     carried: carry.columnsFor("points", keys.points)
   });
+  writePointMetadataColumns(file, "points", owners.points);
   writeColumnTable(
     file,
     "pred_points",
     specColumns(V3_PRED_POINT_COLUMNS, pose.predPoints),
     { carried: carry.columnsFor("pred_points", keys.predPoints) }
   );
+  writePointMetadataColumns(file, "pred_points", owners.pred_points);
   writeColumnTable(
     file,
     "instances",
@@ -25486,6 +25731,42 @@ function checkV3Metadata(frames, extraBoxes = []) {
   metadataColumnsOf(
     [...frames.flatMap((f) => f.bboxes), ...extraBoxes],
     "bboxes"
+  );
+  const owners = pointTableOwners(frames);
+  pointMetadataColumnsOf(pointRowRuns(owners.points), "points");
+  pointMetadataColumnsOf(pointRowRuns(owners.pred_points), "pred_points");
+}
+function pointRowRuns(owners) {
+  return owners.map((instance) => ({
+    length: instance.length,
+    rows: instance.skeleton.nodeNames.length,
+    pointMetadata: instance.pointMetadata
+  }));
+}
+function pointTableOwners(frames) {
+  const out = {
+    points: [],
+    pred_points: []
+  };
+  for (const frame of frames) {
+    for (const instance of frame.instances) {
+      out[instance instanceof PredictedInstance ? "pred_points" : "points"].push(instance);
+    }
+  }
+  return out;
+}
+function writePointMetadataColumns(file, table, owners) {
+  if (!owners.some((i) => Object.keys(i.pointMetadata ?? {}).length > 0)) {
+    return;
+  }
+  writeMetadataColumns(
+    file,
+    table,
+    pointMetadataColumnsOf(
+      pointRowRuns(owners),
+      table,
+      metadataKindHint(owners, table)
+    )
   );
 }
 function lazyStoreWritableAsV3(store) {
@@ -25591,6 +25872,7 @@ function writeLazyPoseTablesV3(file, store) {
   writeColumnTable(file, "points", pointColumns(store.pointsData, false), {
     carried: unknown.points
   });
+  writeMetadataColumns(file, "points", store.pointMetadata);
   writeColumnTable(
     file,
     "pred_points",
@@ -25599,6 +25881,7 @@ function writeLazyPoseTablesV3(file, store) {
       carried: unknown.pred_points
     }
   );
+  writeMetadataColumns(file, "pred_points", store.predPointMetadata);
   writeColumnTable(
     file,
     "instances",
@@ -25671,6 +25954,7 @@ function buildLabelTableUpdateV3(labels, opts) {
   );
   const pose = buildPoseColumnsV3(labels);
   const allInstances = labels.labeledFrames.flatMap((f) => f.instances);
+  const pointOwners = pointTableOwners(labels.labeledFrames);
   const keys = poseCarryKeys(labels);
   let aligned = true;
   const carry = labels._carriedColumns;
@@ -25705,6 +25989,14 @@ function buildLabelTableUpdateV3(labels, opts) {
         labels.labeledFrames,
         "frames",
         metadataKindHint(labels.labeledFrames, "frames")
+      ),
+      points: pointMetadataColumnsOf(
+        pointRowRuns(pointOwners.points),
+        "points"
+      ),
+      pred_points: pointMetadataColumnsOf(
+        pointRowRuns(pointOwners.pred_points),
+        "pred_points"
       )
     },
     unknownColumnsAligned: aligned
@@ -25850,7 +26142,7 @@ function onDiskTablesFromFile(file) {
       }
     }
     let metadata;
-    if (name === "instances" || name === "frames") {
+    if (name === "instances" || name === "frames" || name === "points" || name === "pred_points") {
       metadata = {};
       for (const key of readMetadataKeysInPlace(file, name)) {
         {
@@ -26014,6 +26306,17 @@ function checkTablesWritable(update, onDisk) {
             reason: `the metadata "${name}/${key}" changed kind or which records hold it \u2014 re-save the whole file instead`
           };
         }
+      }
+    }
+    for (const [name, od] of [
+      ["points", onDisk.points],
+      ["pred_points", onDisk.predPoints]
+    ]) {
+      if (Object.keys(update.metadata?.[name] ?? {}).length > 0 || Object.keys(od?.metadata ?? {}).length > 0) {
+        return {
+          ok: false,
+          reason: `per-point metadata ("${name}/metadata") is not patched in place \u2014 re-save the whole file instead`
+        };
       }
     }
     return { ok: true };
@@ -26415,6 +26718,11 @@ function writeLabelColumnsInPlace(file, update) {
       if (present && column.present) {
         writes.push([present, Array.from(column.present, Number)]);
       }
+    }
+  }
+  for (const name of ["points", "pred_points"]) {
+    if (Object.keys(update.metadata?.[name] ?? {}).length > 0 || readMetadataKeysInPlace(file, name).length > 0) {
+      fail(`per-point metadata ("${name}/metadata") is not patched in place`);
     }
   }
   for (const [ds, values] of writes) writeColumnInPlace(ds, values);
@@ -33153,6 +33461,8 @@ async function readSlp(source, options) {
       formatId,
       instanceMetadata: format3?.instanceMetadata,
       frameMetadata: format3?.frameMetadata,
+      pointMetadata: format3?.pointMetadata,
+      predPointMetadata: format3?.predPointMetadata,
       instanceRows
     });
     const poseFrames = labeledFrames.slice();
@@ -33471,6 +33781,8 @@ async function readSlpLazy(source, options) {
       negativeFrames,
       instanceMetadata: format3?.instanceMetadata,
       frameMetadata: format3?.frameMetadata,
+      pointMetadata: format3?.pointMetadata,
+      predPointMetadata: format3?.predPointMetadata,
       sourceFormat: format3?.sourceFormat
     });
     const lazyFrames = new LazyFrameList(store);
@@ -35261,6 +35573,25 @@ function readFormat3(file, labelsPath, formatId, nVideos, tables) {
     file.get("bboxes/x1")?.shape?.[0] ?? 0,
     labelsPath
   ) : null;
+  const pointMetadata = readMetadataColumns(
+    file,
+    "points",
+    columnLength(pointsData),
+    labelsPath
+  );
+  const predPointMetadata = readMetadataColumns(
+    file,
+    "pred_points",
+    columnLength(predPointsData),
+    labelsPath
+  );
+  const metadata = {
+    instances: instanceMetadata,
+    frames: frameMetadata,
+    bboxes: bboxMetadata,
+    points: pointMetadata,
+    pred_points: predPointMetadata
+  };
   const summary = buildFormat3Summary({
     formatId,
     unreadTables: [
@@ -35274,19 +35605,11 @@ function readFormat3(file, labelsPath, formatId, nVideos, tables) {
       ...FORMAT3_TABLES.flatMap(
         (table) => isH5Group(file, table) ? unknownTableGroups(table, h5Members(file, table, "Group")) : []
       ),
-      ...uncarriedMembersH5(file, {
-        instances: instanceMetadata,
-        frames: frameMetadata,
-        bboxes: bboxMetadata
-      })
+      ...uncarriedMembersH5(file, metadata)
     ],
     unlabeledUserPoints: countUnlabeledPoints(pointsData),
     unlabeledPredictedPoints: countUnlabeledPoints(predPointsData),
-    metadataKeys: {
-      instances: metadataKeys(instanceMetadata),
-      frames: metadataKeys(frameMetadata),
-      bboxes: metadataKeys(bboxMetadata)
-    },
+    metadataKeys: metadataKeysByTable(metadata),
     unknownColumns: [
       ...["frames", "instances", "points", "pred_points"].flatMap(
         (table) => unknownColumns(table, h5Members(file, table, "Dataset"))
@@ -35298,14 +35621,17 @@ function readFormat3(file, labelsPath, formatId, nVideos, tables) {
     ]
   });
   return {
-    sourceFormat: chooseFormat3Access(labelsPath, summary, tables.choice, {
-      instances: metadataKindsOf(instanceMetadata),
-      frames: metadataKindsOf(frameMetadata),
-      bboxes: metadataKindsOf(bboxMetadata)
-    }),
+    sourceFormat: chooseFormat3Access(
+      labelsPath,
+      summary,
+      tables.choice,
+      metadataKindsByTable(metadata)
+    ),
     instanceMetadata,
     frameMetadata,
-    bboxMetadata
+    bboxMetadata,
+    pointMetadata,
+    predPointMetadata
   };
 }
 function normalizeStructDataset(dataset, module) {
@@ -35405,7 +35731,9 @@ function buildLabeledFrames2(options) {
     videos,
     formatId,
     instanceMetadata,
-    frameMetadata
+    frameMetadata,
+    pointMetadata,
+    predPointMetadata
   } = options;
   const frameIds = framesData.frame_id ?? [];
   const videoIdToIndex = buildVideoIdMap(framesData, videos);
@@ -35445,7 +35773,8 @@ function buildLabeledFrames2(options) {
           skeleton,
           track,
           trackingScore,
-          metadata
+          metadata,
+          pointMetadata: pointMetadataOf(pointMetadata, pointStart, pointEnd)
         });
         if (formatId < 1.1) {
           instance.points.forEach((point) => {
@@ -35464,7 +35793,12 @@ function buildLabeledFrames2(options) {
           track,
           score,
           trackingScore,
-          metadata
+          metadata,
+          pointMetadata: pointMetadataOf(
+            predPointMetadata,
+            pointStart,
+            pointEnd
+          )
         });
         if (formatId < 1.1) {
           instance.points.forEach((point) => {

@@ -276,7 +276,7 @@ import {
   writeGeoJSON,
   writeLabelTablesInPlace,
   writeSkeletonJson
-} from "./chunk-SKX3PSP7.js";
+} from "./chunk-2NETXUCJ.js";
 import {
   BlobByteSource,
   Camera,
@@ -341,7 +341,7 @@ import {
   setFileByteSourceFactory,
   setSourceAccess,
   sourceMarkOf
-} from "./chunk-PNRJVY7Q.js";
+} from "./chunk-OMNID2WO.js";
 import {
   DEFAULT_MAX_BYTES,
   checkDownloadHost,

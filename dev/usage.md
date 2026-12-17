@@ -611,8 +611,42 @@ stored it there), so avoid those keys.
 
 What format 3.0 adds is read into the model: `point.labeled` (`false` with
 `visible` false means the source did not annotate the node; absent means
-`true`), and `metadata` on instances, labeled frames and bounding boxes.
-Labels built in memory can hold them too.
+`true`), `metadata` on instances, labeled frames and bounding boxes, and
+per-point metadata on instances (`instance.pointMetadata`, below). Labels
+built in memory can hold them too.
+
+`instance.pointMetadata` maps a key to one value per point, in the order of
+the instance's points (Python sleap-io's `Instance.point_metadata`):
+
+```ts
+const inst = PredictedInstance.fromNumpy({
+  pointsData: [[10, 20], [30, 40], [50, 60]],
+  skeleton, // nodes head, thorax, tail
+  score: 0.9,
+  pointMetadata: {
+    p_visible: new Float64Array([0.95, 0.8, Number.NaN]), // float
+    in_crop: [true, true, false],
+    tag: ["clear", null, "occluded"],
+  },
+});
+```
+
+A `Float64Array` is a `float` column, NaN marking a point without a value.
+An array holds booleans, numbers or strings, with `null` (or NaN) for points
+without a value; whole numbers are `int`, other numbers `float`. Each key
+holds one kind across a table's points (`int` and `float` mix as `float`):
+user instances share `/points/metadata/<key>` and predicted instances
+`/pred_points/metadata/<key>`. The readers give a `float` key as a
+`Float64Array` and leave out the keys an instance's points don't hold. A
+column must keep one value per point: a save throws a `RangeError` for one
+that doesn't, and a `TypeError` for a key that mixes kinds, before anything
+is written. An instance whose point count differs from its skeleton's node
+count is written with one row per node, padded or cut, and so are its
+columns. Integers are read as JavaScript numbers, so a value beyond 2^53 (in
+point or record metadata) is rounded, and a save writes it rounded.
+`Labels.merge` moves the values with the points when it maps them to another
+node order (a node the source lacks gets none); copies and extracts copy the
+columns.
 
 #### Which layout a save writes
 
@@ -648,9 +682,9 @@ Any other value throws a `TypeError` before anything is written. With
    as loaded from 3.0;
 5. the labels hold something only format 3.0 can store: points marked as not
    labelled, occluded estimates (hidden points with coordinates, see below),
-   metadata on instances, frames or bounding boxes, or unknown columns kept
-   from a newer file. The save then warns once (`console.warn`), naming the
-   content and the option.
+   metadata on points, instances, frames or bounding boxes, or unknown columns
+   kept from a newer file. The save then warns once (`console.warn`), naming
+   the content and the option.
 
 Otherwise it writes the 2.x layout, exactly as earlier versions did.
 
@@ -735,9 +769,12 @@ floats, and their video, track and instance indices as 32-bit integers.
 place of `/negative_frames`, points with `verified` (the 2.x `complete`) and
 `labeled` written as `labeled | visible`, and unlabelled points without
 coordinates. Record metadata goes to `<table>/metadata/<key>/{values,present}`
-(`/instances`, `/frames`, `/bboxes`), one kind per key (bool, int, float or
-string; a key that mixes kinds throws a `TypeError` before anything is
-written), with a placeholder and `present` for records lacking the key. h5wasm
+(`/instances`, `/frames`, `/bboxes`), and per-point metadata likewise to
+`/points` and `/pred_points` (one row per point), one kind per key (bool, int,
+float or string; a key that mixes kinds throws a `TypeError` before anything
+is written), with a placeholder and `present` for records (or points) lacking
+the key. For per-point metadata NaN means "no value", as in Python sleap-io;
+for record metadata NaN is a value. h5wasm
 cannot write HDF5 booleans, so flags are written as `uint8`, which Python
 reads as it reads booleans; a boolean metadata key is written as `uint8` with
 the attribute `kind = "bool"`, which sleap-io.js reads back as booleans and
@@ -804,7 +841,8 @@ try {
 } catch (e) {
   if (!(e instanceof SlpFormat3ChoiceError)) throw e;
   // e.summary: { formatId, unlabeledPoints, metadataKeys, unknownColumns,
-  //              unreadTables, lossless }
+  //              unreadTables, lossless }; metadataKeys lists the keys
+  //              of instances, frames, bboxes, points and pred_points
   const choice = confirm(e.message) ? "keep" : "view";
   labels = await loadSlp("dataset.slp", { format3: choice });
 }
@@ -865,7 +903,10 @@ frames. `buildLabelTableUpdate` builds the update in the layout `"auto"` picks
 update, which patches the file column by column when only values changed
 (the same rows, the same metadata keys and kinds; changed string metadata
 values cannot be rewritten); otherwise `checkInPlaceWritable` returns
-`ok: false` and the caller does a full save. `onDiskTablesFromFile(file)`
+`ok: false` and the caller does a full save. Per-point metadata is never
+patched in place: labels or a file holding any go to a full save
+(`writeLabelTablesInPlace` and the worker refuse them too, before writing
+anything). `onDiskTablesFromFile(file)`
 describes an open file's tables in either layout, and
 `onDiskColumnTableFromMeta` builds the description of a 3.0 table from the
 worker's dataset metadata. 2.x files written by Python sleap-io, whose point

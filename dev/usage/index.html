@@ -1301,8 +1301,38 @@ key that holds an object as metadata (files from earlier sleap-io.js versions
 stored it there), so avoid those keys.</p>
 <p>What format 3.0 adds is read into the model: <code>point.labeled</code> (<code>false</code> with
 <code>visible</code> false means the source did not annotate the node; absent means
-<code>true</code>), and <code>metadata</code> on instances, labeled frames and bounding boxes.
-Labels built in memory can hold them too.</p>
+<code>true</code>), <code>metadata</code> on instances, labeled frames and bounding boxes, and
+per-point metadata on instances (<code>instance.pointMetadata</code>, below). Labels
+built in memory can hold them too.</p>
+<p><code>instance.pointMetadata</code> maps a key to one value per point, in the order of
+the instance's points (Python sleap-io's <code>Instance.point_metadata</code>):</p>
+<div class="highlight"><pre><span></span><code><span class="kd">const</span><span class="w"> </span><span class="nx">inst</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">PredictedInstance</span><span class="p">.</span><span class="nx">fromNumpy</span><span class="p">({</span>
+<span class="w">  </span><span class="nx">pointsData</span><span class="o">:</span><span class="w"> </span><span class="p">[[</span><span class="mf">10</span><span class="p">,</span><span class="w"> </span><span class="mf">20</span><span class="p">],</span><span class="w"> </span><span class="p">[</span><span class="mf">30</span><span class="p">,</span><span class="w"> </span><span class="mf">40</span><span class="p">],</span><span class="w"> </span><span class="p">[</span><span class="mf">50</span><span class="p">,</span><span class="w"> </span><span class="mf">60</span><span class="p">]],</span>
+<span class="w">  </span><span class="nx">skeleton</span><span class="p">,</span><span class="w"> </span><span class="c1">// nodes head, thorax, tail</span>
+<span class="w">  </span><span class="nx">score</span><span class="o">:</span><span class="w"> </span><span class="kt">0.9</span><span class="p">,</span>
+<span class="w">  </span><span class="nx">pointMetadata</span><span class="o">:</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="nx">p_visible</span><span class="o">:</span><span class="w"> </span><span class="kt">new</span><span class="w"> </span><span class="nb">Float64Array</span><span class="p">([</span><span class="mf">0.95</span><span class="p">,</span><span class="w"> </span><span class="mf">0.8</span><span class="p">,</span><span class="w"> </span><span class="nb">Number</span><span class="p">.</span><span class="kc">NaN</span><span class="p">]),</span><span class="w"> </span><span class="c1">// float</span>
+<span class="w">    </span><span class="nx">in_crop</span><span class="o">:</span><span class="w"> </span><span class="p">[</span><span class="kc">true</span><span class="p">,</span><span class="w"> </span><span class="kc">true</span><span class="p">,</span><span class="w"> </span><span class="kc">false</span><span class="p">],</span>
+<span class="w">    </span><span class="nx">tag</span><span class="o">:</span><span class="w"> </span><span class="p">[</span><span class="s2">"clear"</span><span class="p">,</span><span class="w"> </span><span class="kc">null</span><span class="p">,</span><span class="w"> </span><span class="s2">"occluded"</span><span class="p">],</span>
+<span class="w">  </span><span class="p">},</span>
+<span class="p">});</span>
+</code></pre></div>
+<p>A <code>Float64Array</code> is a <code>float</code> column, NaN marking a point without a value.
+An array holds booleans, numbers or strings, with <code>null</code> (or NaN) for points
+without a value; whole numbers are <code>int</code>, other numbers <code>float</code>. Each key
+holds one kind across a table's points (<code>int</code> and <code>float</code> mix as <code>float</code>):
+user instances share <code>/points/metadata/&lt;key&gt;</code> and predicted instances
+<code>/pred_points/metadata/&lt;key&gt;</code>. The readers give a <code>float</code> key as a
+<code>Float64Array</code> and leave out the keys an instance's points don't hold. A
+column must keep one value per point: a save throws a <code>RangeError</code> for one
+that doesn't, and a <code>TypeError</code> for a key that mixes kinds, before anything
+is written. An instance whose point count differs from its skeleton's node
+count is written with one row per node, padded or cut, and so are its
+columns. Integers are read as JavaScript numbers, so a value beyond 2^53 (in
+point or record metadata) is rounded, and a save writes it rounded.
+<code>Labels.merge</code> moves the values with the points when it maps them to another
+node order (a node the source lacks gets none); copies and extracts copy the
+columns.</p>
 <h4 id="which-layout-a-save-writes">Which layout a save writes<a class="headerlink" href="#which-layout-a-save-writes" title="Permanent link">&para;</a></h4>
 <p>SLEAP and sleap-io &lt; 0.10 cannot open format 3.0 files, so a save writes the
 2.x layout unless something needs format 3.0. The <code>slpVersion</code> option of every
@@ -1351,9 +1381,9 @@ writer's <code>appendStore</code> and <code>appendFrames</code>), <code>saveSlpM
    as loaded from 3.0;</li>
 <li>the labels hold something only format 3.0 can store: points marked as not
    labelled, occluded estimates (hidden points with coordinates, see below),
-   metadata on instances, frames or bounding boxes, or unknown columns kept
-   from a newer file. The save then warns once (<code>console.warn</code>), naming the
-   content and the option.</li>
+   metadata on points, instances, frames or bounding boxes, or unknown columns
+   kept from a newer file. The save then warns once (<code>console.warn</code>), naming
+   the content and the option.</li>
 </ol>
 <p>Otherwise it writes the 2.x layout, exactly as earlier versions did.</p>
 <p>Occluded estimates: the 2.x layout stores the coordinates of a hidden point,
@@ -1429,9 +1459,12 @@ floats, and their video, track and instance indices as 32-bit integers.</p>
 place of <code>/negative_frames</code>, points with <code>verified</code> (the 2.x <code>complete</code>) and
 <code>labeled</code> written as <code>labeled | visible</code>, and unlabelled points without
 coordinates. Record metadata goes to <code>&lt;table&gt;/metadata/&lt;key&gt;/{values,present}</code>
-(<code>/instances</code>, <code>/frames</code>, <code>/bboxes</code>), one kind per key (bool, int, float or
-string; a key that mixes kinds throws a <code>TypeError</code> before anything is
-written), with a placeholder and <code>present</code> for records lacking the key. h5wasm
+(<code>/instances</code>, <code>/frames</code>, <code>/bboxes</code>), and per-point metadata likewise to
+<code>/points</code> and <code>/pred_points</code> (one row per point), one kind per key (bool, int,
+float or string; a key that mixes kinds throws a <code>TypeError</code> before anything
+is written), with a placeholder and <code>present</code> for records (or points) lacking
+the key. For per-point metadata NaN means "no value", as in Python sleap-io;
+for record metadata NaN is a value. h5wasm
 cannot write HDF5 booleans, so flags are written as <code>uint8</code>, which Python
 reads as it reads booleans; a boolean metadata key is written as <code>uint8</code> with
 the attribute <code>kind = "bool"</code>, which sleap-io.js reads back as booleans and
@@ -1494,7 +1527,8 @@ save may do with a 3.0 file:</p>
 <span class="p">}</span><span class="w"> </span><span class="k">catch</span><span class="w"> </span><span class="p">(</span><span class="nx">e</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
 <span class="w">  </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="o">!</span><span class="p">(</span><span class="nx">e</span><span class="w"> </span><span class="ow">instanceof</span><span class="w"> </span><span class="nx">SlpFormat3ChoiceError</span><span class="p">))</span><span class="w"> </span><span class="k">throw</span><span class="w"> </span><span class="nx">e</span><span class="p">;</span>
 <span class="w">  </span><span class="c1">// e.summary: { formatId, unlabeledPoints, metadataKeys, unknownColumns,</span>
-<span class="w">  </span><span class="c1">//              unreadTables, lossless }</span>
+<span class="w">  </span><span class="c1">//              unreadTables, lossless }; metadataKeys lists the keys</span>
+<span class="w">  </span><span class="c1">//              of instances, frames, bboxes, points and pred_points</span>
 <span class="w">  </span><span class="kd">const</span><span class="w"> </span><span class="nx">choice</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">confirm</span><span class="p">(</span><span class="nx">e</span><span class="p">.</span><span class="nx">message</span><span class="p">)</span><span class="w"> </span><span class="o">?</span><span class="w"> </span><span class="s2">"keep"</span><span class="w"> </span><span class="o">:</span><span class="w"> </span><span class="s2">"view"</span><span class="p">;</span>
 <span class="w">  </span><span class="nx">labels</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">await</span><span class="w"> </span><span class="nx">loadSlp</span><span class="p">(</span><span class="s2">"dataset.slp"</span><span class="p">,</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">format3</span><span class="o">:</span><span class="w"> </span><span class="kt">choice</span><span class="w"> </span><span class="p">});</span>
 <span class="p">}</span>
@@ -1548,7 +1582,10 @@ frames. <code>buildLabelTableUpdate</code> builds the update in the layout <code
 update, which patches the file column by column when only values changed
 (the same rows, the same metadata keys and kinds; changed string metadata
 values cannot be rewritten); otherwise <code>checkInPlaceWritable</code> returns
-<code>ok: false</code> and the caller does a full save. <code>onDiskTablesFromFile(file)</code>
+<code>ok: false</code> and the caller does a full save. Per-point metadata is never
+patched in place: labels or a file holding any go to a full save
+(<code>writeLabelTablesInPlace</code> and the worker refuse them too, before writing
+anything). <code>onDiskTablesFromFile(file)</code>
 describes an open file's tables in either layout, and
 <code>onDiskColumnTableFromMeta</code> builds the description of a 3.0 table from the
 worker's dataset metadata. 2.x files written by Python sleap-io, whose point

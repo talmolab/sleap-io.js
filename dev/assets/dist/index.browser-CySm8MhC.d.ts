@@ -1,4 +1,4 @@
-import { bF as VideoBackend, bU as RangeSource$1, bz as GetFrameOptions, by as VideoFrame, bA as VideoCacheOptions, k as SlpSourceFormat, bV as MetadataColumn, l as Labels, V as Video, S as Skeleton, T as Track, aE as SuggestionFrame, aW as Identity, aX as Category, aS as RecordingSession, a$ as LazyDataStore, m as LabeledFrame, bW as MetadataKind, bD as RawPixelFrame, bC as PixelTypedArray, bL as CropRect, bT as Fill, bB as PixelDtype, bE as GetRawFrameOptions, ac as FsResolver, bM as FlatPoints, bN as PointPairs, bv as UserLabelImage, j as Format3Option, t as LegacyPointsOptions, n as LabelsSet, b3 as Geometry, R as ROI, I as Instance, q as SegmentationMask, o as PredictedInstance, p as LabelImage, B as BoundingBox } from './dictionary-BXfv8hNr.js';
+import { bI as VideoBackend, bX as RangeSource$1, bC as GetFrameOptions, bB as VideoFrame, bD as VideoCacheOptions, l as SlpSourceFormat, bY as MetadataColumn, m as Labels, V as Video, S as Skeleton, T as Track, aH as SuggestionFrame, aZ as Identity, a_ as Category, aV as RecordingSession, b2 as LazyDataStore, n as LabeledFrame, bZ as MetadataKind, bG as RawPixelFrame, bF as PixelTypedArray, bO as CropRect, bW as Fill, bE as PixelDtype, bH as GetRawFrameOptions, af as FsResolver, bP as FlatPoints, bQ as PointPairs, by as UserLabelImage, j as Format3Option, u as LegacyPointsOptions, o as LabelsSet, b6 as Geometry, R as ROI, I as Instance, r as SegmentationMask, p as PredictedInstance, q as LabelImage, B as BoundingBox } from './dictionary-CMY_3ONc.js';
 import { CustomVideoDecoder, EncodedPacket } from 'mediabunny';
 
 /**
@@ -1351,13 +1351,6 @@ interface SlpWriteSink {
     write(chunk: Uint8Array): unknown | Promise<unknown>;
     close?(): unknown | Promise<unknown>;
 }
-/**
- * Incremental SLP writer. Open with {@link openSlpWriter} (which writes the
- * header and creates the resizable pose datasets), append one or more
- * {@link LazyDataStore}s with {@link appendStore}, then {@link close} to get the
- * file bytes. Ids are rebased per store so multiple stores concatenate into one
- * consistent multi-video file.
- */
 declare class SlpStreamWriter {
     private file;
     private module;
@@ -1376,6 +1369,11 @@ declare class SlpStreamWriter {
     /** Format 3.0: metadata of frame and instance rows, by output row. */
     private frameMeta;
     private instanceMeta;
+    /**
+     * Format 3.0: the owners of the point rows written, in row order, with
+     * their per-point metadata (runs of rows without any are merged).
+     */
+    private pointRowOwners;
     private metaKinds;
     /**
      * The header labels, which record layout and source state when the writer
@@ -1412,6 +1410,12 @@ declare class SlpStreamWriter {
      * into this writer's layout (see {@link AppendStoreOptions.slpVersion}).
      */
     private checkAppendLayout;
+    /**
+     * Format 3.0: record the owner of the next `rows` rows of a point table, an
+     * instance with `nPoints` points (`rows` unless the writer padded or
+     * truncated it to its skeleton), and its per-point metadata, if any.
+     */
+    private notePointRows;
     /** Format 3.0: remember metadata kinds read from a source. */
     private noteKinds;
     /**
@@ -1739,10 +1743,16 @@ interface LabelTableUpdate {
      * {@link checkInPlaceWritable} when a 2.x file can't take the update.
      */
     layoutReasons?: string[];
-    /** Format 3.0: the record metadata of `/instances` and `/frames`. */
+    /**
+     * Format 3.0: the record metadata of `/instances` and `/frames`, and the
+     * per-point metadata of `/points` and `/pred_points` (which an in-place
+     * save does not patch: labels holding any go to a full save).
+     */
     metadata?: {
         instances: Record<string, MetadataColumn>;
         frames: Record<string, MetadataColumn>;
+        points?: Record<string, MetadataColumn>;
+        pred_points?: Record<string, MetadataColumn>;
     };
     /**
      * Format 3.0: `false` when the labels carry unknown columns of the pose

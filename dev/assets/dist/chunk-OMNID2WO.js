@@ -7,6 +7,166 @@ import {
   statusToMessage
 } from "./chunk-3UBNQTMV.js";
 
+// src/model/record-metadata.ts
+function metadataValue(kind, raw) {
+  switch (kind) {
+    case "bool":
+      return Boolean(Number(raw));
+    case "int":
+    case "float":
+      return Number(raw);
+    default:
+      return raw instanceof Uint8Array ? new TextDecoder().decode(raw).replace(/\0+$/, "") : String(raw ?? "");
+  }
+}
+function metadataRecord(columns, row) {
+  const out = {};
+  if (!columns) return out;
+  for (const key of Object.keys(columns)) {
+    const { kind, values, present } = columns[key];
+    if (present && !Number(present[row])) continue;
+    out[key] = metadataValue(kind, values[row]);
+  }
+  return out;
+}
+function metadataKeys(columns) {
+  return columns ? Object.keys(columns).sort() : [];
+}
+function metadataKeysOf(records) {
+  const keys = /* @__PURE__ */ new Set();
+  for (const record of records) {
+    for (const key of Object.keys(record.metadata ?? {})) keys.add(key);
+  }
+  return [...keys].sort();
+}
+function isMissingPointValue(value) {
+  return value === null || value === void 0 || typeof value === "number" && Number.isNaN(value);
+}
+function presentValueKind(value) {
+  switch (typeof value) {
+    case "boolean":
+      return "bool";
+    case "string":
+      return "str";
+    case "bigint":
+      return "int";
+    case "number":
+      return Number.isInteger(value) ? "int" : "float";
+    default:
+      return null;
+  }
+}
+function mixMetadataKinds(a, b) {
+  if (a === void 0 || a === b) return b;
+  if ((a === "int" || a === "float") && (b === "int" || b === "float")) {
+    return "float";
+  }
+  return null;
+}
+function pointMetadataKind(values, key) {
+  if (values instanceof Float64Array) {
+    return values.some((v) => !Number.isNaN(v)) ? "float" : null;
+  }
+  if (!Array.isArray(values)) {
+    throw new TypeError(
+      `The point metadata "${key}" must be an array or Float64Array with one value per point.`
+    );
+  }
+  let kind;
+  for (const value of values) {
+    if (isMissingPointValue(value)) continue;
+    const k = presentValueKind(value);
+    if (k === null) {
+      throw new TypeError(
+        `The point metadata "${key}" holds a ${typeof value}; values must be boolean, number, string or null.`
+      );
+    }
+    const mixed = mixMetadataKinds(kind, k);
+    if (mixed === null) {
+      throw new TypeError(
+        `The point metadata "${key}" holds values of different kinds (${kind} and ${k}); every point must hold one kind (bool, int, float or str) per key.`
+      );
+    }
+    kind = mixed;
+  }
+  return kind ?? null;
+}
+function checkPointMetadata(metadata, nPoints) {
+  for (const [key, values] of Object.entries(metadata)) {
+    pointMetadataKind(values, key);
+    if (values.length !== nPoints) {
+      throw new RangeError(
+        `The point metadata "${key}" has ${values.length} value(s), but the instance has ${nPoints} point(s).`
+      );
+    }
+  }
+}
+function copyPointMetadata(metadata) {
+  const out = {};
+  for (const [key, values] of Object.entries(metadata ?? {})) {
+    out[key] = values instanceof Float64Array ? values.slice() : [...values];
+  }
+  return out;
+}
+function pointMetadataOf(columns, start, end) {
+  const out = {};
+  const n = end - start;
+  if (!columns || n <= 0) return out;
+  for (const key of Object.keys(columns)) {
+    const { kind, values, present } = columns[key];
+    const has = (i) => present === null || Boolean(Number(present[start + i]));
+    if (kind === "float") {
+      const column2 = new Float64Array(n);
+      let any2 = false;
+      for (let i = 0; i < n; i++) {
+        column2[i] = has(i) ? Number(values[start + i]) : Number.NaN;
+        if (!Number.isNaN(column2[i])) any2 = true;
+      }
+      if (any2) out[key] = column2;
+      continue;
+    }
+    const column = new Array(n);
+    let any = false;
+    for (let i = 0; i < n; i++) {
+      if (has(i)) {
+        column[i] = metadataValue(kind, values[start + i]);
+        any = true;
+      } else {
+        column[i] = null;
+      }
+    }
+    if (any) out[key] = column;
+  }
+  return out;
+}
+function remapPointMetadata(metadata, sourceIndex) {
+  const out = {};
+  for (const [key, values] of Object.entries(metadata ?? {})) {
+    if (values instanceof Float64Array) {
+      const column2 = Float64Array.from(
+        sourceIndex,
+        (j) => j >= 0 && j < values.length ? values[j] : Number.NaN
+      );
+      if (column2.some((v) => !Number.isNaN(v))) out[key] = column2;
+      continue;
+    }
+    const column = sourceIndex.map(
+      (j) => j >= 0 && j < values.length && !isMissingPointValue(values[j]) ? values[j] : null
+    );
+    if (column.some((v) => v !== null)) out[key] = column;
+  }
+  return out;
+}
+function pointMetadataKeysOf(instances) {
+  const keys = /* @__PURE__ */ new Set();
+  for (const instance of instances) {
+    for (const [key, values] of Object.entries(instance.pointMetadata ?? {})) {
+      if (pointMetadataKind(values, key) !== null) keys.add(key);
+    }
+  }
+  return [...keys].sort();
+}
+
 // src/model/instance.ts
 var _centroidFactory = null;
 function _registerCentroidFactory(factory) {
@@ -186,6 +346,14 @@ var Instance = class _Instance {
    * writes format 3.0 for them (see `slpVersion` on `saveSlpToBytes`).
    */
   metadata = {};
+  /**
+   * Per-point values by key, one value per point (see {@link PointMetadata}),
+   * stored by SLP format 3.0 in `/points/metadata` (user instances) or
+   * `/pred_points/metadata` (predicted instances). The 2.x layout cannot
+   * store them, so a save writes format 3.0 for them. A column must keep one
+   * value per point: change it along with the points.
+   */
+  pointMetadata = {};
   // Columnar keypoint storage (retained). Built once at construction from the
   // transient `Point[]`/dict, which is then discarded. `points` reads/writes go
   // through lightweight PointView flyweights over these. See {@link PointView}.
@@ -216,6 +384,10 @@ var Instance = class _Instance {
       pts = pointsFromDict(options.points, options.skeleton);
     }
     this._ingest(pts);
+    if (options.pointMetadata) {
+      checkPointMetadata(options.pointMetadata, this._n);
+      this.pointMetadata = copyPointMetadata(options.pointMetadata);
+    }
   }
   /** Pack a transient `Point[]` into the columnar typed-array storage. */
   _ingest(pts) {
@@ -311,6 +483,7 @@ var Instance = class _Instance {
     inst.fromPredicted = opts.fromPredicted ?? null;
     inst.trackingScore = opts.trackingScore ?? 0;
     inst.metadata = opts.metadata ?? {};
+    inst.pointMetadata = opts.pointMetadata ?? {};
     inst._labeled = null;
     inst._fillFromColumns(opts.columns, opts.start, opts.end, false);
     return inst;
@@ -372,7 +545,8 @@ var Instance = class _Instance {
       skeleton: options.skeleton,
       track: options.track ?? null,
       fromPredicted: options.fromPredicted ?? null,
-      trackingScore: options.trackingScore
+      trackingScore: options.trackingScore,
+      pointMetadata: options.pointMetadata
     });
   }
   static empty(options) {
@@ -623,7 +797,8 @@ var PredictedInstance = class _PredictedInstance extends Instance {
       track: rest.track,
       trackingScore: rest.trackingScore,
       fromPredicted: rest.fromPredicted,
-      metadata: rest.metadata
+      metadata: rest.metadata,
+      pointMetadata: rest.pointMetadata
     });
     this.score = score;
   }
@@ -643,7 +818,8 @@ var PredictedInstance = class _PredictedInstance extends Instance {
       skeleton: options.skeleton,
       track: options.track ?? null,
       score: options.score,
-      trackingScore: options.trackingScore
+      trackingScore: options.trackingScore,
+      pointMetadata: options.pointMetadata
     });
   }
   static empty(options) {
@@ -671,6 +847,7 @@ var PredictedInstance = class _PredictedInstance extends Instance {
     inst.trackingScore = opts.trackingScore ?? 0;
     inst.score = opts.score ?? 0;
     inst.metadata = opts.metadata ?? {};
+    inst.pointMetadata = opts.pointMetadata ?? {};
     inst._labeled = null;
     inst._fillFromColumns(opts.columns, opts.start, opts.end, true);
     return inst;
@@ -5372,7 +5549,9 @@ var CARRIED_TABLES = [
 var METADATA_TABLES = [
   "instances",
   "frames",
-  "bboxes"
+  "bboxes",
+  "points",
+  "pred_points"
 ];
 function isUnknownColumn(table, name) {
   if (name === METADATA_SUBGROUP) return false;
@@ -5581,41 +5760,22 @@ var PredictedInstance3D = class extends Instance3D {
   }
 };
 
-// src/model/record-metadata.ts
-function metadataValue(kind, raw) {
-  switch (kind) {
-    case "bool":
-      return Boolean(Number(raw));
-    case "int":
-    case "float":
-      return Number(raw);
-    default:
-      return raw instanceof Uint8Array ? new TextDecoder().decode(raw).replace(/\0+$/, "") : String(raw ?? "");
-  }
-}
-function metadataRecord(columns, row) {
-  const out = {};
-  if (!columns) return out;
-  for (const key of Object.keys(columns)) {
-    const { kind, values, present } = columns[key];
-    if (present && !Number(present[row])) continue;
-    out[key] = metadataValue(kind, values[row]);
-  }
-  return out;
-}
-function metadataKeys(columns) {
-  return columns ? Object.keys(columns).sort() : [];
-}
-function metadataKeysOf(records) {
-  const keys = /* @__PURE__ */ new Set();
-  for (const record of records) {
-    for (const key of Object.keys(record.metadata ?? {})) keys.add(key);
-  }
-  return [...keys].sort();
-}
-
 // src/codecs/slp/format3.ts
 var LOSSLESS_FORMAT3_ASKS = true;
+var METADATA_TABLE_NAMES = [
+  "instances",
+  "frames",
+  "bboxes",
+  "points",
+  "pred_points"
+];
+var METADATA_TABLE_WORDS = {
+  instances: "instance",
+  frames: "frame",
+  bboxes: "bounding box",
+  points: "point",
+  pred_points: "predicted point"
+};
 function formatLabel2(formatId) {
   return Number.isInteger(formatId) ? formatId.toFixed(1) : String(formatId);
 }
@@ -5629,11 +5789,12 @@ function describeDrops(summary) {
       `${summary.unlabeledPoints} unlabelled point(s) (saved as hidden points with no location)`
     );
   }
-  for (const table of ["instances", "frames", "bboxes"]) {
+  for (const table of METADATA_TABLE_NAMES) {
     const keys = summary.metadataKeys[table];
     if (keys.length > 0) {
-      const what = table === "bboxes" ? "bounding box" : table.slice(0, -1);
-      drops.push(`${what} metadata (${keys.join(", ")})`);
+      drops.push(
+        `${METADATA_TABLE_WORDS[table]} metadata (${keys.join(", ")})`
+      );
     }
   }
   if (summary.unknownColumns.length > 0) {
@@ -5678,11 +5839,14 @@ var SlpViewOnlyError = class extends Error {
 function freezeSummary(summary) {
   return Object.freeze({
     ...summary,
-    metadataKeys: Object.freeze({
-      instances: Object.freeze([...summary.metadataKeys.instances]),
-      frames: Object.freeze([...summary.metadataKeys.frames]),
-      bboxes: Object.freeze([...summary.metadataKeys.bboxes])
-    }),
+    metadataKeys: Object.freeze(
+      Object.fromEntries(
+        METADATA_TABLE_NAMES.map((table) => [
+          table,
+          Object.freeze([...summary.metadataKeys[table]])
+        ])
+      )
+    ),
     unknownColumns: Object.freeze([
       ...summary.unknownColumns
     ]),
@@ -5773,20 +5937,21 @@ function unreadMembers(options) {
 }
 function buildFormat3Summary(options) {
   const unlabeledPoints = options.unlabeledUserPoints + options.unlabeledPredictedPoints;
-  const { instances, frames, bboxes } = options.metadataKeys;
+  const metadataKeys2 = Object.fromEntries(
+    METADATA_TABLE_NAMES.map((table) => [
+      table,
+      [...options.metadataKeys[table]].sort()
+    ])
+  );
   return {
     formatId: options.formatId,
     unlabeledPoints,
     unlabeledUserPoints: options.unlabeledUserPoints,
     unlabeledPredictedPoints: options.unlabeledPredictedPoints,
-    metadataKeys: {
-      instances: [...instances].sort(),
-      frames: [...frames].sort(),
-      bboxes: [...bboxes].sort()
-    },
+    metadataKeys: metadataKeys2,
     unknownColumns: [...options.unknownColumns].sort(),
     unreadTables: [...options.unreadTables ?? []].sort(),
-    lossless: unlabeledPoints === 0 && instances.length + frames.length + bboxes.length === 0 && options.unknownColumns.length === 0 && (options.unreadTables ?? []).length === 0
+    lossless: unlabeledPoints === 0 && METADATA_TABLE_NAMES.every((t) => metadataKeys2[t].length === 0) && options.unknownColumns.length === 0 && (options.unreadTables ?? []).length === 0
   };
 }
 function chooseFormat3Access(labelsPath, summary, choice, metadataKinds) {
@@ -5803,11 +5968,16 @@ function chooseFormat3Access(labelsPath, summary, choice, metadataKinds) {
   } else {
     access = choice ?? "keep";
   }
-  const kinds = metadataKinds && Object.keys(metadataKinds.instances).length + Object.keys(metadataKinds.frames).length + Object.keys(metadataKinds.bboxes).length > 0 ? Object.freeze({
-    instances: Object.freeze({ ...metadataKinds.instances }),
-    frames: Object.freeze({ ...metadataKinds.frames }),
-    bboxes: Object.freeze({ ...metadataKinds.bboxes })
-  }) : void 0;
+  const kinds = metadataKinds && METADATA_TABLE_NAMES.some(
+    (t) => Object.keys(metadataKinds[t] ?? {}).length > 0
+  ) ? Object.freeze(
+    Object.fromEntries(
+      METADATA_TABLE_NAMES.map((t) => [
+        t,
+        Object.freeze({ ...metadataKinds[t] ?? {} })
+      ])
+    )
+  ) : void 0;
   return Object.freeze({
     formatId: summary.formatId,
     access,
@@ -5884,6 +6054,16 @@ function metadataKindsOf(columns) {
     out[key] = column.kind;
   }
   return out;
+}
+function metadataKeysByTable(columns) {
+  return Object.fromEntries(
+    METADATA_TABLE_NAMES.map((t) => [t, metadataKeys(columns[t])])
+  );
+}
+function metadataKindsByTable(columns) {
+  return Object.fromEntries(
+    METADATA_TABLE_NAMES.map((t) => [t, metadataKindsOf(columns[t])])
+  );
 }
 
 // src/codecs/slp/jsfive.ts
@@ -7102,6 +7282,16 @@ function streamingUnreadMembers(options) {
 }
 
 export {
+  metadataRecord,
+  metadataKeys,
+  metadataKeysOf,
+  isMissingPointValue,
+  mixMetadataKinds,
+  pointMetadataKind,
+  copyPointMetadata,
+  pointMetadataOf,
+  remapPointMetadata,
+  pointMetadataKeysOf,
   _registerCentroidFactory,
   _registerBboxFactory,
   Track,
@@ -7232,12 +7422,10 @@ export {
   unreadMetadataMembers,
   sessionCarryOwners,
   buildColumnCarry,
-  metadataRecord,
-  metadataKeys,
-  metadataKeysOf,
   Instance3D,
   PredictedInstance3D,
   LOSSLESS_FORMAT3_ASKS,
+  METADATA_TABLE_NAMES,
   SlpFormat3ChoiceError,
   SlpViewOnlyError,
   PARTLY_READ_GROUPS,
@@ -7249,7 +7437,8 @@ export {
   metadataKindFromH5,
   checkMetadataColumns,
   metadataColumn,
-  metadataKindsOf,
+  metadataKeysByTable,
+  metadataKindsByTable,
   openJsfiveFile,
   isDataset,
   isGroup,

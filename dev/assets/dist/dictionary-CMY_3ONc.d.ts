@@ -1118,6 +1118,30 @@ interface MetadataColumn {
 }
 /** The metadata keys of one table, by key. */
 type MetadataColumns = Record<string, MetadataColumn>;
+/**
+ * One per-point metadata column of an instance: one value per point, in the
+ * order of the instance's points (its skeleton's nodes).
+ *
+ * - A `Float64Array` holds a `float` column; NaN marks a point without a value.
+ * - An array holds `boolean`, `number` or `string` values, with `null` (or
+ *   `undefined`, or NaN) for points without a value. Whole numbers are `int`
+ *   and other numbers `float`; `int` and `float` mix as `float`.
+ *
+ * The readers give a `float` column as a `Float64Array`, so it is written back
+ * as `float` even when its values are whole numbers.
+ */
+type PointMetadataValues = Float64Array | ReadonlyArray<boolean | number | string | null | undefined>;
+/**
+ * The per-point metadata of an instance, by key (Python sleap-io's
+ * `Instance.point_metadata`). SLP format 3.0 stores each key as a column of
+ * `/points/metadata/<key>` (user instances) or `/pred_points/metadata/<key>`
+ * (predicted instances). The 2.x layout has no place for it, so a save with
+ * `slpVersion: "auto"` writes format 3.0 when there is any.
+ *
+ * Keys follow the rules of {@link RecordMetadata}. Each column has one value
+ * per point.
+ */
+type PointMetadata = Record<string, PointMetadataValues>;
 
 declare class Node {
     name: string;
@@ -1604,6 +1628,14 @@ declare class Instance {
      * writes format 3.0 for them (see `slpVersion` on `saveSlpToBytes`).
      */
     metadata: RecordMetadata;
+    /**
+     * Per-point values by key, one value per point (see {@link PointMetadata}),
+     * stored by SLP format 3.0 in `/points/metadata` (user instances) or
+     * `/pred_points/metadata` (predicted instances). The 2.x layout cannot
+     * store them, so a save writes format 3.0 for them. A column must keep one
+     * value per point: change it along with the points.
+     */
+    pointMetadata: PointMetadata;
     _xy: Float64Array;
     _visible: Uint8Array;
     _complete: Uint8Array;
@@ -1619,6 +1651,8 @@ declare class Instance {
         fromPredicted?: PredictedInstance | null;
         trackingScore?: number;
         metadata?: RecordMetadata;
+        /** Per-point metadata, one value per point; the columns are copied. */
+        pointMetadata?: PointMetadata;
     });
     /** Pack a transient `Point[]` into the columnar typed-array storage. */
     _ingest(pts: PointsArray): void;
@@ -1645,6 +1679,8 @@ declare class Instance {
         fromPredicted?: PredictedInstance | null;
         trackingScore?: number;
         metadata?: RecordMetadata;
+        /** Taken as is (the readers build it for this instance). */
+        pointMetadata?: PointMetadata;
     }): Instance;
     /** Lazily allocate the score column (for a user instance gaining scores). */
     _scoreColumn(): Float64Array;
@@ -1668,6 +1704,8 @@ declare class Instance {
         track?: Track | null;
         fromPredicted?: PredictedInstance | null;
         trackingScore?: number;
+        /** Per-point metadata, one value per row of `pointsData`. */
+        pointMetadata?: PointMetadata;
     }): Instance;
     static empty(options: {
         skeleton: Skeleton;
@@ -1762,6 +1800,8 @@ declare class PredictedInstance extends Instance {
         trackingScore?: number;
         fromPredicted?: PredictedInstance | null;
         metadata?: RecordMetadata;
+        /** Per-point metadata, one value per point; the columns are copied. */
+        pointMetadata?: PointMetadata;
     });
     static fromArray(points: number[][], skeleton: Skeleton, score?: number): PredictedInstance;
     static fromNumpy(options: {
@@ -1770,6 +1810,8 @@ declare class PredictedInstance extends Instance {
         track?: Track | null;
         score?: number;
         trackingScore?: number;
+        /** Per-point metadata, one value per row of `pointsData`. */
+        pointMetadata?: PointMetadata;
     }): PredictedInstance;
     static empty(options: {
         skeleton: Skeleton;
@@ -1790,6 +1832,8 @@ declare class PredictedInstance extends Instance {
         trackingScore?: number;
         fromPredicted?: PredictedInstance | null;
         metadata?: RecordMetadata;
+        /** Taken as is (the readers build it for this instance). */
+        pointMetadata?: PointMetadata;
     }): PredictedInstance;
     numpy(options?: {
         scores?: boolean;
@@ -3044,11 +3088,11 @@ declare class SlpTableError extends SlpFormatError {
  * Opening SLP format 3.0 files: what the caller wants a save to do with them.
  *
  * Format 3.0 (Python sleap-io 0.10) can store what the 2.x layout cannot:
- * points marked as not labelled, metadata on instances, frames and bounding
- * boxes, and columns added by newer writers. sleap-io.js reads and writes both
- * layouts, and a save writes the 2.x layout unless the labels need format 3.0
- * (see `slpVersion` on the writers). Every reader takes a `format3` option
- * that says what a later save may do with a 3.0 file:
+ * points marked as not labelled, metadata on points, instances, frames and
+ * bounding boxes, and columns added by newer writers. sleap-io.js reads and
+ * writes both layouts, and a save writes the 2.x layout unless the labels
+ * need format 3.0 (see `slpVersion` on the writers). Every reader takes a
+ * `format3` option that says what a later save may do with a 3.0 file:
  *
  * - `format3: "keep"`, or no option: load it editable; a save keeps format
  *   3.0 (the labels and their records are marked `access: "keep"`). Without
@@ -3096,12 +3140,12 @@ interface Format3Summary {
     unlabeledUserPoints: number;
     /** Of {@link unlabeledPoints}, those of predicted instances. */
     unlabeledPredictedPoints: number;
-    /** Metadata keys stored per table. */
-    metadataKeys: {
-        instances: string[];
-        frames: string[];
-        bboxes: string[];
-    };
+    /**
+     * Metadata keys stored per table: record metadata of `instances`, `frames`
+     * and `bboxes`, and per-point metadata of user points (`points`) and
+     * predicted points (`pred_points`).
+     */
+    metadataKeys: Record<MetadataTableName, string[]>;
     /** Columns this version does not know, as paths like `points/foo`. */
     unknownColumns: string[];
     /**
@@ -3131,12 +3175,16 @@ interface SlpSourceFormat {
      */
     metadataKinds?: MetadataKindsByTable;
 }
+/**
+ * The tables of a format 3.0 file that hold metadata columns
+ * (`<table>/metadata/<key>`): record metadata of instances, frames and
+ * bounding boxes, and per-point metadata of user and predicted points.
+ */
+declare const METADATA_TABLE_NAMES: readonly ["instances", "frames", "bboxes", "points", "pred_points"];
+/** A table that holds metadata columns (see {@link METADATA_TABLE_NAMES}). */
+type MetadataTableName = (typeof METADATA_TABLE_NAMES)[number];
 /** The kind of each metadata key, per table. */
-interface MetadataKindsByTable {
-    instances: Record<string, MetadataKind>;
-    frames: Record<string, MetadataKind>;
-    bboxes: Record<string, MetadataKind>;
-}
+type MetadataKindsByTable = Record<MetadataTableName, Record<string, MetadataKind>>;
 /**
  * Thrown by every reader for a file in SLP format 3.0 opened with
  * `format3: "ask"`. `summary` says what the file holds that the 2.x layout
@@ -3277,6 +3325,14 @@ declare class LazyDataStore {
     instanceMetadata: MetadataColumns | null;
     frameMetadata: MetadataColumns | null;
     /**
+     * Per-point metadata columns of a format 3.0 file, by `/points` and
+     * `/pred_points` row. Sliced onto each instance as it materializes, and
+     * written back with the raw point rows by a lazy save. `null` when the
+     * file has none.
+     */
+    pointMetadata: MetadataColumns | null;
+    predPointMetadata: MetadataColumns | null;
+    /**
      * The source format of the labels this store was loaded with (see
      * `Labels.sourceFormat`), so writers given the store alone can refuse a
      * view-only file.
@@ -3329,6 +3385,8 @@ declare class LazyDataStore {
         negativeFrames?: Set<string>;
         instanceMetadata?: MetadataColumns | null;
         frameMetadata?: MetadataColumns | null;
+        pointMetadata?: MetadataColumns | null;
+        predPointMetadata?: MetadataColumns | null;
         sourceFormat?: SlpSourceFormat | null;
         identities?: Identity[];
         instanceIdentityLinks?: Map<number, [number, number | null]>;
@@ -4284,4 +4342,4 @@ declare function toDict(labels: Labels, options?: {
 }): LabelsDict;
 declare function fromDict(data: LabelsDict): Labels;
 
-export { SUBSET_SKELETON_MATCHER as $, FrameStrategy as A, BoundingBox as B, Centroid as C, ErrorMode as D, Edge as E, FrameGroup as F, SkeletonMatcher as G, InstanceMatcher as H, Instance as I, TrackMatcher as J, VideoMatcher as K, LOSSLESS_FORMAT3_ASKS as L, type MetadataKindsByTable as M, Node as N, ConflictResolution as O, type PreviewMetadata as P, MergeError as Q, ROI as R, Skeleton as S, Track as T, UserROI as U, Video as V, SkeletonMismatchError as W, MergeResult as X, MatchResult as Y, MergeProgressBar as Z, STRUCTURE_SKELETON_MATCHER as _, type Format3Summary as a, LazyDataStore as a$, OVERLAP_SKELETON_MATCHER as a0, DUPLICATE_MATCHER as a1, IOU_MATCHER as a2, IDENTITY_INSTANCE_MATCHER as a3, NAME_TRACK_MATCHER as a4, IDENTITY_TRACK_MATCHER as a5, AUTO_VIDEO_MATCHER as a6, PATH_VIDEO_MATCHER as a7, BASENAME_VIDEO_MATCHER as a8, IMAGE_DEDUP_VIDEO_MATCHER as a9, type CropOptions as aA, resolveCropRect as aB, type VideoBackendErrorKind as aC, type VideoBackendError as aD, SuggestionFrame as aE, PREVIEW_FORMAT_VERSION as aF, DEFAULT_PREVIEW_MAX_SIZE as aG, DEFAULT_PREVIEW_QUALITY as aH, type PreviewFrameOptions as aI, PreviewFrame as aJ, type EncodePreviewOptions as aK, encodePreviewJpeg as aL, createPreviewFrameFromPixels as aM, createPreviewFrameFromVideoFrame as aN, rodriguesTransformation as aO, Camera as aP, CameraGroup as aQ, InstanceGroup as aR, RecordingSession as aS, injectSessionFrameResolver as aT, cloneRecordingSession as aU, makeCameraFromDict as aV, Identity as aW, Category as aX, Embedding as aY, Instance3D as aZ, PredictedInstance3D as a_, SHAPE_VIDEO_MATCHER as aa, setFsResolver as ab, type FsResolver as ac, type MergeStrategy as ad, _relinkFromPredicted as ae, _annotationCentroidXy as af, _findAnnotationMatches as ag, _findAnnotationLinkMatches as ah, _resolveMergedIsNegative as ai, _registerCentroidFactory as aj, _registerBboxFactory as ak, type Point as al, type PredictedPoint as am, type PointsArray as an, type PredictedPointsArray as ao, type PointColumns as ap, pointsEmpty as aq, predictedPointsEmpty as ar, clonePoint as as, pointsFromArray as at, predictedPointsFromArray as au, PointView as av, pointsFromDict as aw, predictedPointsFromDict as ax, type NodeOrIndex as ay, EXISTS_TTL_MS as az, Symmetry as b, LazyFrameList as b0, _registerMaskFactory as b1, AnnotationType as b2, type Geometry as b3, type ROIOptions as b4, rasterizeGeometry as b5, encodeWkb as b6, decodeWkb as b7, PredictedROI as b8, encodeRle as b9, type VideoCacheOptions as bA, type PixelDtype as bB, type PixelTypedArray as bC, type RawPixelFrame as bD, type GetRawFrameOptions as bE, type VideoBackend as bF, type LabelsDict as bG, toDict as bH, fromDict as bI, cropPoints as bJ, uncropPoints as bK, type CropRect as bL, type FlatPoints as bM, type PointPairs as bN, cropFrame as bO, detectGrayscale as bP, grayscaleFrame as bQ, type FrameLike as bR, type RawFrame as bS, type Fill as bT, type RangeSource as bU, type MetadataColumn as bV, type MetadataKind as bW, decodeRle as ba, resizeNearest as bb, traceMaskContours as bc, groupRingsIntoPolygons as bd, type SegmentationMaskOptions as be, type UserSegmentationMaskOptions as bf, UserSegmentationMask as bg, PredictedSegmentationMask as bh, type BboxPadding as bi, type BboxFromInstanceOptions as bj, type BoundingBoxOptions as bk, UserBoundingBox as bl, PredictedBoundingBox as bm, normalizeCentroidSource as bn, getCentroidSkeleton as bo, CENTROID_SKELETON as bp, type CentroidOptions as bq, UserCentroid as br, PredictedCentroid as bs, type LabelImageObjectInfo as bt, type LabelImageOptions as bu, UserLabelImage as bv, PredictedLabelImage as bw, normalizeLabelIds as bx, type VideoFrame as by, type GetFrameOptions as bz, SlpFormatError as c, SLP_FORMAT_ID_LIMIT as d, SLP_SUPPORTED_FEATURES as e, SlpFormat3ChoiceError as f, SlpViewOnlyError as g, SlpTableError as h, type Format3Access as i, type Format3Option as j, type SlpSourceFormat as k, Labels as l, LabeledFrame as m, LabelsSet as n, PredictedInstance as o, LabelImage as p, SegmentationMask as q, LEGACY_HIDDEN_MODES as r, type LegacyHidden as s, type LegacyPointsOptions as t, type RecordMetadata as u, type RecordMetadataValue as v, SkeletonMatchMethod as w, InstanceMatchMethod as x, TrackMatchMethod as y, VideoMatchMethod as z };
+export { MatchResult as $, InstanceMatchMethod as A, BoundingBox as B, Centroid as C, TrackMatchMethod as D, Edge as E, FrameGroup as F, VideoMatchMethod as G, FrameStrategy as H, Instance as I, ErrorMode as J, SkeletonMatcher as K, LOSSLESS_FORMAT3_ASKS as L, type MetadataKindsByTable as M, Node as N, InstanceMatcher as O, type PreviewMetadata as P, TrackMatcher as Q, ROI as R, Skeleton as S, Track as T, UserROI as U, Video as V, VideoMatcher as W, ConflictResolution as X, MergeError as Y, SkeletonMismatchError as Z, MergeResult as _, type Format3Summary as a, Embedding as a$, MergeProgressBar as a0, STRUCTURE_SKELETON_MATCHER as a1, SUBSET_SKELETON_MATCHER as a2, OVERLAP_SKELETON_MATCHER as a3, DUPLICATE_MATCHER as a4, IOU_MATCHER as a5, IDENTITY_INSTANCE_MATCHER as a6, NAME_TRACK_MATCHER as a7, IDENTITY_TRACK_MATCHER as a8, AUTO_VIDEO_MATCHER as a9, predictedPointsFromDict as aA, type NodeOrIndex as aB, EXISTS_TTL_MS as aC, type CropOptions as aD, resolveCropRect as aE, type VideoBackendErrorKind as aF, type VideoBackendError as aG, SuggestionFrame as aH, PREVIEW_FORMAT_VERSION as aI, DEFAULT_PREVIEW_MAX_SIZE as aJ, DEFAULT_PREVIEW_QUALITY as aK, type PreviewFrameOptions as aL, PreviewFrame as aM, type EncodePreviewOptions as aN, encodePreviewJpeg as aO, createPreviewFrameFromPixels as aP, createPreviewFrameFromVideoFrame as aQ, rodriguesTransformation as aR, Camera as aS, CameraGroup as aT, InstanceGroup as aU, RecordingSession as aV, injectSessionFrameResolver as aW, cloneRecordingSession as aX, makeCameraFromDict as aY, Identity as aZ, Category as a_, PATH_VIDEO_MATCHER as aa, BASENAME_VIDEO_MATCHER as ab, IMAGE_DEDUP_VIDEO_MATCHER as ac, SHAPE_VIDEO_MATCHER as ad, setFsResolver as ae, type FsResolver as af, type MergeStrategy as ag, _relinkFromPredicted as ah, _annotationCentroidXy as ai, _findAnnotationMatches as aj, _findAnnotationLinkMatches as ak, _resolveMergedIsNegative as al, _registerCentroidFactory as am, _registerBboxFactory as an, type Point as ao, type PredictedPoint as ap, type PointsArray as aq, type PredictedPointsArray as ar, type PointColumns as as, pointsEmpty as at, predictedPointsEmpty as au, clonePoint as av, pointsFromArray as aw, predictedPointsFromArray as ax, PointView as ay, pointsFromDict as az, Symmetry as b, Instance3D as b0, PredictedInstance3D as b1, LazyDataStore as b2, LazyFrameList as b3, _registerMaskFactory as b4, AnnotationType as b5, type Geometry as b6, type ROIOptions as b7, rasterizeGeometry as b8, encodeWkb as b9, normalizeLabelIds as bA, type VideoFrame as bB, type GetFrameOptions as bC, type VideoCacheOptions as bD, type PixelDtype as bE, type PixelTypedArray as bF, type RawPixelFrame as bG, type GetRawFrameOptions as bH, type VideoBackend as bI, type LabelsDict as bJ, toDict as bK, fromDict as bL, cropPoints as bM, uncropPoints as bN, type CropRect as bO, type FlatPoints as bP, type PointPairs as bQ, cropFrame as bR, detectGrayscale as bS, grayscaleFrame as bT, type FrameLike as bU, type RawFrame as bV, type Fill as bW, type RangeSource as bX, type MetadataColumn as bY, type MetadataKind as bZ, decodeWkb as ba, PredictedROI as bb, encodeRle as bc, decodeRle as bd, resizeNearest as be, traceMaskContours as bf, groupRingsIntoPolygons as bg, type SegmentationMaskOptions as bh, type UserSegmentationMaskOptions as bi, UserSegmentationMask as bj, PredictedSegmentationMask as bk, type BboxPadding as bl, type BboxFromInstanceOptions as bm, type BoundingBoxOptions as bn, UserBoundingBox as bo, PredictedBoundingBox as bp, normalizeCentroidSource as bq, getCentroidSkeleton as br, CENTROID_SKELETON as bs, type CentroidOptions as bt, UserCentroid as bu, PredictedCentroid as bv, type LabelImageObjectInfo as bw, type LabelImageOptions as bx, UserLabelImage as by, PredictedLabelImage as bz, SlpFormatError as c, SLP_FORMAT_ID_LIMIT as d, SLP_SUPPORTED_FEATURES as e, SlpFormat3ChoiceError as f, SlpViewOnlyError as g, SlpTableError as h, type Format3Access as i, type Format3Option as j, type MetadataTableName as k, type SlpSourceFormat as l, Labels as m, LabeledFrame as n, LabelsSet as o, PredictedInstance as p, LabelImage as q, SegmentationMask as r, LEGACY_HIDDEN_MODES as s, type LegacyHidden as t, type LegacyPointsOptions as u, type PointMetadata as v, type PointMetadataValues as w, type RecordMetadata as x, type RecordMetadataValue as y, SkeletonMatchMethod as z };
