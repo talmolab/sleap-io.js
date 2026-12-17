@@ -1,4 +1,5 @@
 import {
+  BUILTIN_HDF5_FILTERS,
   BlobByteSource,
   CARRIED_TABLES,
   Camera,
@@ -27,6 +28,7 @@ import {
   SKELETONS_JSON_DATASET,
   Skeleton,
   SlpFormatError,
+  SlpReadError,
   SlpViewOnlyError,
   Symmetry,
   TABLE_SPECS,
@@ -73,6 +75,7 @@ import {
   encodedChannelCount,
   expandPalette,
   hasSkippedInstanceRows,
+  hdfFilterName,
   imageDataToRawFrame,
   injectSessionFrameResolver,
   isCarriable,
@@ -136,6 +139,7 @@ import {
   resolveIdentity,
   resolvePreviewFrames,
   resolveVideoFilename,
+  rethrowReadError,
   roiProblems,
   scoreMapProblems,
   selectRawChannel,
@@ -160,8 +164,9 @@ import {
   unreadTableMembers,
   warnDropped,
   warnDroppedCarry,
+  withLabelsPath,
   writePreviewH5
-} from "./chunk-OMNID2WO.js";
+} from "./chunk-4QPGQ4PZ.js";
 import {
   openGdrive
 } from "./chunk-RC2FIFDH.js";
@@ -3364,8 +3369,8 @@ var SkeletonMatcher = class {
     } else if (this.method === SkeletonMatchMethod.SUBSET) {
       const nodes1 = new Set(skeleton1.nodeNames);
       const nodes2 = new Set(skeleton2.nodeNames);
-      for (const name of nodes1) {
-        if (!nodes2.has(name)) return false;
+      for (const name2 of nodes1) {
+        if (!nodes2.has(name2)) return false;
       }
       return true;
     } else {
@@ -5616,17 +5621,17 @@ var Video = class _Video {
     const seenBasenames = /* @__PURE__ */ new Set();
     const mergedPaths = [];
     for (const path of this.filename) {
-      const name = basename2(path);
-      if (!seenBasenames.has(name)) {
+      const name2 = basename2(path);
+      if (!seenBasenames.has(name2)) {
         mergedPaths.push(path);
-        seenBasenames.add(name);
+        seenBasenames.add(name2);
       }
     }
     for (const path of other.filename) {
-      const name = basename2(path);
-      if (!seenBasenames.has(name)) {
+      const name2 = basename2(path);
+      if (!seenBasenames.has(name2)) {
         mergedPaths.push(path);
-        seenBasenames.add(name);
+        seenBasenames.add(name2);
       }
     }
     return makeImageSequenceVideo(mergedPaths, this.grayscale);
@@ -6575,12 +6580,12 @@ var CACHE_OPTION_NAMES = [
   "cacheBytes"
 ];
 function checkCacheOptions(options) {
-  for (const name of CACHE_OPTION_NAMES) {
-    const value = options[name];
+  for (const name2 of CACHE_OPTION_NAMES) {
+    const value = options[name2];
     if (value === void 0) continue;
     if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
       throw new RangeError(
-        `${name} must be a finite number of at least 0, got ${String(value)}.`
+        `${name2} must be a finite number of at least 0, got ${String(value)}.`
       );
     }
   }
@@ -6966,7 +6971,7 @@ function labelsFromNumpy(data, options) {
     throw new Error("Input array must have node dimension.");
   }
   const trackNames = options.trackNames ?? Array.from({ length: trackCount }, (_, idx) => `track${idx}`);
-  const tracks = trackNames.map((name) => new Track(name));
+  const tracks = trackNames.map((name2) => new Track(name2));
   const labeledFrames = [];
   const startFrame = options.firstFrame ?? 0;
   for (let frameIdx = 0; frameIdx < frameCount2; frameIdx += 1) {
@@ -9358,22 +9363,22 @@ To use, first materialize:
       for (const p of sourcePoints) {
         if (p.name !== void 0) sourceByName.set(p.name, p);
       }
-      mappedPoints = mappedNames.map((name) => {
-        const src = sourceByName.get(name);
+      mappedPoints = mappedNames.map((name2) => {
+        const src = sourceByName.get(name2);
         if (src !== void 0) {
-          return clonePoint(src, name);
+          return clonePoint(src, name2);
         }
         return isPredicted ? {
           xy: [Number.NaN, Number.NaN],
           visible: false,
           complete: false,
           score: Number.NaN,
-          name
+          name: name2
         } : {
           xy: [Number.NaN, Number.NaN],
           visible: false,
           complete: false,
-          name
+          name: name2
         };
       });
     }
@@ -9410,7 +9415,7 @@ To use, first materialize:
       });
       newInstance.pointMetadata = remapPointMetadata(
         instance.pointMetadata,
-        mappedNames.map((name) => sourceIndexOf.get(name) ?? -1)
+        mappedNames.map((name2) => sourceIndexOf.get(name2) ?? -1)
       );
     }
     copyDetectionLinks(instance, newInstance);
@@ -10715,7 +10720,7 @@ function toDict(labels, options) {
 function fromDict(data) {
   validateDict(data);
   const skeletons = data.skeletons.map((skeleton) => {
-    const nodes = skeleton.nodes.map((name) => new Node(name));
+    const nodes = skeleton.nodes.map((name2) => new Node(name2));
     const edges = skeleton.edges.map(
       ([sourceIdx, destIdx]) => new Edge(nodes[sourceIdx], nodes[destIdx])
     );
@@ -13129,7 +13134,8 @@ var StreamingHdf5VideoBackend = class {
           );
           this.frameSizes = toNumberArray(fs.value);
         }
-      } catch {
+      } catch (e) {
+        rethrowReadError(e);
       }
       try {
         const attrs = await this.h5file.getAttrs(this.datasetPath);
@@ -13405,9 +13411,9 @@ var naturalOrder = new Intl.Collator("en", {
 function selectImageFiles(files, order = "name") {
   const named = files;
   if (!named.every((f) => f.name)) return [...files];
-  const images = named.filter(({ name }) => {
-    const dot = name.lastIndexOf(".");
-    return dot > 0 && !name.startsWith(".") && IMAGE_EXTENSIONS.includes(name.slice(dot + 1).toLowerCase());
+  const images = named.filter(({ name: name2 }) => {
+    const dot = name2.lastIndexOf(".");
+    return dot > 0 && !name2.startsWith(".") && IMAGE_EXTENSIONS.includes(name2.slice(dot + 1).toLowerCase());
   });
   if (images.length === 0) return [...files];
   if (order === "given") return images;
@@ -14508,8 +14514,8 @@ function parseImageJDescription(desc) {
     fps
   };
 }
-function xmlAttr(tag, name) {
-  const m = tag.match(new RegExp(`\\b${name}\\s*=\\s*["']([^"']*)["']`));
+function xmlAttr(tag, name2) {
+  const m = tag.match(new RegExp(`\\b${name2}\\s*=\\s*["']([^"']*)["']`));
   return m ? m[1] : void 0;
 }
 function parseOmeDescription(desc) {
@@ -14518,8 +14524,8 @@ function parseOmeDescription(desc) {
   const pixelsMatch = desc.match(/<\s*(\w+:)?Pixels\b[^>]*>/);
   if (!pixelsMatch) return null;
   const pixels = pixelsMatch[0];
-  const int = (name, fallback) => {
-    const v = xmlAttr(pixels, name);
+  const int = (name2, fallback) => {
+    const v = xmlAttr(pixels, name2);
     const n = v === void 0 ? NaN : Number.parseInt(v, 10);
     return Number.isFinite(n) && n > 0 ? n : fallback;
   };
@@ -16079,7 +16085,369 @@ function endEncodedVideoEnc(file, state) {
 }
 `;
 
+// src/codecs/slp/lzf-plugin.generated.ts
+var LZF_PLUGIN_BASE64 = [
+  "AGFzbQEAAAAAGQhkeWxpbmsuMAEFoAMEAQAGBwZ3YXNtMzIBWAxgCH5/f39/f39/AX9gA35/fwF/",
+  "YAABf2AJfn9/f35+fn9/AX9gAX4Bf2AFfn9/f38Bf2ABfwF/YAF/AGAAAGADfn5+AX9gBn9/f39/",
+  "fwF/YAR/f39/AX8CvgMVA2VudgZtZW1vcnkCAAEDZW52GV9faW5kaXJlY3RfZnVuY3Rpb25fdGFi",
+  "bGUBcAABA2Vudg9fX3N0YWNrX3BvaW50ZXIDfwEDZW52DV9fbWVtb3J5X2Jhc2UDfwADZW52DF9f",
+  "dGFibGVfYmFzZQN/AANlbnYUSDVQZ2V0X2ZpbHRlcl9ieV9pZDIAAANlbnYMSDVQZ2V0X2NodW5r",
+  "AAEDZW52Bkg1b3BlbgACA2VudghINUVwdXNoMgADA2VudgtINVRnZXRfc2l6ZQAEA2VudhBINVBt",
+  "b2RpZnlfZmlsdGVyAAUDZW52Bm1hbGxvYwAGA2VudhBfX2Vycm5vX2xvY2F0aW9uAAIDZW52BGZy",
+  "ZWUABwdHT1QubWVtDEg1X2xpYnRlcm1fZwN/AQdHT1QubWVtDEg1X2xpYmluaXRfZwN/AQdHT1Qu",
+  "bWVtDUg1RV9FUlJfQ0xTX2cDfwEHR09ULm1lbQtINUVfUExJTkVfZwN/AQdHT1QubWVtDkg1RV9D",
+  "QUxMQkFDS19nA38BB0dPVC5tZW0HSDVaX0xaRgN/AQhHT1QuZnVuYxFINVpfbHpmX3NldF9sb2Nh",
+  "bAN/AQMJCAgICQoCAgsLBgcBfwBBgAMLB5oBCBFfX3dhc21fY2FsbF9jdG9ycwAJEUg1Wl9semZf",
+  "c2V0X2xvY2FsAAsObHpmX2RlY29tcHJlc3MAEAxsemZfY29tcHJlc3MADxNINVBMZ2V0X3BsdWdp",
+  "bl90eXBlAA0TSDVQTGdldF9wbHVnaW5faW5mbwAOB0g1Wl9MWkYDChhfX3dhc21fYXBwbHlfZGF0",
+  "YV9yZWxvY3MACgkHAQAjAgsBDAqhJggCAAsqAEGQAyMBaiMBQbsBajYCAEGYAyMBaiMJNgIAQZwD",
+  "IwFqIwJBAGo2AgAL9QQBCH8jgICAgABBsAJrIgMkgICAgAAgA0EINgIoIANCADcDGCADQgA3AxAg",
+  "A0IANwMIIANCADcDAEF/IQQCQCAAQYD6ASADQSxqIANBKGogA0EAQQBBABCAgICAAEEASA0AAkAg",
+  "AygCKEECSw0AIANBAzYCKAsCQCADKAIADQAgA0EENgIACwJAIAMoAgQNACADQYUCNgIECyAAQSAg",
+  "A0EwahCBgICAACIFQQBIDQACQCAFQSFJDQAjg4CAgAAtAAAhBQJAI4SAgIAALQAAIgYNACAFQQFx",
+  "DQAQgoCAgAAaI4SAgIAALQAAIQYjg4CAgAAtAAAhBQsjhYCAgAApAwAhAAJAIAZBAXENACAFQQFx",
+  "DQAQgoCAgAAaI4SAgIAALQAAIQYjg4CAgAAtAAAhBQsjhoCAgAApAwAhAQJAIAZBAXENACAFQQFx",
+  "DQAQgoCAgAAaC0IAI4GAgIAAIgZBpYKAgABqIAZBrYGAgABqQcQBIAAgASOHgICAACkDACAGQYCA",
+  "gIAAakEAEIOAgIAAGgwBCyABEISAgIAAIgZFDQACQCAFRQ0AIAVBA3EhB0EAIQgCQAJAIAVBBE8N",
+  "AEEAIQQMAQsgBUE8cSEJQQAhBEEAIQoDQCAGIANBMGogBEEDdGoiBSgCAGwgBSgCCGwgBSgCEGwg",
+  "BSgCGGwhBiAEQQRqIQQgCkEEaiIKIAlHDQALIAdFDQELA0AgBiADQTBqIARBA3RqKAIAbCEGIARB",
+  "AWohBCAIQQFqIgggB0cNAAsLIAMgBjYCCCAAQYD6ASADKAIsIAMoAiggAxCFgICAAEEfdUEBciEE",
+  "CyADQbACaiSAgICAACAEC6wIAQJ+AkACQAJAAkAgAEGAAnENACAEKAIAIgEQhoCAgAAiAA0BI4OA",
+  "gIAALQAAIQECQCOEgICAAC0AACIADQAgAUEBcQ0AEIKAgIAAGiOEgICAAC0AACEAI4OAgIAALQAA",
+  "IQELI4WAgIAAKQMAIQYCQCAAQQFxDQAgAUEBcQ0AEIKAgIAAGiOEgICAAC0AACEAI4OAgIAALQAA",
+  "IQELI4aAgIAAKQMAIQcCQCAAQQFxDQAgAUEBcQ0AEIKAgIAAGgtBACEAQgAjgYCAgAAiAUGlgoCA",
+  "AGogAUG5gICAAGpBgAIgBiAHI4eAgIAAKQMAIAFB6ICAgABqQQAQg4CAgAAaDAMLAkACQCABQQNJ",
+  "DQAgAigCCCIBDQELIAQoAgAhAQsCQCABEIaAgIAAIgANACODgICAAC0AACEBAkAjhICAgAAtAAAi",
+  "AA0AIAFBAXENABCCgICAABojhICAgAAtAAAhACODgICAAC0AACEBCyOFgICAACkDACEGAkAgAEEB",
+  "cQ0AIAFBAXENABCCgICAABojhICAgAAtAAAhACODgICAAC0AACEBCyOGgICAACkDACEHAkAgAEEB",
+  "cQ0AIAFBAXENABCCgICAABoLQQAhAEIAI4GAgIAAIgFBpYKAgABqIAFBuYCAgABqQZ0CIAYgByOH",
+  "gICAACkDACABQcSAgIAAakEAEIOAgIAAGgwDCyAFKAIAIAMgACABEJCAgIAAIgMNARCHgICAACgC",
+  "ACIBQQFGDQICQCABQRxHDQAjg4CAgAAtAAAhBQJAI4SAgIAALQAAIgENACAFQQFxDQAQgoCAgAAa",
+  "I4SAgIAALQAAIQEjg4CAgAAtAAAhBQsjhYCAgAApAwAhBgJAIAFBAXENACAFQQFxDQAQgoCAgAAa",
+  "I4SAgIAALQAAIQEjg4CAgAAtAAAhBQsjhoCAgAApAwAhBwJAIAFBAXENACAFQQFxDQAQgoCAgAAa",
+  "C0IAI4GAgIAAIgFBpYKAgABqIAFBuYCAgABqQawCIAYgByOHgICAACkDACABQYqBgIAAakEAEIOA",
+  "gIAAGgwDCyODgICAAC0AACEFAkAjhICAgAAtAAAiAQ0AIAVBAXENABCCgICAABojhICAgAAtAAAh",
+  "ASODgICAAC0AACEFCyOFgICAACkDACEGAkAgAUEBcQ0AIAVBAXENABCCgICAABojhICAgAAtAAAh",
+  "ASODgICAAC0AACEFCyOGgICAACkDACEHAkAgAUEBcQ0AIAVBAXENABCCgICAABoLQgAjgYCAgAAi",
+  "AUGlgoCAAGogAUG5gICAAGpBsAIgBiAHI4eAgIAAKQMAIAFBmYCAgABqQQAQg4CAgAAaDAILIAUo",
+  "AgAgAyAAIAEQj4CAgAAiA0UNAQsgBSgCABCIgICAACAFIAA2AgAgBCABNgIAIAMPCyAAEIiAgIAA",
+  "QQALBABBAAsIACOIgICAAAujCwEMfyOAgICAAEGAgBBrIgQkgICAgABBACEFAkAgAUUNACADRQ0A",
+  "IAIgA2ohBiAAIAFqIQcgAkEBaiEDQQAhBQJAAkAgAUEDTg0AIAAhAUEAIQgMAQsgB0F+aiEJIAAt",
+  "AABBCHQgAC0AAXIhCkEAIQggACEBA0AgBCAKQQh0IAEtAAJyIgtB+/8DbCAKakH//wNxQQJ0aiIM",
+  "KAIAIQogDCABNgIAAkACQAJAAkAgCiAATQ0AIApBf3MgAWoiDEH/P0sNACAKLQACIAEtAAJHDQAg",
+  "Ci8AACABLwAARw0AAkAgA0EEaiAGSQ0AIAMgCEVrQQRqIAZJDQBBACEFDAcLIAMgCEF/c2ogCEF/",
+  "ajoAACADIAhFayEDAkACQAJAIAcgAWtBfmoiC0ERTw0AQQIhCAwBCwJAIAotAAMgAS0AA0YNAEED",
+  "IQhBA0F+aiEKDAILAkAgCi0ABCABLQAERg0AQQQhCEEEQX5qIQoMAgsCQCAKLQAFIAEtAAVGDQBB",
+  "BSEIQQVBfmohCgwCCwJAIAotAAYgAS0ABkYNAEEGIQhBBkF+aiEKDAILAkAgCi0AByABLQAHRg0A",
+  "QQchCEEHQX5qIQoMAgsCQCAKLQAIIAEtAAhGDQBBCCEIQQhBfmohCgwCCwJAIAotAAkgAS0ACUYN",
+  "AEEJIQgMBAsCQCAKLQAKIAEtAApGDQBBCiEIDAQLAkAgCi0ACyABLQALRg0AQQshCAwECwJAIAot",
+  "AAwgAS0ADEYNAEEMIQgMBAsCQCAKLQANIAEtAA1GDQBBDSEIDAQLAkAgCi0ADiABLQAORg0AQQ4h",
+  "CAwECwJAIAotAA8gAS0AD0YNAEEPIQgMBAsCQCAKLQAQIAEtABBGDQBBECEIDAQLAkAgCi0AESAB",
+  "LQARRg0AQREhCAwEC0ESIQggCi0AEiABLQASRw0DCyALQYgCIAtBiAJJGyINIAhBAXIiCyANIAtL",
+  "GyIOQX9qIQ8CQAJAIAsgDUkNACAOIQgMAQsCQANAIAogCyILai0AACABIAtqLQAARw0BIAshCCAL",
+  "QQFqIgsgDUkNAAsgDiEIDAELIAghDyALIQgLIA9Bf2oiCkEGSw0CCyADIApBBXQgDEEIdnI6AAAg",
+  "A0EBaiEDDAILAkAgAyAGSQ0AQQAhBQwGCyADIAEtAAA6AAAgAUEBaiEBAkAgCEEBaiIMQSBGDQAg",
+  "A0EBaiEDIAshCiAMIQgMAwsgA0FgaiAIOgAAIANBAmohA0EAIQggCyEKDAILIAMgCEF3ajoAASAD",
+  "IAxBCHZB4AFyOgAAIANBAmohAwsgAyAMOgAAIANBAmohAwJAIAEgCGoiASAJSQ0AQQAhCAwDCyAE",
+  "IAFBf2oiDC0AAEEIdCABQX5qIgotAABBEHRyIgsgAS0AAHIiCEH7/wNsIAtBCHZqQf//A3FBAnRq",
+  "IAo2AgAgBCAIQQh0IAEtAAFyIgpB+/8DbCAIakH//wNxQQJ0aiAMNgIAQQAhCAsgASAJSQ0ACwsg",
+  "A0EDaiAGSw0AAkACQCABIAdJDQAgCCEMDAELIAFBAWohCwJAAkAgByABayIAQQFxDQAgASEKDAEL",
+  "IAMgAS0AADoAACABQQFqIQoCQCAIQQFqIgxBIEYNACADQQFqIQMgDCEIDAELIANBYGogCDoAACAD",
+  "QQJqIQNBACEMQQAhCAsgByALRg0AIAEgAGohCyAIIQwDQCADIAotAAA6AAACQAJAIAxBAWoiCEEg",
+  "Rg0AIANBAWohAQwBCyADQWBqIAw6AAAgA0ECaiEBQQAhCAsgASAKLQABOgAAAkACQCAIQQFqIgxB",
+  "IEYNACABQQFqIQMMAQsgAUFgaiAIOgAAIAFBAmohA0EAIQwLIApBAmoiCiALRw0ACwsgAyAMQX9z",
+  "aiAMQX9qOgAAIAMgDEVrIAJrIQULIARBgIAQaiSAgICAACAFC5gNAQZ/IAIgA2ohBCAAIAFqIQUg",
+  "AiEDAkADQCAAQQFqIQECQAJAIAAtAAAiBkEfSw0AAkAgAyAGQQFqIgZqIARNDQAQh4CAgABBATYC",
+  "AEEADwsCQCABIAZqIAVNDQAQh4CAgABBHDYCAEEADwsCQAJAAkACQAJAAkACQAJAAkACQAJAAkAC",
+  "QAJAAkACQAJAAkACQAJAAkACQAJAAkACQAJAAkACQAJAAkACQAJAIAZBf2oOIB8eHRwbGhkYFxYV",
+  "FBMSERAPDg0MCwoJCAcGBQQDAgEAHwsgAyAALQABOgAAIANBAWohAyAAQQJqIQELIAMgAS0AADoA",
+  "ACADQQFqIQMgAUEBaiEBCyADIAEtAAA6AAAgA0EBaiEDIAFBAWohAQsgAyABLQAAOgAAIANBAWoh",
+  "AyABQQFqIQELIAMgAS0AADoAACADQQFqIQMgAUEBaiEBCyADIAEtAAA6AAAgA0EBaiEDIAFBAWoh",
+  "AQsgAyABLQAAOgAAIANBAWohAyABQQFqIQELIAMgAS0AADoAACADQQFqIQMgAUEBaiEBCyADIAEt",
+  "AAA6AAAgA0EBaiEDIAFBAWohAQsgAyABLQAAOgAAIANBAWohAyABQQFqIQELIAMgAS0AADoAACAD",
+  "QQFqIQMgAUEBaiEBCyADIAEtAAA6AAAgA0EBaiEDIAFBAWohAQsgAyABLQAAOgAAIANBAWohAyAB",
+  "QQFqIQELIAMgAS0AADoAACADQQFqIQMgAUEBaiEBCyADIAEtAAA6AAAgA0EBaiEDIAFBAWohAQsg",
+  "AyABLQAAOgAAIANBAWohAyABQQFqIQELIAMgAS0AADoAACADQQFqIQMgAUEBaiEBCyADIAEtAAA6",
+  "AAAgA0EBaiEDIAFBAWohAQsgAyABLQAAOgAAIANBAWohAyABQQFqIQELIAMgAS0AADoAACADQQFq",
+  "IQMgAUEBaiEBCyADIAEtAAA6AAAgA0EBaiEDIAFBAWohAQsgAyABLQAAOgAAIANBAWohAyABQQFq",
+  "IQELIAMgAS0AADoAACADQQFqIQMgAUEBaiEBCyADIAEtAAA6AAAgA0EBaiEDIAFBAWohAQsgAyAB",
+  "LQAAOgAAIANBAWohAyABQQFqIQELIAMgAS0AADoAACADQQFqIQMgAUEBaiEBCyADIAEtAAA6AAAg",
+  "A0EBaiEDIAFBAWohAQsgAyABLQAAOgAAIANBAWohAyABQQFqIQELIAMgAS0AADoAACADQQFqIQMg",
+  "AUEBaiEBCyADIAEtAAA6AAAgA0EBaiEDIAFBAWohAQsgAyABLQAAOgAAIANBAWohAyABQQFqIQEL",
+  "IAMgAS0AADoAACADQQFqIQMgAUEBaiEADAELAkAgASAFSQ0AEIeAgIAAQRw2AgBBAA8LAkAgBkEF",
+  "diIHQQdHDQAgAEECaiIBIAVPDQMgAC0AAUEHaiEHCwJAIAMgB2pBAmogBE0NABCHgICAAEEBNgIA",
+  "QQAPCwJAIAMgBkF/c0EIdEH/QXIgAS0AAGsiCGoiBiACTw0AEIeAgIAAQRw2AgBBAA8LIAFBAWoh",
+  "AAJAAkACQAJAAkACQAJAAkACQAJAIAdBf2oOCQkIBwYFBAMCAQALAkAgCCAHQQJqIgFqQQFIDQBB",
+  "ACEIAkAgAUEHcSIJRQ0AA0AgAyAGLQAAOgAAIAFBf2ohASADQQFqIQMgBkEBaiEGIAhBAWoiCCAJ",
+  "Rw0ACwsgB0EGSQ0KA0AgAyAGLQAAOgAAIAMgBi0AAToAASADIAYtAAI6AAIgAyAGLQADOgADIAMg",
+  "Bi0ABDoABCADIAYtAAU6AAUgAyAGLQAGOgAGIAMgBi0ABzoAByADQQhqIQMgBkEIaiEGIAFBeGoi",
+  "AQ0ADAsLCwJAIAFFDQAgAyAGIAH8CgAACyADIAFqIQMMCQsgAyAGLQAAOgAAIANBAWohAyAGQQFq",
+  "IQYLIAMgBi0AADoAACADQQFqIQMgBkEBaiEGCyADIAYtAAA6AAAgA0EBaiEDIAZBAWohBgsgAyAG",
+  "LQAAOgAAIANBAWohAyAGQQFqIQYLIAMgBi0AADoAACADQQFqIQMgBkEBaiEGCyADIAYtAAA6AAAg",
+  "A0EBaiEDIAZBAWohBgsgAyAGLQAAOgAAIANBAWohAyAGQQFqIQYLIAMgBi0AADoAACADQQFqIQMg",
+  "BkEBaiEGCyADIAYtAAA6AAAgAyAGLQABOgABIAMgBi0AAjoAAiADQQNqIQMLIAAgBUkNAAsgAyAC",
+  "aw8LEIeAgIAAQRw2AgBBAAsLpwMBACMBC6ADQ2h1bmsgcmFuayBleGNlZWRzIGxpbWl0AFVua25v",
+  "d24gTFpGIGRlY29tcHJlc3Npb24gZXJyb3IAbHpmX2ZpbHRlcgBDYW4ndCBhbGxvY2F0ZSBkZWNv",
+  "bXByZXNzaW9uIGJ1ZmZlcgBDYW4ndCBhbGxvY2F0ZSBjb21wcmVzc2lvbiBidWZmZXIASW52YWxp",
+  "ZCBkYXRhIGZvciBMWkYgZGVjb21wcmVzc2lvbgBsemZfc2V0X2xvY2FsAEhERjUgbHpmIGZpbHRl",
+  "cjsgc2VlIGh0dHBzOi8vZ2l0aHViLmNvbS9IREZHcm91cC9oZGY1X3BsdWdpbnMvYmxvYi9tYXN0",
+  "ZXIvZG9jcy9SZWdpc3RlcmVkRmlsdGVyUGx1Z2lucy5tZAAvaG9tZS9ydW5uZXIvd29yay9oNXdh",
+  "c20tcGx1Z2lucy9oNXdhc20tcGx1Z2lucy9idWlsZC9fZGVwcy9oNXBsLXNyYy9MWkYvc3JjL0g1",
+  "Wmx6Zi5jAAAAAAAAAQAAAAB9AAABAAAAAQAAALsAAAAAAAAAAAAAAAAAAAAAlAEPdGFyZ2V0X2Zl",
+  "YXR1cmVzCCsLYnVsay1tZW1vcnkrD2J1bGstbWVtb3J5LW9wdCsWY2FsbC1pbmRpcmVjdC1vdmVy",
+  "bG9uZysKbXVsdGl2YWx1ZSsPbXV0YWJsZS1nbG9iYWxzKxNub250cmFwcGluZy1mcHRvaW50Kw9y",
+  "ZWZlcmVuY2UtdHlwZXMrCHNpZ24tZXh0"
+].join("");
+
+// src/codecs/slp/h5-plugin-link.ts
+var ERRNO_MODULE_FILE = "sleap-io-errno.wasm";
+var enc = new TextEncoder();
+var WASM_HEADER = [0, 97, 115, 109, 1, 0, 0, 0];
+function leb(n) {
+  const out = [];
+  do {
+    let byte = n & 127;
+    n >>>= 7;
+    if (n) byte |= 128;
+    out.push(byte);
+  } while (n);
+  return out;
+}
+function name(s) {
+  const bytes = Array.from(enc.encode(s));
+  return [...leb(bytes.length), ...bytes];
+}
+function section(id, payload) {
+  return [id, ...leb(payload.length), ...payload];
+}
+function errnoModuleBytes() {
+  const i32 = 127;
+  return new Uint8Array([
+    ...WASM_HEADER,
+    // dylink.0: memory size 4, alignment 2^2, no table.
+    ...section(0, [...name("dylink.0"), 1, 4, 4, 2, 0, 0]),
+    // type 0: () -> i32
+    ...section(1, [1, 96, 0, 1, i32]),
+    // import env.__memory_base (immutable i32 global)
+    ...section(2, [1, ...name("env"), ...name("__memory_base"), 3, i32, 0]),
+    ...section(3, [1, 0]),
+    ...section(7, [1, ...name("__errno_location"), 0, 0]),
+    // global.get 0; end
+    ...section(10, [1, 4, 0, 35, 0, 11])
+  ]);
+}
+function withNeededLibrary(plugin, neededPath) {
+  let at = 8;
+  const readLeb = () => {
+    let value = 0;
+    let shift = 0;
+    let byte;
+    do {
+      byte = plugin[at++];
+      value += (byte & 127) * 2 ** shift;
+      shift += 7;
+    } while (byte & 128);
+    return value;
+  };
+  if (plugin[at++] !== 0) throw new Error("plugin has no dylink.0 section");
+  const size = readLeb();
+  const start = at;
+  const end = start + size;
+  const sectionName = new TextDecoder().decode(
+    plugin.subarray(at + 1, at + 1 + plugin[at])
+  );
+  if (sectionName !== "dylink.0") throw new Error("plugin has no dylink.0");
+  at += 1 + plugin[at];
+  const subsections = [];
+  let inserted = false;
+  while (at < end) {
+    const type = plugin[at++];
+    const len = readLeb();
+    const body = Array.from(plugin.subarray(at, at + len));
+    at += len;
+    if (type === 2) throw new Error("plugin already lists needed libraries");
+    subsections.push(type, ...leb(len), ...body);
+    if (type === 1 && !inserted) {
+      const needed = [1, ...name(neededPath)];
+      subsections.push(2, ...leb(needed.length), ...needed);
+      inserted = true;
+    }
+  }
+  if (!inserted) throw new Error("plugin has no memory info");
+  const payload = [
+    ...Array.from(plugin.subarray(start, start + 1 + plugin[start])),
+    ...subsections
+  ];
+  const head = [...Array.from(plugin.subarray(0, 8)), ...section(0, payload)];
+  const out = new Uint8Array(head.length + plugin.length - end);
+  out.set(head);
+  out.set(plugin.subarray(end), head.length);
+  return out;
+}
+function toBase64(bytes) {
+  let text = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    text += String.fromCharCode(bytes[i]);
+  }
+  return btoa(text);
+}
+
+// src/codecs/slp/h5-read-guard.ts
+var LZF_FILTER_ID = 32e3;
+var H5T_VLEN = 9;
+var LZF_PLUGIN_FILE = "libH5Zlzf.so";
+var MEMFS_PLUGIN_DIR = "/sleap-io-h5plugins";
+var guarded = /* @__PURE__ */ new WeakMap();
+var memfsRegistered = /* @__PURE__ */ new WeakSet();
+function lzfPluginFiles(dir) {
+  return [
+    { name: ERRNO_MODULE_FILE, bytes: errnoModuleBytes() },
+    {
+      name: LZF_PLUGIN_FILE,
+      bytes: withNeededLibrary(lzfPluginBytes(), `${dir}/${ERRNO_MODULE_FILE}`)
+    }
+  ];
+}
+function lzfPluginBytes() {
+  const text = atob(LZF_PLUGIN_BASE64);
+  const out = new Uint8Array(text.length);
+  for (let i = 0; i < text.length; i += 1) out[i] = text.charCodeAt(i);
+  return out;
+}
+function guardH5Reads(module) {
+  const m = module;
+  if (!m || guarded.has(m) || typeof m.get_dataset_data !== "function") return;
+  const extra = /* @__PURE__ */ new Set();
+  guarded.set(m, extra);
+  const readDataset = m.get_dataset_data;
+  m.get_dataset_data = (fileId, path, count, offset, strides, ptr) => {
+    const fail = () => {
+      zeroBuffer(m, ptr, () => {
+        const md = m.get_dataset_metadata?.(fileId, path);
+        const n = Array.isArray(count) ? count.reduce((a, c) => a * Number(c), 1) : Number(md?.total_size ?? 0);
+        return Number(md?.size ?? 0) * n;
+      });
+      return filterOf(m, fileId, String(path), extra);
+    };
+    let status;
+    try {
+      status = readDataset(fileId, path, count, offset, strides, ptr);
+    } catch (e) {
+      const filter = fail();
+      if (!filter.filter) throw e;
+      throw new SlpReadError({ datasetPath: String(path), ...filter });
+    }
+    if (typeof status === "number" && status < 0) {
+      throw new SlpReadError({ datasetPath: String(path), ...fail() });
+    }
+    return status;
+  };
+  const readAttribute = m.get_attribute_data;
+  if (typeof readAttribute === "function") {
+    m.get_attribute_data = (fileId, path, name2, ptr) => {
+      const status = readAttribute(fileId, path, name2, ptr);
+      if (typeof status === "number" && status < 0) {
+        zeroBuffer(m, ptr, () => {
+          const md = m.get_attribute_metadata?.(fileId, path, name2);
+          return Number(md?.size ?? 0) * Number(md?.total_size ?? 0);
+        });
+        throw new SlpReadError({
+          datasetPath: String(path),
+          attribute: String(name2)
+        });
+      }
+      return status;
+    };
+  }
+}
+function markFilterRegistered(module, filterId) {
+  guarded.get(module)?.add(filterId);
+}
+function zeroBuffer(m, ptr, nbytes) {
+  try {
+    const start = Number(ptr);
+    const n = nbytes();
+    if (m.HEAPU8 && start > 0 && n > 0) m.HEAPU8.fill(0, start, start + n);
+  } catch {
+  }
+}
+function filterOf(m, fileId, path, registered2) {
+  let filters = [];
+  try {
+    filters = m.get_dataset_filters?.(fileId, path) ?? [];
+  } catch {
+    return {};
+  }
+  const extra = filters.filter((f) => !BUILTIN_HDF5_FILTERS.has(Number(f.id)));
+  const missing = extra.find((f) => !registered2.has(Number(f.id)));
+  const pick = missing ?? extra[0];
+  if (!pick) return {};
+  const id = Number(pick.id);
+  let variableLength = false;
+  try {
+    const md = m.get_dataset_metadata?.(fileId, path);
+    variableLength = md?.vlen === true || md?.type === H5T_VLEN;
+  } catch {
+  }
+  return {
+    filter: { id, name: hdfFilterName(id, pick.name) },
+    filterMissing: !!missing,
+    variableLength
+  };
+}
+async function registerLzfPluginMemfs(module) {
+  const m = module;
+  const fs = m?.FS;
+  if (!fs || typeof m?.insert_plugin_search_path !== "function") return false;
+  if (memfsRegistered.has(m)) return true;
+  try {
+    fs.mkdirTree?.(MEMFS_PLUGIN_DIR);
+    const [errno, plugin] = lzfPluginFiles(MEMFS_PLUGIN_DIR);
+    fs.writeFile(`${MEMFS_PLUGIN_DIR}/${errno.name}`, errno.bytes);
+    const bytes = plugin.bytes;
+    if (typeof fs.createPreloadedFile === "function") {
+      await new Promise(
+        (resolve, reject) => fs.createPreloadedFile(
+          MEMFS_PLUGIN_DIR,
+          LZF_PLUGIN_FILE,
+          bytes,
+          true,
+          false,
+          resolve,
+          reject
+        )
+      );
+    } else {
+      fs.writeFile(`${MEMFS_PLUGIN_DIR}/${LZF_PLUGIN_FILE}`, bytes);
+    }
+    if (!addPluginPath(m, MEMFS_PLUGIN_DIR)) return false;
+    memfsRegistered.add(m);
+    return true;
+  } catch (e) {
+    console.warn("[sleap-io] Could not register the HDF5 LZF filter:", e);
+    return false;
+  }
+}
+function addPluginPath(module, dir) {
+  const m = module;
+  const paths = m.get_plugin_search_paths?.() ?? [];
+  if (paths.includes(dir)) return true;
+  return m.insert_plugin_search_path(dir, 0) >= 0;
+}
+async function prepareH5ModuleMemfs(module) {
+  guardH5Reads(module);
+  if (await registerLzfPluginMemfs(module)) {
+    markFilterRegistered(module, LZF_FILTER_ID);
+  }
+}
+
 // src/codecs/slp/h5-worker.ts
+var WORKER_PLUGIN_FILES = JSON.stringify(
+  lzfPluginFiles(MEMFS_PLUGIN_DIR).map((f) => ({
+    name: f.name,
+    base64: toBase64(f.bytes)
+  }))
+);
 var H5_WORKER_CODE = `
 // h5wasm streaming worker
 // Handles all HDF5 operations in a Web Worker to avoid main thread blocking
@@ -16356,7 +16724,7 @@ self.onmessage = async function(e) {
       // Handle Emscripten errors which may be objects with various properties
       errorMessage = error.message || error.error || error.reason || JSON.stringify(error);
     }
-    respond(id, { success: false, error: errorMessage });
+    respond(id, { success: false, error: errorMessage, readError: error && error.readError });
   }
 };
 
@@ -16369,7 +16737,7 @@ function queueEncode(id, fn) {
   encodeChain = encodeChain.then(fn).then(
     function(result) { respond(id, result); },
     function(error) {
-      respond(id, { success: false, error: (error && error.message) || String(error) });
+      respond(id, { success: false, error: (error && error.message) || String(error), readError: error && error.readError });
     }
   );
 }
@@ -16382,17 +16750,158 @@ function respond(id, data, transferables) {
   }
 }
 
+// Failed reads throw, and LZF tables can be read. Worker copy of
+// ./h5-read-guard.ts and SlpReadError's message (./format-check.ts) - KEEP IN
+// LOCKSTEP. The main thread rebuilds the SlpReadError from \`readError\`.
+var LZF_FILTER_ID = 32000;
+var LZF_PLUGIN_FILE = 'libH5Zlzf.so';
+var MEMFS_PLUGIN_DIR = '${MEMFS_PLUGIN_DIR}';
+// [companion that supplies __errno_location, LZF plugin linked to it]
+var LZF_PLUGIN_FILES = ${WORKER_PLUGIN_FILES};
+var BUILTIN_HDF5_FILTERS = [1, 2, 3, 4, 5, 6];
+var HDF5_FILTER_NAMES = {
+  307: 'bzip2', 32000: 'LZF', 32001: 'Blosc', 32004: 'LZ4', 32008: 'Bitshuffle',
+  32013: 'ZFP', 32015: 'Zstandard', 32017: 'SZ', 32026: 'Blosc2'
+};
+var registeredFilters = [];
+
+function readErrorWorker(datasetPath, attribute, filter, filterMissing, variableLength) {
+  var where = attribute ? "the attribute '" + attribute + "' of '" + datasetPath + "'" : "'" + datasetPath + "'";
+  var hint = 'Re-save the file with Python sleap-io using compression="gzip" (or no compression) to open it here.';
+  var message;
+  if (filter && filterMissing) {
+    message = "Can't read an HDF5 file: " + where + ' uses ' + filter.name + ' compression (HDF5 filter ' + filter.id + "), which sleap-io.js can't read. " + hint;
+  } else if (filter && variableLength) {
+    message = "Can't read an HDF5 file: reading " + where + ' failed. It holds variable-length values compressed with ' + filter.name + ', which needs h5wasm 0.11 or newer (or the file is damaged). ' + hint;
+  } else if (filter) {
+    message = "Can't read an HDF5 file: reading " + where + ' failed. It uses ' + filter.name + ' compression: the file may be damaged, or the ' + filter.name + ' filter failed to load. ' + hint;
+  } else {
+    message = "Can't read an HDF5 file: reading " + where + ' failed. The file may be damaged or truncated, or a remote read failed.';
+  }
+  var err = new Error(message);
+  err.name = 'SlpReadError';
+  err.readError = { datasetPath: datasetPath, attribute: attribute, filter: filter, filterMissing: !!(filter && filterMissing), variableLength: !!variableLength };
+  return err;
+}
+
+function zeroBufferWorker(M, ptr, nbytes) {
+  try {
+    var start = Number(ptr);
+    var n = nbytes();
+    if (M.HEAPU8 && start > 0 && n > 0) M.HEAPU8.fill(0, start, start + n);
+  } catch (e) { /* best effort */ }
+}
+
+function filterOfWorker(M, fileId, path) {
+  var filters = [];
+  try { filters = (M.get_dataset_filters && M.get_dataset_filters(fileId, path)) || []; } catch (e) { return { filter: null, missing: false }; }
+  var extra = filters.filter(function(f) { return BUILTIN_HDF5_FILTERS.indexOf(Number(f.id)) < 0; });
+  var missing = extra.find(function(f) { return registeredFilters.indexOf(Number(f.id)) < 0; });
+  var pick = missing || extra[0];
+  if (!pick) return { filter: null, missing: false };
+  var id = Number(pick.id);
+  var vlen = false;
+  try {
+    var md = M.get_dataset_metadata && M.get_dataset_metadata(fileId, path);
+    vlen = !!md && (md.vlen === true || md.type === 9);
+  } catch (e) { /* only refines the message */ }
+  var stored = pick.name ? String(pick.name).trim() : '';
+  return { filter: { id: id, name: HDF5_FILTER_NAMES[id] || stored || ('HDF5 filter ' + id) }, missing: !!missing, vlen: vlen };
+}
+
+function guardH5ReadsWorker(M) {
+  if (!M || M.__sleapIoReadGuard || typeof M.get_dataset_data !== 'function') return;
+  M.__sleapIoReadGuard = true;
+  var readDataset = M.get_dataset_data;
+  M.get_dataset_data = function(fileId, path, count, offset, strides, ptr) {
+    var fail = function() {
+      zeroBufferWorker(M, ptr, function() {
+        var md = M.get_dataset_metadata && M.get_dataset_metadata(fileId, path);
+        var n = Array.isArray(count)
+          ? count.reduce(function(a, c) { return a * Number(c); }, 1)
+          : Number((md && md.total_size) || 0);
+        return Number((md && md.size) || 0) * n;
+      });
+      return filterOfWorker(M, fileId, String(path));
+    };
+    var status;
+    try {
+      status = readDataset(fileId, path, count, offset, strides, ptr);
+    } catch (e) {
+      // A plugin that fails on bad data can throw from inside the read: the
+      // LZF plugin then calls __errno_location, which h5wasm doesn't export.
+      var thrown = fail();
+      if (!thrown.filter) throw e;
+      throw readErrorWorker(String(path), null, thrown.filter, thrown.missing, thrown.vlen);
+    }
+    if (typeof status === 'number' && status < 0) {
+      var f = fail();
+      throw readErrorWorker(String(path), null, f.filter, f.missing, f.vlen);
+    }
+    return status;
+  };
+  var readAttribute = M.get_attribute_data;
+  if (typeof readAttribute === 'function') {
+    M.get_attribute_data = function(fileId, path, name, ptr) {
+      var status = readAttribute(fileId, path, name, ptr);
+      if (typeof status === 'number' && status < 0) {
+        zeroBufferWorker(M, ptr, function() {
+          var md = M.get_attribute_metadata && M.get_attribute_metadata(fileId, path, name);
+          return Number((md && md.size) || 0) * Number((md && md.total_size) || 0);
+        });
+        throw readErrorWorker(String(path), String(name), null, false);
+      }
+      return status;
+    };
+  }
+}
+
+// Register the embedded LZF plugin (compiled asynchronously up front, so
+// HDF5's later dlopen needs no synchronous WebAssembly compile). On failure the
+// module is left as it was and LZF datasets fail with a clear SlpReadError.
+async function registerLzfPluginWorker(M) {
+  var fs = M && M.FS;
+  if (!fs || typeof M.insert_plugin_search_path !== 'function') return false;
+  try {
+    if (fs.mkdirTree) fs.mkdirTree(MEMFS_PLUGIN_DIR);
+    var files = LZF_PLUGIN_FILES.map(function(f) {
+      var text = atob(f.base64);
+      var b = new Uint8Array(text.length);
+      for (var i = 0; i < text.length; i++) b[i] = text.charCodeAt(i);
+      return b;
+    });
+    // The companion first: loading the plugin loads it.
+    fs.writeFile(MEMFS_PLUGIN_DIR + '/' + LZF_PLUGIN_FILES[0].name, files[0]);
+    var bytes = files[1];
+    if (typeof fs.createPreloadedFile === 'function') {
+      await new Promise(function(resolve, reject) {
+        fs.createPreloadedFile(MEMFS_PLUGIN_DIR, LZF_PLUGIN_FILE, bytes, true, false, resolve, reject);
+      });
+    } else {
+      fs.writeFile(MEMFS_PLUGIN_DIR + '/' + LZF_PLUGIN_FILE, bytes);
+    }
+    var paths = (M.get_plugin_search_paths && M.get_plugin_search_paths()) || [];
+    if (paths.indexOf(MEMFS_PLUGIN_DIR) < 0 && M.insert_plugin_search_path(MEMFS_PLUGIN_DIR, 0) < 0) return false;
+    return true;
+  } catch (e) {
+    console.warn('[sleap-io] Could not register the HDF5 LZF filter:', e);
+    return false;
+  }
+}
+
 async function initH5Wasm(h5wasmUrl) {
   if (h5wasmModule) return;
 
   // Default to CDN if no URL provided
-  const url = h5wasmUrl || 'https://cdn.jsdelivr.net/npm/h5wasm@0.10.2/dist/iife/h5wasm.js';
+  const url = h5wasmUrl || 'https://cdn.jsdelivr.net/npm/h5wasm@0.11.1/dist/iife/h5wasm.js';
 
   // Import h5wasm IIFE
   importScripts(url);
 
   // Wait for module to be ready
-  await h5wasm.ready;
+  const M = await h5wasm.ready;
+  guardH5ReadsWorker(M);
+  if (await registerLzfPluginWorker(M)) registeredFilters.push(LZF_FILTER_ID);
   h5wasmModule = h5wasm;
   // FS is exposed directly on h5wasm module after ready
   FS = h5wasm.FS;
@@ -17880,6 +18389,25 @@ function createH5Worker() {
 }
 
 // src/codecs/slp/h5-streaming.ts
+function workerError(data) {
+  const r = data.readError;
+  if (r && typeof r.datasetPath === "string") {
+    return new SlpReadError({
+      datasetPath: r.datasetPath,
+      attribute: typeof r.attribute === "string" ? r.attribute : null,
+      filter: r.filter && typeof r.filter.id === "number" ? { id: r.filter.id, name: String(r.filter.name) } : null,
+      filterMissing: r.filterMissing === true,
+      variableLength: r.variableLength === true
+    });
+  }
+  let errorMessage = "Worker operation failed";
+  if (typeof data.error === "string") {
+    errorMessage = data.error;
+  } else if (data.error && typeof data.error === "object") {
+    errorMessage = JSON.stringify(data.error);
+  }
+  return new Error(errorMessage);
+}
 function isRangeSource2(source) {
   return typeof source === "object" && source !== null && typeof source.size === "number" && typeof source.readRange === "function";
 }
@@ -17947,7 +18475,7 @@ function reconstructValue(data) {
   }
   return data;
 }
-function getTypedArrayConstructor(name) {
+function getTypedArrayConstructor(name2) {
   const constructors = {
     Int8Array,
     Uint8Array,
@@ -17961,7 +18489,7 @@ function getTypedArrayConstructor(name) {
     BigInt64Array,
     BigUint64Array
   };
-  return constructors[name] || Uint8Array;
+  return constructors[name2] || Uint8Array;
 }
 var StreamingH5File = class {
   worker;
@@ -17992,13 +18520,7 @@ var StreamingH5File = class {
       if (data.success) {
         pending.resolve(e.data);
       } else {
-        let errorMessage = "Worker operation failed";
-        if (typeof data.error === "string") {
-          errorMessage = data.error;
-        } else if (data.error && typeof data.error === "object") {
-          errorMessage = JSON.stringify(data.error);
-        }
-        pending.reject(new Error(errorMessage));
+        pending.reject(workerError(data));
       }
     }
   }
@@ -18174,8 +18696,8 @@ var StreamingH5File = class {
   /**
    * Get an attribute value.
    */
-  async getAttr(path, name) {
-    const result = await this.send("getAttr", { path, name });
+  async getAttr(path, name2) {
+    const result = await this.send("getAttr", { path, name: name2 });
     return result.value?.value ?? result.value;
   }
   /**
@@ -18310,13 +18832,7 @@ var StreamingH5Writer = class {
       if (data.success) {
         pending.resolve(e.data);
       } else {
-        let errorMessage = "Worker operation failed";
-        if (typeof data.error === "string") {
-          errorMessage = data.error;
-        } else if (data.error && typeof data.error === "object") {
-          errorMessage = JSON.stringify(data.error);
-        }
-        pending.reject(new Error(errorMessage));
+        pending.reject(workerError(data));
       }
     }
   }
@@ -18562,7 +19078,7 @@ async function openH5Worker(source, options) {
 function inPlacePayload(update) {
   const tables = [];
   const transfer = [];
-  const push = (name, dtype, table) => {
+  const push = (name2, dtype, table) => {
     if (!table) return;
     const rowCount = table.rows.length;
     const colCount = table.fields.length;
@@ -18573,7 +19089,7 @@ function inPlacePayload(update) {
       for (let j = 0; j < colCount; j++) flat[off + j] = row[j];
     }
     tables.push({
-      name,
+      name: name2,
       fields: table.fields,
       flat,
       rowCount,
@@ -18584,10 +19100,10 @@ function inPlacePayload(update) {
   };
   if (update.layout === "v3") {
     const columns = [];
-    const pushColumns = (name, table) => {
+    const pushColumns = (name2, table) => {
       table.fields.forEach((field, j) => {
         const values = Float64Array.from(table.rows, (row) => row[j]);
-        columns.push({ path: `${name}/${field}`, values });
+        columns.push({ path: `${name2}/${field}`, values });
         transfer.push(values.buffer);
       });
     };
@@ -18598,19 +19114,19 @@ function inPlacePayload(update) {
     const metadataKeys2 = {};
     const metadataStrings = [];
     const metadataPresence = [];
-    for (const name of ["points", "pred_points"]) {
-      if (Object.keys(update.metadata?.[name] ?? {}).length > 0) {
+    for (const name2 of ["points", "pred_points"]) {
+      if (Object.keys(update.metadata?.[name2] ?? {}).length > 0) {
         throw new Error(
-          `in-place save: per-point metadata ("${name}/metadata") is not patched in place \u2014 re-save the whole file instead`
+          `in-place save: per-point metadata ("${name2}/metadata") is not patched in place \u2014 re-save the whole file instead`
         );
       }
-      metadataKeys2[name] = [];
+      metadataKeys2[name2] = [];
     }
-    for (const name of ["instances", "frames"]) {
-      const meta = update.metadata?.[name] ?? {};
-      metadataKeys2[name] = Object.keys(meta);
+    for (const name2 of ["instances", "frames"]) {
+      const meta = update.metadata?.[name2] ?? {};
+      metadataKeys2[name2] = Object.keys(meta);
       for (const [key, column] of Object.entries(meta)) {
-        const base = `${name}/metadata/${key}`;
+        const base = `${name2}/metadata/${key}`;
         const present = column.present ? Array.from(column.present, Number) : null;
         metadataPresence.push({ path: `${base}/present`, present: !!present });
         if (column.kind === "str") {
@@ -18701,7 +19217,7 @@ async function getH5Module() {
   if (!modulePromise) {
     modulePromise = (async () => {
       const module = await import("h5wasm");
-      await module.ready;
+      await prepareH5ModuleMemfs(await module.ready);
       return module;
     })();
   }
@@ -18960,8 +19476,8 @@ var MEDIABUNNY_EXTENSIONS = ["webm", "mkv", "ogg", "mov", "ts"];
 var AVI_EXTENSIONS = ["avi", "wmv"];
 var UNSUPPORTED_EXTENSIONS = ["mpeg", "mpg"];
 var TIFF_EXTENSIONS = ["tif", "tiff"];
-function extensionOf(name) {
-  const path = name.split(/[?#]/)[0] ?? "";
+function extensionOf(name2) {
+  const path = name2.split(/[?#]/)[0] ?? "";
   const base = path.split(/[\\/]/).pop() ?? "";
   return base.includes(".") ? base.split(".").pop()?.toLowerCase() ?? "" : "";
 }
@@ -19045,11 +19561,11 @@ async function createConcreteVideoBackend(source, options) {
     );
   }
   if (isRangeSource(source)) {
-    const name = options?.filename ?? "";
-    const ext2 = extensionOf(name) || await sniffExtension(source);
+    const name2 = options?.filename ?? "";
+    const ext2 = extensionOf(name2) || await sniffExtension(source);
     if (TIFF_EXTENSIONS.includes(ext2)) {
       return TiffVideoBackend.create(source, {
-        filename: name,
+        filename: name2,
         format: requestedTiffLayout(options),
         shape: options?.shape,
         fps: options?.fps,
@@ -19058,17 +19574,17 @@ async function createConcreteVideoBackend(source, options) {
       });
     }
     if (ext2 === "seq")
-      return SeqVideoBackend.create(source, { filename: name });
+      return SeqVideoBackend.create(source, { filename: name2 });
     if (ext2 === "mp4" || ext2 === "mov" || ext2 === "m4v") {
       return new Mp4BoxVideoBackend(source, {
-        filename: name,
+        filename: name2,
         headers: options?.headers,
         ...mp4CacheOptions(options)
       });
     }
     throw new UnsupportedVideoFormatError(
       ext2 || "unknown",
-      `A RangeSource can be opened for TIFF (.tif/.tiff), MP4/MOV and .seq files; got ${name ? `"${name}"` : "a source with no filename hint"}. Pass a File/Blob or a path instead, or set options.filename.`
+      `A RangeSource can be opened for TIFF (.tif/.tiff), MP4/MOV and .seq files; got ${name2 ? `"${name2}"` : "a source with no filename hint"}. Pass a File/Blob or a path instead, or set options.filename.`
     );
   }
   const isBlob = typeof Blob !== "undefined" && source instanceof Blob;
@@ -19613,7 +20129,7 @@ function categoryCatalogSignature(categories) {
   return categories.length ? JSON.stringify(categories.map((c) => [c.name, c.metadata])) : null;
 }
 function categoriesFromCatalog(names, metadata) {
-  const out = names.map((name) => new Category({ name }));
+  const out = names.map((name2) => new Category({ name: name2 }));
   if (!metadata) return out;
   const n = Math.min(
     metadata.owners.length,
@@ -19644,10 +20160,10 @@ function categoryCatalogForWrite(categories, used) {
       metadata.values.push(String(value));
     }
   }
-  for (const name of used) {
-    if (!name || index.has(name)) continue;
-    index.set(name, names.length);
-    names.push(name);
+  for (const name2 of used) {
+    if (!name2 || index.has(name2)) continue;
+    index.set(name2, names.length);
+    names.push(name2);
   }
   return { names, index, metadata };
 }
@@ -19686,11 +20202,12 @@ var StreamingIncompleteError = class extends Error {
 async function readCentroidsStreaming(file, tracks) {
   try {
     if (!file.keys().includes("centroids")) return [];
-    const numCol = async (name) => {
+    const numCol = async (name2) => {
       try {
-        const d = await file.getDatasetValue(`centroids/${name}`);
+        const d = await file.getDatasetValue(`centroids/${name2}`);
         return normalizeDatasetArray(d.value);
-      } catch {
+      } catch (e) {
+        rethrowReadError(e);
         return [];
       }
     };
@@ -19706,13 +20223,14 @@ async function readCentroidsStreaming(file, tracks) {
       score: await numCol("score"),
       tracking_score: await numCol("tracking_score")
     };
-    const strCol = async (name) => {
+    const strCol = async (name2) => {
       try {
-        const d = await file.getDatasetValue(`centroids/${name}`);
+        const d = await file.getDatasetValue(`centroids/${name2}`);
         return normalizeDatasetArray(d.value).map(
           (v) => typeof v === "string" ? v : v instanceof Uint8Array ? new TextDecoder().decode(v) : String(v ?? "")
         );
-      } catch {
+      } catch (e) {
+        rethrowReadError(e);
         return [];
       }
     };
@@ -19720,7 +20238,8 @@ async function readCentroidsStreaming(file, tracks) {
     const names = await strCol("name");
     const sources = await strCol("source");
     return buildCentroidTuples(data, categories, names, sources, tracks);
-  } catch {
+  } catch (e) {
+    rethrowReadError(e);
     return [];
   }
 }
@@ -19736,19 +20255,21 @@ async function readBboxesStreaming(file, tracks, metadata) {
     }
     if (children.includes("x1")) {
       const data2 = {};
-      for (const name of BBOX_NUMERIC_COLUMNS) {
+      for (const name2 of BBOX_NUMERIC_COLUMNS) {
         try {
-          const d = await file.getDatasetValue(`bboxes/${name}`);
-          data2[name] = normalizeDatasetArray(d.value);
-        } catch {
-          data2[name] = [];
+          const d = await file.getDatasetValue(`bboxes/${name2}`);
+          data2[name2] = normalizeDatasetArray(d.value);
+        } catch (e) {
+          rethrowReadError(e);
+          data2[name2] = [];
         }
       }
-      const strCol = async (name) => {
+      const strCol = async (name2) => {
         try {
-          const d = await file.getDatasetValue(`bboxes/${name}`);
+          const d = await file.getDatasetValue(`bboxes/${name2}`);
           return normalizeDatasetArray(d.value).map(decode);
-        } catch {
+        } catch (e) {
+          rethrowReadError(e);
           return [];
         }
       };
@@ -19767,7 +20288,8 @@ async function readBboxesStreaming(file, tracks, metadata) {
     let bboxAttrs = {};
     try {
       bboxAttrs = await file.getAttrs("bboxes");
-    } catch {
+    } catch (e) {
+      rethrowReadError(e);
       bboxAttrs = {};
     }
     const keys = file.keys();
@@ -19788,7 +20310,8 @@ async function readBboxesStreaming(file, tracks, metadata) {
           const attrs = await file.getAttrs(rootName);
           const fromAttr = parseJsonList(attrs.json);
           if (fromAttr.length) return fromAttr;
-        } catch {
+        } catch (e) {
+          rethrowReadError(e);
         }
         try {
           const d = await file.getDatasetValue(rootName);
@@ -19798,7 +20321,8 @@ async function readBboxesStreaming(file, tracks, metadata) {
             const fromData = parseJsonList(bytes);
             if (fromData.length) return fromData;
           }
-        } catch {
+        } catch (e) {
+          rethrowReadError(e);
         }
       }
       return parseJsonList(bboxAttrs[attrName]);
@@ -19807,7 +20331,8 @@ async function readBboxesStreaming(file, tracks, metadata) {
     const names = await strMeta("bbox_names", "names");
     const sources = await strMeta("bbox_sources", "sources");
     return buildBboxTuples(data, categories, names, sources, tracks);
-  } catch {
+  } catch (e) {
+    rethrowReadError(e);
     return [];
   }
 }
@@ -19905,7 +20430,7 @@ async function readSlpStreaming(source, options) {
   } catch (e) {
     await file.close().catch(() => {
     });
-    throw e;
+    throw withLabelsPath(e, sourcePath);
   }
   if (!openVideos && !lazyVideoMetadata) {
     await file.close();
@@ -19949,7 +20474,8 @@ async function readFromStreamingFile(file, url, filenameHint, openVideos = false
   let metadataAttrs;
   try {
     metadataAttrs = await file.getAttrs("metadata");
-  } catch {
+  } catch (e) {
+    rethrowReadError(e);
     throw missingMetadataJsonError(labelsPath);
   }
   checkSlpFormat(labelsPath, metadataAttrs);
@@ -20267,7 +20793,8 @@ async function readTracksStreaming(file) {
     const data = await file.getDatasetValue("tracks_json");
     const values = normalizeDatasetArray(data.value);
     return parseTracks(values);
-  } catch {
+  } catch (e) {
+    rethrowReadError(e);
     return [];
   }
 }
@@ -20307,7 +20834,8 @@ async function readVideoCropsStreaming(file) {
       out.set(videoIdx, { crop, fill });
     }
     return out;
-  } catch {
+  } catch (e) {
+    rethrowReadError(e);
     return out;
   }
 }
@@ -20320,7 +20848,8 @@ async function readSourceVideoGroupJsonStreaming(file, groupPath) {
       try {
         const { value } = await file.getDatasetValue(`${svPath}/json`);
         raw = datasetValueToString(value);
-      } catch {
+      } catch (e) {
+        rethrowReadError(e);
         raw = void 0;
       }
     }
@@ -20328,7 +20857,8 @@ async function readSourceVideoGroupJsonStreaming(file, groupPath) {
       const attrs = await file.getAttrs(svPath);
       raw = attrToString(attrs.json);
     }
-  } catch {
+  } catch (e) {
+    rethrowReadError(e);
     return null;
   }
   if (raw === void 0) return null;
@@ -20413,7 +20943,8 @@ async function readVideosStreaming(file, labelsPath, openVideos = false, formatI
           if (!meta.height) meta.height = readNumAttr(attrs.height);
           if (!meta.width) meta.width = readNumAttr(attrs.width);
           if (!meta.channels) meta.channels = readNumAttr(attrs.channels);
-        } catch {
+        } catch (e) {
+          rethrowReadError(e);
         }
       }
       let frameNumbers = [];
@@ -20497,7 +21028,8 @@ async function readVideosStreaming(file, labelsPath, openVideos = false, formatI
       );
     }
     return videos;
-  } catch {
+  } catch (e) {
+    rethrowReadError(e);
     return [];
   }
 }
@@ -20518,7 +21050,8 @@ async function readFrameNumbersStreaming(file, datasetPath) {
       return Array.from(values).map(Number);
     }
     return [];
-  } catch {
+  } catch (e) {
+    rethrowReadError(e);
     return [];
   }
 }
@@ -20538,7 +21071,8 @@ async function readFrameSizesStreaming(file, datasetPath) {
       return Array.from(values).map(Number);
     }
     return void 0;
-  } catch {
+  } catch (e) {
+    rethrowReadError(e);
     return void 0;
   }
 }
@@ -20593,7 +21127,8 @@ async function readSuggestionsStreaming(file, videos) {
         metadata: meta.metadata
       });
     }).filter((s) => s !== null);
-  } catch {
+  } catch (e) {
+    rethrowReadError(e);
     return [];
   }
 }
@@ -20606,10 +21141,10 @@ async function readIdentitiesStreaming(file) {
       const identities = [];
       for (const entry of values) {
         const parsed = parseJsonEntry(entry);
-        const { name, color, ...rest } = parsed;
+        const { name: name2, color, ...rest } = parsed;
         identities.push(
           new Identity({
-            name: name ?? "",
+            name: name2 ?? "",
             color,
             metadata: rest
           })
@@ -20638,16 +21173,17 @@ async function readIdentitiesStreaming(file) {
             if (metadata[o]) metadata[o][mkeys[i]] = mvals[i];
           });
         }
-        return names.map((name, i) => {
+        return names.map((name2, i) => {
           const m = metadata[i];
           const color = typeof m.color === "string" ? m.color : void 0;
           const { color: _color, ...rest } = m;
-          return new Identity({ name, color, metadata: rest });
+          return new Identity({ name: name2, color, metadata: rest });
         });
       }
     }
     return [];
-  } catch {
+  } catch (e) {
+    rethrowReadError(e);
     return [];
   }
 }
@@ -20730,7 +21266,8 @@ async function readStreamingInstanceIdentity(file, labelsPath) {
         for (let j = 0; j < dim; j += 1) vec[j] = Number(flat[i * dim + j]);
         out.set(Number(oid[i]), new Embedding(vec));
       }
-    } catch {
+    } catch (e) {
+      rethrowReadError(e);
     }
     return out;
   };
@@ -20741,7 +21278,8 @@ async function readStreamingInstanceIdentity(file, labelsPath) {
         (await file.getDatasetValue("categories/name")).value
       ).map((n) => decodeEntryText(n) ?? "");
     }
-  } catch {
+  } catch (e) {
+    rethrowReadError(e);
   }
   return {
     links: await readOwnerInstanceLinks(
@@ -20966,17 +21504,17 @@ async function readSessionDataStreaming(file, labelsPath, nFrames) {
     "instance_group_members"
   ];
   let columnar = false;
-  for (const name of names) {
-    if (children.has(name) && !await isDatasetStreaming(file, `session_data/${name}`)) {
+  for (const name2 of names) {
+    if (children.has(name2) && !await isDatasetStreaming(file, `session_data/${name2}`)) {
       columnar = true;
     }
   }
-  const struct = async (name) => {
-    const table = `session_data/${name}`;
+  const struct = async (name2) => {
+    const table = `session_data/${name2}`;
     if (columnar) {
       return await readColumnTableStreaming(file, table, labelsPath) ?? emptyColumnTable(table);
     }
-    if (!children.has(name)) return null;
+    if (!children.has(name2)) return null;
     const cols = await readStructDatasetStreaming(file, table, true);
     return Object.keys(cols).length ? cols : null;
   };
@@ -20984,15 +21522,15 @@ async function readSessionDataStreaming(file, labelsPath, nFrames) {
   const instanceGroups = await struct("instance_groups");
   const members = await struct("instance_group_members");
   if (!frameGroups || !instanceGroups || !members) return null;
-  const matrix = async (name, ncolsDefault) => {
-    if (!children.has(name)) return null;
-    const d = await file.getDatasetValue(`session_data/${name}`);
+  const matrix = async (name2, ncolsDefault) => {
+    if (!children.has(name2)) return null;
+    const d = await file.getDatasetValue(`session_data/${name2}`);
     const ncols = d.shape && d.shape.length >= 2 ? d.shape[1] : ncolsDefault;
     return { flat: d.value, ncols };
   };
-  const meta = async (name) => {
-    if (!children.has(name)) return null;
-    const d = await file.getDatasetValue(`session_data/${name}`);
+  const meta = async (name2) => {
+    if (!children.has(name2)) return null;
+    const d = await file.getDatasetValue(`session_data/${name2}`);
     return normalizeDatasetArray(d.value);
   };
   const points3d = await matrix("points_3d", 3);
@@ -21044,14 +21582,14 @@ async function readColumnTableStreaming(file, table, labelsPath) {
   if (!await isGroupStreaming(file, table)) return null;
   const columns = {};
   const unknownLengths = {};
-  for (const name of await membersStreaming(file, table, "Dataset")) {
-    if (isKnownTableColumn(table, name)) {
-      columns[name] = normalizeDatasetArray(
-        (await file.getDatasetValue(`${table}/${name}`)).value
+  for (const name2 of await membersStreaming(file, table, "Dataset")) {
+    if (isKnownTableColumn(table, name2)) {
+      columns[name2] = normalizeDatasetArray(
+        (await file.getDatasetValue(`${table}/${name2}`)).value
       );
-    } else if (name !== TABLE_SPECS[table].buffer) {
-      const shape = (await file.getDatasetMeta(`${table}/${name}`)).shape;
-      if (shape?.length) unknownLengths[name] = shape[0];
+    } else if (name2 !== TABLE_SPECS[table].buffer) {
+      const shape = (await file.getDatasetMeta(`${table}/${name2}`)).shape;
+      if (shape?.length) unknownLengths[name2] = shape[0];
     }
   }
   return tableFromColumns(table, columns, labelsPath, unknownLengths);
@@ -21063,9 +21601,9 @@ function emptyColumnTable(table) {
     ""
   );
 }
-async function datasetLengthStreaming(file, group, name) {
-  if (!(await childKeys(file, group)).includes(name)) return null;
-  const meta = await file.getDatasetMeta(`${group}/${name}`);
+async function datasetLengthStreaming(file, group, name2) {
+  if (!(await childKeys(file, group)).includes(name2)) return null;
+  const meta = await file.getDatasetMeta(`${group}/${name2}`);
   return meta?.shape?.[0] ?? 0;
 }
 async function readPoseTableStreaming(file, table, formatId, labelsPath) {
@@ -21076,10 +21614,10 @@ async function readPoseTableStreaming(file, table, formatId, labelsPath) {
     return readStructDatasetStreaming(file, table);
   }
   const columns = {};
-  for (const name of await childKeys(file, table)) {
-    if (!isKnownPoseColumn(table, name)) continue;
-    const data = await file.getDatasetValue(`${table}/${name}`);
-    columns[name] = data.value;
+  for (const name2 of await childKeys(file, table)) {
+    if (!isKnownPoseColumn(table, name2)) continue;
+    const data = await file.getDatasetValue(`${table}/${name2}`);
+    columns[name2] = data.value;
   }
   return poseTableFromColumns(table, columns, labelsPath);
 }
@@ -21088,10 +21626,10 @@ async function readPointFlagsStreaming(file, table) {
   const names = await childKeys(file, table);
   if (!names.includes("labeled")) return null;
   const flags = {};
-  for (const name of ["labeled", "visible"]) {
-    if (names.includes(name)) {
-      flags[name] = normalizeDatasetArray(
-        (await file.getDatasetValue(`${table}/${name}`)).value
+  for (const name2 of ["labeled", "visible"]) {
+    if (names.includes(name2)) {
+      flags[name2] = normalizeDatasetArray(
+        (await file.getDatasetValue(`${table}/${name2}`)).value
       );
     }
   }
@@ -21109,9 +21647,9 @@ async function readUnknownColumnsStreaming(file, tables) {
   const out = {};
   for (const table of tables) {
     if (!await isGroupStreaming(file, table)) continue;
-    for (const name of await membersStreaming(file, table, "Dataset")) {
-      if (!isUnknownColumn(table, name)) continue;
-      const path = `${table}/${name}`;
+    for (const name2 of await membersStreaming(file, table, "Dataset")) {
+      if (!isUnknownColumn(table, name2)) continue;
+      const path = `${table}/${name2}`;
       const meta = await file.getDatasetMeta(path);
       const info = {
         ...meta.metadata ?? {},
@@ -21124,7 +21662,7 @@ async function readUnknownColumnsStreaming(file, tables) {
       );
       if (column) {
         out[table] ??= {};
-        out[table][name] = column;
+        out[table][name2] = column;
       }
     }
   }
@@ -21143,15 +21681,15 @@ async function uncarriedMembersStreaming(file, metadata) {
   ]) {
     if (!await isGroupStreaming(file, table)) continue;
     const members = [];
-    for (const name of await childKeys(file, table)) {
-      const path = `${table}/${name}`;
+    for (const name2 of await childKeys(file, table)) {
+      const path = `${table}/${name2}`;
       if (!await isDatasetStreaming(file, path)) {
-        members.push({ name, group: true });
+        members.push({ name: name2, group: true });
         continue;
       }
       const meta = await file.getDatasetMeta(path);
       members.push({
-        name,
+        name: name2,
         group: false,
         info: {
           ...meta.metadata ?? {},
@@ -21177,7 +21715,7 @@ async function uncarriedMembersStreaming(file, metadata) {
 async function linkKeysStreaming(file, table) {
   if (!await isGroupStreaming(file, table)) return void 0;
   const index = table === "identity/links" ? "identity_idx" : "category_idx";
-  const read = async (name) => (await file.getDatasetValue(`${table}/${name}`)).value ?? [];
+  const read = async (name2) => (await file.getDatasetValue(`${table}/${name2}`)).value ?? [];
   const type = await read("owner_type");
   const owner = await read("owner_id");
   const idx = await read(index);
@@ -21189,9 +21727,9 @@ async function linkKeysStreaming(file, table) {
 }
 async function membersStreaming(file, path, type) {
   const out = [];
-  for (const name of await childKeys(file, path)) {
-    if (await isDatasetStreaming(file, `${path}/${name}`) === (type === "Dataset")) {
-      out.push(name);
+  for (const name2 of await childKeys(file, path)) {
+    if (await isDatasetStreaming(file, `${path}/${name2}`) === (type === "Dataset")) {
+      out.push(name2);
     }
   }
   return out;
@@ -21204,7 +21742,10 @@ async function readMetadataColumnsStreaming(file, table, rows, labelsPath, keysO
     if (!datasets.includes("values")) continue;
     const meta = await file.getDatasetMeta(`${base}/${key}/values`);
     const md = meta.metadata;
-    const kindAttr = md?.type === 0 ? await file.getAttrs(`${base}/${key}/values`).then((attrs) => attrs.kind ?? null).catch(() => null) : void 0;
+    const kindAttr = md?.type === 0 ? await file.getAttrs(`${base}/${key}/values`).then((attrs) => attrs.kind ?? null).catch((e) => {
+      rethrowReadError(e);
+      return null;
+    }) : void 0;
     const kind = metadataKindFromH5(md, kindAttr);
     if (kind === null) continue;
     if (keysOnly) {
@@ -21410,11 +21951,13 @@ async function readStructDatasetStreaming(file, path, assumePresent = false) {
             fieldNames = raw.map(String);
           }
         }
-      } catch {
+      } catch (e) {
+        rethrowReadError(e);
       }
     }
     return normalizeStructData(data.value, data.shape, fieldNames);
-  } catch {
+  } catch (e) {
+    rethrowReadError(e);
     return {};
   }
 }
@@ -21710,9 +22253,9 @@ async function imageFileBytes(backend, frameIdx, encoding) {
   if (!backend) return null;
   const inner = backend instanceof GrayscaleVideoBackend ? backend.inner : backend;
   if (!(inner instanceof ImageVideoBackend)) return null;
-  const name = inner.filename[frameIdx];
-  if (typeof name !== "string") return null;
-  const ext = name.toLowerCase().split(/[?#]/)[0].split(".").pop() ?? "";
+  const name2 = inner.filename[frameIdx];
+  if (typeof name2 !== "string") return null;
+  const ext = name2.toLowerCase().split(/[?#]/)[0].split(".").pop() ?? "";
   const fileFormat = ext === "jpeg" ? "jpg" : ext;
   if (fileFormat !== encoding.format) return null;
   const bytes = await inner.getEncodedBytes(frameIdx);
@@ -21897,15 +22440,15 @@ function writeColumnTable(file, path, columns, options) {
       options
     );
   }
-  for (const [name, column] of Object.entries(options?.carried ?? {})) {
-    if (known.has(name)) continue;
+  for (const [name2, column] of Object.entries(options?.carried ?? {})) {
+    if (known.has(name2)) continue;
     if (column.shape && column.shape.length > 1) {
       const rows = column.values.length / column.shape.slice(1).reduce((a, b) => a * b, 1);
       const shape = [rows, ...column.shape.slice(1)];
       const data = typedValues(column.values, column.dtype);
       if (options?.resizable) {
         file.create_dataset({
-          name: `${path}/${name}`,
+          name: `${path}/${name2}`,
           data,
           shape,
           maxshape: [null, ...shape.slice(1)],
@@ -21914,7 +22457,7 @@ function writeColumnTable(file, path, columns, options) {
         });
       } else {
         file.create_dataset({
-          name: `${path}/${name}`,
+          name: `${path}/${name2}`,
           data,
           shape,
           dtype: column.dtype
@@ -21922,7 +22465,7 @@ function writeColumnTable(file, path, columns, options) {
       }
       continue;
     }
-    writeDataset(file, `${path}/${name}`, column.values, column.dtype, options);
+    writeDataset(file, `${path}/${name2}`, column.values, column.dtype, options);
   }
 }
 function writeByteBuffer(file, path, bytes, gzip) {
@@ -22118,9 +22661,9 @@ function _registerFileWriter(writer) {
 }
 var FORMAT_ID = 1.4;
 var textEncoder = new TextEncoder();
-function setStringAttr(target, name, value) {
+function setStringAttr(target, name2, value) {
   const byteLength = textEncoder.encode(value).length;
-  target.create_attribute(name, value, null, `S${byteLength}`);
+  target.create_attribute(name2, value, null, `S${byteLength}`);
 }
 var SPAWNED_ON = 0;
 var ExportCancelled = class extends Error {
@@ -22898,21 +23441,21 @@ function lazyColumnsToRows(columns, fieldNames) {
   }
   return rows;
 }
-function writeLazyMatrixDataset(file, name, columns, fieldNames, dtype) {
+function writeLazyMatrixDataset(file, name2, columns, fieldNames, dtype) {
   createMatrixDataset(
     file,
-    name,
+    name2,
     lazyColumnsToRows(columns, fieldNames),
     fieldNames,
     dtype,
     true
   );
 }
-function writeLazyCompoundDataset(file, name, columns, fields) {
+function writeLazyCompoundDataset(file, name2, columns, fields) {
   const fieldNames = fields.map(([fieldName]) => fieldName);
   createCompoundDataset(
     file,
-    name,
+    name2,
     lazyColumnsToRows(columns, fieldNames),
     fields
   );
@@ -23120,31 +23663,31 @@ var NEGATIVE_FRAMES_FIELDS = ["video_id", "frame_idx"];
 function skeletonIdForWrite(skeletons, instance, frame) {
   const id = skeletons.indexOf(instance.skeleton);
   if (id >= 0) return id;
-  const name = instance.skeleton.name ? ` "${instance.skeleton.name}"` : "";
+  const name2 = instance.skeleton.name ? ` "${instance.skeleton.name}"` : "";
   const video = frame.video?.filename;
   throw new Error(
-    `Can't save: an instance in frame ${frame.frameIdx}${typeof video === "string" ? ` of ${video}` : ""} uses skeleton${name} (${instance.skeleton.nodes.length} nodes), which isn't in the labels' skeletons. Add it to labels.skeletons, or add the frame with labels.append() so it's registered, before saving.`
+    `Can't save: an instance in frame ${frame.frameIdx}${typeof video === "string" ? ` of ${video}` : ""} uses skeleton${name2} (${instance.skeleton.nodes.length} nodes), which isn't in the labels' skeletons. Add it to labels.skeletons, or add the frame with labels.append() so it's registered, before saving.`
   );
 }
 function numAt(col, i, def = 0) {
   const v = col?.[i];
   return v === void 0 || v === null ? def : Number(v);
 }
-function createAppendableMatrixDataset(file, name, fieldNames, dtype) {
+function createAppendableMatrixDataset(file, name2, fieldNames, dtype) {
   const colCount = fieldNames.length;
   file.create_dataset({
-    name,
+    name: name2,
     data: new Float64Array(0),
     shape: [0, colCount],
     maxshape: [null, colCount],
     chunks: [WRITE_CHUNK_ROWS, colCount],
     dtype
   });
-  setStringAttr(file.get(name), "field_names", JSON.stringify(fieldNames));
+  setStringAttr(file.get(name2), "field_names", JSON.stringify(fieldNames));
 }
-function appendMatrixRows(file, name, flat, rowCount, colCount, currentRows) {
+function appendMatrixRows(file, name2, flat, rowCount, colCount, currentRows) {
   if (rowCount === 0) return;
-  const ds = file.get(name);
+  const ds = file.get(name2);
   ds.resize([currentRows + rowCount, colCount]);
   ds.write_slice(
     [
@@ -23159,10 +23702,10 @@ function v3PoseColumnTypes(table) {
 }
 function createAppendableColumnTable(file, table) {
   ensureGroup(file, table);
-  for (const [name, type] of v3PoseColumnTypes(table)) {
+  for (const [name2, type] of v3PoseColumnTypes(table)) {
     const dtype = type === "f8" ? "<d" : type === "i8" ? "<q" : "<B";
     file.create_dataset({
-      name: `${table}/${name}`,
+      name: `${table}/${name2}`,
       data: type === "i8" ? new BigInt64Array(0) : new Float64Array(0),
       shape: [0],
       maxshape: [null],
@@ -23173,10 +23716,10 @@ function createAppendableColumnTable(file, table) {
 }
 function appendColumnRows(file, table, current, n, columns) {
   if (n === 0) return;
-  for (const [name, type] of v3PoseColumnTypes(table)) {
-    const ds = file.get(`${table}/${name}`);
+  for (const [name2, type] of v3PoseColumnTypes(table)) {
+    const ds = file.get(`${table}/${name2}`);
     ds.resize([current + n]);
-    const values = columns[name];
+    const values = columns[name2];
     const data = type === "i8" ? BigInt64Array.from(Array.from(values, (v) => BigInt(Math.trunc(v)))) : type === "f8" ? Float64Array.from(values) : Uint8Array.from(values, (v) => v ? 1 : 0);
     ds.write_slice([[current, current + n]], data);
   }
@@ -24698,7 +25241,7 @@ function serializeSkeletons(skeletons) {
       links.push({ key: 0, source, target, type: makeEdgeType(2) });
     }
     const skeletonNodeIds = skeleton.nodeNames.map(
-      (name) => nodeIndex.get(name) ?? 0
+      (name2) => nodeIndex.get(name2) ?? 0
     );
     return {
       directed: true,
@@ -25182,7 +25725,7 @@ function instanceGroupMemberRows(group, session, frameGroup, labeledFrameIndex) 
   }
   return rows;
 }
-function createGzipFloatMatrix(file, name, rows, ncols) {
+function createGzipFloatMatrix(file, name2, rows, ncols) {
   const n = rows.length;
   const data = new Float64Array(n * ncols);
   for (let i = 0; i < n; i++) {
@@ -25191,7 +25734,7 @@ function createGzipFloatMatrix(file, name, rows, ncols) {
     for (let j = 0; j < ncols; j++) data[off + j] = r[j];
   }
   file.create_dataset({
-    name,
+    name: name2,
     data,
     shape: [n, ncols],
     dtype: "<d",
@@ -25339,8 +25882,8 @@ function writeSessions(file, sessions, videos, labeledFrames, identities, v3) {
         memberOwners
       ]
     ];
-    for (const [name, rows, fields, spec, owners] of tables) {
-      const table = `session_data/${name}`;
+    for (const [name2, rows, fields, spec, owners] of tables) {
+      const table = `session_data/${name2}`;
       writeColumnTable(file, table, rowColumns(rows, fields, spec), {
         resizable: true,
         carried: v3.carry.columnsFor(table, owners)
@@ -25559,7 +26102,7 @@ var V3_PRED_POINT_COLUMNS = [
   ["score", "f8"]
 ];
 function emptyColumns(spec) {
-  return Object.fromEntries(spec.map(([name]) => [name, []]));
+  return Object.fromEntries(spec.map(([name2]) => [name2, []]));
 }
 function emitInstancePointsV3(target, instance, predicted) {
   const nNodes = instance.skeleton.nodeNames.length;
@@ -25659,7 +26202,7 @@ function metadataKindHint(records, table) {
   return (key) => kinds.get(key);
 }
 function specColumns(spec, columns) {
-  return spec.map(([name, type]) => ({ name, type, values: columns[name] }));
+  return spec.map(([name2, type]) => ({ name: name2, type, values: columns[name2] }));
 }
 function poseCarryKeys(labels) {
   const frames = [];
@@ -25825,8 +26368,8 @@ function writeLazyPoseTablesV3(file, store) {
     const read = Number.isNaN(raw) && formatId < 3 ? 0 : raw;
     trackingScore[i] = numAt(idn.instance_type, i) === 0 && !read ? Number.NaN : read;
   }
-  const col = (table, name, def) => {
-    const values = table[name];
+  const col = (table, name2, def) => {
+    const values = table[name2];
     if (values && values.length === (table === fd ? nFrames : nInst)) {
       return values;
     }
@@ -25936,7 +26479,7 @@ function writeLazyPoseTablesV3(file, store) {
 var H5T_ENUM_CLASS = 8;
 var H5T_FLOAT_CLASS = 1;
 function columnsToRows(spec, columns) {
-  const fields = spec.map(([name]) => name);
+  const fields = spec.map(([name2]) => name2);
   const n = (columns[fields[0]] ?? []).length;
   const rows = new Array(n);
   for (let i = 0; i < n; i++) rows[i] = fields.map((f) => columns[f][i]);
@@ -26085,12 +26628,12 @@ function onDiskTableFromMeta(meta) {
 function onDiskColumnTableFromMeta(columns, metadata) {
   const members = [];
   let rows = 0;
-  for (const [name, meta] of Object.entries(columns)) {
+  for (const [name2, meta] of Object.entries(columns)) {
     const md = meta.metadata;
     if (!Array.isArray(meta.shape) || meta.shape.length !== 1) continue;
     rows = Math.max(rows, meta.shape[0] ?? 0);
     members.push({
-      name,
+      name: name2,
       typeClass: md?.type ?? -1,
       size: md?.size,
       signed: md?.signed,
@@ -26128,35 +26671,36 @@ function onDiskTablesFromFile(file) {
       return null;
     }
   };
-  const describe = (name) => {
-    const n = node(name);
+  const describe = (name2) => {
+    const n = node(name2);
     if (!n) return void 0;
     if (n.type !== "Group") {
       return onDiskTableFromMeta({ shape: n.shape, metadata: n.metadata });
     }
     const columns = {};
     for (const child of n.keys()) {
-      const ds = node(`${name}/${child}`);
+      const ds = node(`${name2}/${child}`);
       if (ds && ds.type !== "Group") {
         columns[child] = { shape: ds.shape, metadata: ds.metadata };
       }
     }
     let metadata;
-    if (name === "instances" || name === "frames" || name === "points" || name === "pred_points") {
+    if (name2 === "instances" || name2 === "frames" || name2 === "points" || name2 === "pred_points") {
       metadata = {};
-      for (const key of readMetadataKeysInPlace(file, name)) {
+      for (const key of readMetadataKeysInPlace(file, name2)) {
         {
-          const values = node(`${name}/metadata/${key}/values`);
+          const values = node(`${name2}/metadata/${key}/values`);
           let kindAttr;
           try {
             kindAttr = values.attrs?.kind?.value;
-          } catch {
+          } catch (e) {
+            rethrowReadError(e);
             kindAttr = void 0;
           }
           metadata[key] = {
             values: { shape: values.shape, metadata: values.metadata },
             kindAttr,
-            present: !!node(`${name}/metadata/${key}/present`)
+            present: !!node(`${name2}/metadata/${key}/present`)
           };
         }
       }
@@ -26256,17 +26800,17 @@ function checkTablesWritable(update, onDisk) {
         reason: "the records changed since loading, so the unknown columns kept from the file no longer line up \u2014 re-save the whole file instead"
       };
     }
-    for (const [name, table, od] of pose) {
+    for (const [name2, table, od] of pose) {
       if (!od || od.layout !== "columns") {
         return {
           ok: false,
-          reason: `table "${name}" is ${od ? "in the SLP 2.x layout" : "absent"} on disk but the update is in format 3.0` + (update.layoutReasons?.length ? ` (the labels hold what only format 3.0 stores: ${update.layoutReasons.join("; ")})` : "") + " \u2014 re-save the whole file instead"
+          reason: `table "${name2}" is ${od ? "in the SLP 2.x layout" : "absent"} on disk but the update is in format 3.0` + (update.layoutReasons?.length ? ` (the labels hold what only format 3.0 stores: ${update.layoutReasons.join("; ")})` : "") + " \u2014 re-save the whole file instead"
         };
       }
       if (table.rows.length !== od.rows) {
         return {
           ok: false,
-          reason: `table "${name}" row count changed (${od.rows} \u2192 ${table.rows.length}); format 3.0 columns are patched value by value only \u2014 re-save the whole file instead`
+          reason: `table "${name2}" row count changed (${od.rows} \u2192 ${table.rows.length}); format 3.0 columns are patched value by value only \u2014 re-save the whole file instead`
         };
       }
       for (const field of table.fields) {
@@ -26274,48 +26818,48 @@ function checkTablesWritable(update, onDisk) {
         if (!member) {
           return {
             ok: false,
-            reason: `table "${name}" has no column "${field}" on disk \u2014 re-save the whole file instead`
+            reason: `table "${name2}" has no column "${field}" on disk \u2014 re-save the whole file instead`
           };
         }
         if (!writableNumeric(member) || (member.rows ?? od.rows) !== od.rows) {
           return {
             ok: false,
-            reason: `column "${name}/${field}" cannot be patched in place (HDF5 type class ${member.typeClass}) \u2014 re-save the whole file instead`
+            reason: `column "${name2}/${field}" cannot be patched in place (HDF5 type class ${member.typeClass}) \u2014 re-save the whole file instead`
           };
         }
       }
     }
-    for (const [name, od] of [
+    for (const [name2, od] of [
       ["instances", onDisk.instances],
       ["frames", onDisk.frames]
     ]) {
-      const want = update.metadata?.[name] ?? {};
+      const want = update.metadata?.[name2] ?? {};
       const have = od?.metadata ?? {};
       const wantKeys = Object.keys(want).sort();
       const haveKeys = Object.keys(have).sort();
       if (wantKeys.join("\0") !== haveKeys.join("\0")) {
         return {
           ok: false,
-          reason: `the metadata keys of "${name}" changed \u2014 re-save the whole file instead`
+          reason: `the metadata keys of "${name2}" changed \u2014 re-save the whole file instead`
         };
       }
       for (const key of wantKeys) {
         if (want[key].kind !== have[key].kind || want[key].present !== null !== have[key].present) {
           return {
             ok: false,
-            reason: `the metadata "${name}/${key}" changed kind or which records hold it \u2014 re-save the whole file instead`
+            reason: `the metadata "${name2}/${key}" changed kind or which records hold it \u2014 re-save the whole file instead`
           };
         }
       }
     }
-    for (const [name, od] of [
+    for (const [name2, od] of [
       ["points", onDisk.points],
       ["pred_points", onDisk.predPoints]
     ]) {
-      if (Object.keys(update.metadata?.[name] ?? {}).length > 0 || Object.keys(od?.metadata ?? {}).length > 0) {
+      if (Object.keys(update.metadata?.[name2] ?? {}).length > 0 || Object.keys(od?.metadata ?? {}).length > 0) {
         return {
           ok: false,
-          reason: `per-point metadata ("${name}/metadata") is not patched in place \u2014 re-save the whole file instead`
+          reason: `per-point metadata ("${name2}/metadata") is not patched in place \u2014 re-save the whole file instead`
         };
       }
     }
@@ -26327,11 +26871,11 @@ function checkTablesWritable(update, onDisk) {
       reason: "the labels were loaded from a file in SLP format 3.0 and the update is in the 2.x layout, which an in-place save cannot write into that file \u2014 re-save the whole file instead"
     };
   }
-  for (const [name, , od] of pose) {
+  for (const [name2, , od] of pose) {
     if (od?.layout === "columns") {
       return {
         ok: false,
-        reason: `table "${name}" is in SLP format 3.0 on disk but the update is in the 2.x layout \u2014 re-save the whole file instead`
+        reason: `table "${name2}" is in SLP format 3.0 on disk but the update is in the 2.x layout \u2014 re-save the whole file instead`
       };
     }
   }
@@ -26342,21 +26886,21 @@ function checkTablesWritable(update, onDisk) {
     ["pred_points", update.predPoints, onDisk.predPoints],
     ["negative_frames", update.negativeFrames, onDisk.negativeFrames]
   ];
-  for (const [name, table, od] of checks) {
+  for (const [name2, table, od] of checks) {
     if (!od) continue;
     if (od.layout === "compound" && od.members) {
       const bad = od.members.find((m) => !writableNumeric(m));
       if (bad) {
         return {
           ok: false,
-          reason: `table "${name}" member "${bad.name}" (HDF5 type class ${bad.typeClass}) cannot be written in place \u2014 re-save the whole file instead`
+          reason: `table "${name2}" member "${bad.name}" (HDF5 type class ${bad.typeClass}) cannot be written in place \u2014 re-save the whole file instead`
         };
       }
     }
     if (table && table.rows.length !== od.rows && !od.chunked) {
       return {
         ok: false,
-        reason: `table "${name}" row count changed (${od.rows} \u2192 ${table.rows.length}) but the on-disk dataset is contiguous (not resizable) \u2014 re-save the whole file instead`
+        reason: `table "${name2}" row count changed (${od.rows} \u2192 ${table.rows.length}) but the on-disk dataset is contiguous (not resizable) \u2014 re-save the whole file instead`
       };
     }
   }
@@ -26635,10 +27179,10 @@ function writeLabelTablesInPlace(file, update) {
     writeMetadataJsonInPlace(file, update.metadataJson);
     return;
   }
-  for (const name of ["frames", "instances", "points", "pred_points"]) {
-    if (file.get(name)?.type === "Group") {
+  for (const name2 of ["frames", "instances", "points", "pred_points"]) {
+    if (file.get(name2)?.type === "Group") {
       throw new Error(
-        `in-place save: "${name}" is in the SLP format 3.0 layout, which this version cannot patch \u2014 re-save the whole file instead`
+        `in-place save: "${name2}" is in the SLP format 3.0 layout, which this version cannot patch \u2014 re-save the whole file instead`
       );
     }
   }
@@ -26664,38 +27208,38 @@ function writeLabelColumnsInPlace(file, update) {
     throw new Error(`in-place save: ${why} \u2014 re-save the whole file instead`);
   };
   const writes = [];
-  for (const [name, table] of [
+  for (const [name2, table] of [
     ["frames", update.frames],
     ["instances", update.instances],
     ["points", update.points],
     ["pred_points", update.predPoints]
   ]) {
-    if (node(name)?.type !== "Group") {
-      fail(`"${name}" is not in the SLP format 3.0 layout`);
+    if (node(name2)?.type !== "Group") {
+      fail(`"${name2}" is not in the SLP format 3.0 layout`);
     }
     table.fields.forEach((field, j) => {
-      const ds = node(`${name}/${field}`);
-      if (!ds || ds.type === "Group") fail(`"${name}/${field}" is missing`);
+      const ds = node(`${name2}/${field}`);
+      if (!ds || ds.type === "Group") fail(`"${name2}/${field}" is missing`);
       if (ds.shape?.length !== 1 || ds.shape[0] !== table.rows.length) {
-        fail(`"${name}/${field}" changed length`);
+        fail(`"${name2}/${field}" changed length`);
       }
       writes.push([ds, table.rows.map((row) => row[j])]);
     });
   }
-  for (const name of ["instances", "frames"]) {
-    const columns = update.metadata?.[name] ?? {};
-    const onDisk = readMetadataKeysInPlace(file, name);
+  for (const name2 of ["instances", "frames"]) {
+    const columns = update.metadata?.[name2] ?? {};
+    const onDisk = readMetadataKeysInPlace(file, name2);
     if ([...onDisk].sort().join("\0") !== Object.keys(columns).sort().join("\0")) {
-      fail(`the metadata keys of "${name}" changed`);
+      fail(`the metadata keys of "${name2}" changed`);
     }
     for (const [key, column] of Object.entries(columns)) {
-      const values = node(`${name}/metadata/${key}/values`);
-      const present = node(`${name}/metadata/${key}/present`);
+      const values = node(`${name2}/metadata/${key}/values`);
+      const present = node(`${name2}/metadata/${key}/present`);
       if (!values || values.shape?.[0] !== column.values.length) {
-        fail(`"${name}/metadata/${key}" changed length`);
+        fail(`"${name2}/metadata/${key}" changed length`);
       }
       if (!!present !== (column.present !== null)) {
-        fail(`which records hold "${name}/metadata/${key}" changed`);
+        fail(`which records hold "${name2}/metadata/${key}" changed`);
       }
       if (column.kind === "str") {
         const stored = Array.from(
@@ -26705,7 +27249,7 @@ function writeLabelColumnsInPlace(file, update) {
         const same = stored.every(
           (v, i) => column.present?.[i] === 0 || v === String(column.values[i])
         );
-        if (!same) fail(`a string value of "${name}/metadata/${key}" changed`);
+        if (!same) fail(`a string value of "${name2}/metadata/${key}" changed`);
       } else {
         writes.push([
           values,
@@ -26720,9 +27264,9 @@ function writeLabelColumnsInPlace(file, update) {
       }
     }
   }
-  for (const name of ["points", "pred_points"]) {
-    if (Object.keys(update.metadata?.[name] ?? {}).length > 0 || readMetadataKeysInPlace(file, name).length > 0) {
-      fail(`per-point metadata ("${name}/metadata") is not patched in place`);
+  for (const name2 of ["points", "pred_points"]) {
+    if (Object.keys(update.metadata?.[name2] ?? {}).length > 0 || readMetadataKeysInPlace(file, name2).length > 0) {
+      fail(`per-point metadata ("${name2}/metadata") is not patched in place`);
     }
   }
   for (const [ds, values] of writes) writeColumnInPlace(ds, values);
@@ -26747,7 +27291,8 @@ function readMetadataKeysInPlace(file, table) {
     let kindAttr;
     try {
       kindAttr = values.attrs?.kind?.value;
-    } catch {
+    } catch (e) {
+      rethrowReadError(e);
       kindAttr = void 0;
     }
     const kind = metadataKindFromH5(
@@ -27114,10 +27659,10 @@ async function collectEncodedFrames(video, sortedFrames, progress, encoding) {
     if (bytes) frameData.set(frameIdx, bytes);
   }
   if (unreadable.length > 0) {
-    const name = Array.isArray(video.filename) ? video.filename[0] : video.filename;
+    const name2 = Array.isArray(video.filename) ? video.filename[0] : video.filename;
     const list = unreadable.slice(0, 10).join(", ") + (unreadable.length > 10 ? ", \u2026" : "");
     throw new Error(
-      `Couldn't read ${unreadable.length} frame image(s) from "${name}" to embed (frame ${list}). The package was not written.`
+      `Couldn't read ${unreadable.length} frame image(s) from "${name2}" to embed (frame ${list}). The package was not written.`
     );
   }
   return { frameData, encodedFormat: encodedToPng ? "png" : null };
@@ -27321,7 +27866,7 @@ function writeEncodedEmbeddedVideo(file, group, entry) {
   });
   return writtenFns;
 }
-function createMatrixDataset(file, name, rows, fieldNames, dtype, resizable = false) {
+function createMatrixDataset(file, name2, rows, fieldNames, dtype, resizable = false) {
   const rowCount = rows.length;
   const colCount = fieldNames.length;
   const TypedArray = dtype.includes("i") ? dtype.includes("4") ? Int32Array : Float64Array : Float64Array;
@@ -27336,7 +27881,7 @@ function createMatrixDataset(file, name, rows, fieldNames, dtype, resizable = fa
   if (resizable) {
     const chunkRows = Math.max(1, Math.min(WRITE_CHUNK_ROWS, rowCount || 1));
     file.create_dataset({
-      name,
+      name: name2,
       data,
       shape: [rowCount, colCount],
       maxshape: [null, colCount],
@@ -27344,9 +27889,9 @@ function createMatrixDataset(file, name, rows, fieldNames, dtype, resizable = fa
       dtype
     });
   } else {
-    file.create_dataset({ name, data, shape: [rowCount, colCount], dtype });
+    file.create_dataset({ name: name2, data, shape: [rowCount, colCount], dtype });
   }
-  const dataset = file.get(name);
+  const dataset = file.get(name2);
   setStringAttr(dataset, "field_names", JSON.stringify(fieldNames));
 }
 var INSTANCE_COMPOUND_FIELDS = [
@@ -27399,7 +27944,7 @@ var NEGATIVE_FRAME_COMPOUND_FIELDS = [
   ["frame_idx", "<Q"]
   // u8
 ];
-function createCompoundDataset(file, name, rows, fields) {
+function createCompoundDataset(file, name2, rows, fields) {
   const rowCount = rows.length;
   const columns = /* @__PURE__ */ new Map();
   for (let j = 0; j < fields.length; j++) {
@@ -27409,7 +27954,7 @@ function createCompoundDataset(file, name, rows, fields) {
   }
   const chunkRows = Math.max(1, Math.min(WRITE_CHUNK_ROWS, rowCount || 1));
   file.create_dataset({
-    name,
+    name: name2,
     data: columns,
     shape: [rowCount],
     maxshape: [null],
@@ -27417,7 +27962,7 @@ function createCompoundDataset(file, name, rows, fields) {
     dtype: fields
   });
   setStringAttr(
-    file.get(name),
+    file.get(name2),
     "field_names",
     JSON.stringify(fields.map(([fieldName]) => fieldName))
   );
@@ -27531,21 +28076,21 @@ var LABEL_IMAGE_OBJECT_COMPOUND_FIELDS = [
   ["tracking_score", "<f"]
   // f4
 ];
-function createLegacyTable(file, name, rows, columns, fields) {
+function createLegacyTable(file, name2, rows, columns, fields) {
   const data = /* @__PURE__ */ new Map();
   for (const [field] of fields) {
     const j = columns.indexOf(field);
-    if (j < 0) throw new Error(`${name}: no value for column ${field}`);
+    if (j < 0) throw new Error(`${name2}: no value for column ${field}`);
     data.set(
       field,
       rows.map((row) => row[j])
     );
   }
-  file.create_dataset({ name, data, shape: [rows.length], dtype: fields });
+  file.create_dataset({ name: name2, data, shape: [rows.length], dtype: fields });
 }
-function writeVlenStrings(file, name, values) {
+function writeVlenStrings(file, name2, values) {
   file.create_dataset({
-    name,
+    name: name2,
     data: values,
     shape: [values.length],
     dtype: "S"
@@ -27562,14 +28107,14 @@ function concatBytes2(chunks) {
   return out;
 }
 function rowColumns(rows, names, spec) {
-  return spec.map(([name, type]) => {
-    const j = names.indexOf(name);
-    if (j < 0) throw new Error(`no value for column ${name}`);
-    return { name, type, values: rows.map((row) => row[j]) };
+  return spec.map(([name2, type]) => {
+    const j = names.indexOf(name2);
+    if (j < 0) throw new Error(`no value for column ${name2}`);
+    return { name: name2, type, values: rows.map((row) => row[j]) };
   });
 }
-function stringColumn(name, values) {
-  return { name, type: "str", values };
+function stringColumn(name2, values) {
+  return { name: name2, type: "str", values };
 }
 var V3_SPATIAL_COLUMNS = [
   ["scale_x", "f8"],
@@ -28063,7 +28608,7 @@ function writeBboxes(file, bboxes, _videos, tracks, instances, contexts, v3) {
     sources.push(bbox.source);
   }
   file.create_group("bboxes");
-  const col = (name, data, dtype) => file.create_dataset({ name: `bboxes/${name}`, data, shape: [n], dtype });
+  const col = (name2, data, dtype) => file.create_dataset({ name: `bboxes/${name2}`, data, shape: [n], dtype });
   col("x1", x1, "<d");
   col("y1", y1, "<d");
   col("x2", x2, "<d");
@@ -28080,13 +28625,13 @@ function writeBboxes(file, bboxes, _videos, tracks, instances, contexts, v3) {
   file.create_dataset({ name: "bboxes/name", data: names });
   file.create_dataset({ name: "bboxes/source", data: sources });
   if (v3) {
-    for (const [name, column] of Object.entries(
+    for (const [name2, column] of Object.entries(
       v3.carry.columnsFor(
         "bboxes",
         bboxes.map((b) => [b])
       )
     )) {
-      writeColumnTable(file, "bboxes", [], { carried: { [name]: column } });
+      writeColumnTable(file, "bboxes", [], { carried: { [name2]: column } });
     }
     writeMetadataColumns(
       file,
@@ -28403,7 +28948,7 @@ function writeCentroids(file, centroids, _videos, tracks, instances, contexts) {
     sources.push(normalizeCentroidSource(c.source));
   }
   file.create_group("centroids");
-  const col = (name, data, dtype) => file.create_dataset({ name: `centroids/${name}`, data, shape: [n], dtype });
+  const col = (name2, data, dtype) => file.create_dataset({ name: `centroids/${name2}`, data, shape: [n], dtype });
   col("x", x, "<d");
   col("y", y, "<d");
   col("z", z, "<d");
@@ -28446,8 +28991,8 @@ function untrackedFrameInstances(lf, isSingleInstance) {
 
 // src/io/h5-read-utils.ts
 var textDecoder = new TextDecoder();
-function getDs(file, name) {
-  const item = file.get(name);
+function getDs(file, name2) {
+  const item = file.get(name2);
   if (item == null) return null;
   if (!("value" in item)) return null;
   return item;
@@ -28486,9 +29031,9 @@ function unwrapAttr(attr) {
   }
   return attr;
 }
-function readNumberAttr(attrs, name) {
-  if (!attrs || !(name in attrs)) return void 0;
-  let raw = unwrapAttr(attrs[name]);
+function readNumberAttr(attrs, name2) {
+  if (!attrs || !(name2 in attrs)) return void 0;
+  let raw = unwrapAttr(attrs[name2]);
   if (raw != null && ArrayBuffer.isView(raw) && !(raw instanceof DataView)) {
     const av = raw;
     raw = av.length ? av[0] : void 0;
@@ -28499,9 +29044,9 @@ function readNumberAttr(attrs, name) {
   if (typeof raw === "bigint") return Number(raw);
   return void 0;
 }
-function readStringAttr(attrs, name) {
-  if (!attrs || !(name in attrs)) return void 0;
-  const raw = unwrapAttr(attrs[name]);
+function readStringAttr(attrs, name2) {
+  if (!attrs || !(name2 in attrs)) return void 0;
+  const raw = unwrapAttr(attrs[name2]);
   if (raw == null) return void 0;
   if (typeof raw === "string") return raw;
   if (raw instanceof Uint8Array) return textDecoder.decode(raw);
@@ -28673,22 +29218,22 @@ function orderFromDims(dims) {
   return order;
 }
 var textDecoder2 = new TextDecoder();
-function safeGet(parent, name) {
+function safeGet(parent, name2) {
   try {
-    return parent.get(name);
+    return parent.get(name2);
   } catch {
     return null;
   }
 }
-function safeGetDs(parent, name) {
+function safeGetDs(parent, name2) {
   try {
-    return getDs(parent, name);
+    return getDs(parent, name2);
   } catch {
     return null;
   }
 }
-function safeGetGroup(parent, name) {
-  const item = safeGet(parent, name);
+function safeGetGroup(parent, name2) {
+  const item = safeGet(parent, name2);
   if (item == null || typeof item !== "object") return null;
   if ("value" in item) return null;
   return item;
@@ -28770,9 +29315,9 @@ function readDimsAttr(attrs) {
   }
   return void 0;
 }
-function readBoolAttr(attrs, name, fallback = false) {
-  if (!attrs || !(name in attrs)) return fallback;
-  let raw = unwrapAttr(attrs[name]);
+function readBoolAttr(attrs, name2, fallback = false) {
+  if (!attrs || !(name2 in attrs)) return fallback;
+  let raw = unwrapAttr(attrs[name2]);
   if (raw == null) return fallback;
   if (ArrayBuffer.isView(raw) && !(raw instanceof DataView)) {
     const av = raw;
@@ -29291,13 +29836,13 @@ async function readLabels(filename, options) {
     }
     const trackNamesDs = safeGetDs(file, "track_names");
     const trackNames = trackNamesDs ? decodeStringArray(trackNamesDs.value) : [];
-    const tracks = trackNames.length ? trackNames.map((name) => new Track(name)) : [null];
+    const tracks = trackNames.length ? trackNames.map((name2) => new Track(name2)) : [null];
     const resolveTrack = (idx) => idx >= 0 && idx < tracks.length ? tracks[idx] : null;
     const identityNamesDs = safeGetDs(file, "identity_names");
     const identityNames = identityNamesDs ? decodeStringArray(identityNamesDs.value) : [];
     const identityMetaDs = safeGetDs(file, "identity_metadata");
     const identityMetaRaw = identityMetaDs ? decodeStringArray(identityMetaDs.value) : [];
-    const identities = identityNames.map((name, i) => {
+    const identities = identityNames.map((name2, i) => {
       let meta = {};
       if (identityMetaRaw[i]) {
         try {
@@ -29311,13 +29856,13 @@ async function readLabels(filename, options) {
       }
       const color = typeof meta.color === "string" ? meta.color : void 0;
       const { color: _color, ...rest } = meta;
-      return new Identity({ name, color, metadata: rest });
+      return new Identity({ name: name2, color, metadata: rest });
     });
     const categoryNamesDs = safeGetDs(file, "category_names");
     const categoryNames = categoryNamesDs ? decodeStringArray(categoryNamesDs.value) : [];
     const categoryMetaDs = safeGetDs(file, "category_metadata");
     const categoryMetaRaw = categoryMetaDs ? decodeStringArray(categoryMetaDs.value) : [];
-    const categories = categoryNames.map((name, i) => {
+    const categories = categoryNames.map((name2, i) => {
       const metadata = {};
       if (categoryMetaRaw[i]) {
         try {
@@ -29330,7 +29875,7 @@ async function readLabels(filename, options) {
         } catch {
         }
       }
-      return new Category({ name, metadata });
+      return new Category({ name: name2, metadata });
     });
     const frameMap = /* @__PURE__ */ new Map();
     const getOrCreateFrame = (frameIdx) => {
@@ -30476,15 +31021,15 @@ function ensureGroup2(f, groupPath) {
     }
   }
 }
-function setRootAttr(f, name, value) {
+function setRootAttr(f, name2, value) {
   try {
-    f.create_attribute(name, value);
+    f.create_attribute(name2, value);
     return;
   } catch {
   }
   const root = f.get("/");
   if (root) {
-    root.create_attribute(name, value);
+    root.create_attribute(name2, value);
   }
 }
 function videoFilenameString(video) {
@@ -30493,11 +31038,11 @@ function videoFilenameString(video) {
   if (Array.isArray(fn)) return fn.length ? fn[0] : "";
   return fn ?? "";
 }
-function writeTypedDataset(f, name, data, shape, dtype, opts) {
+function writeTypedDataset(f, name2, data, shape, dtype, opts) {
   const canCompress = (opts?.compress ?? true) && shape.length > 0 && shape.every((d) => d > 0);
   if (canCompress) {
     f.create_dataset({
-      name,
+      name: name2,
       data,
       shape,
       dtype,
@@ -30506,22 +31051,22 @@ function writeTypedDataset(f, name, data, shape, dtype, opts) {
       compression_opts: 9
     });
   } else {
-    f.create_dataset({ name, data, shape, dtype });
+    f.create_dataset({ name: name2, data, shape, dtype });
   }
-  const ds = f.get(name);
+  const ds = f.get(name2);
   if (ds && opts?.dims) {
     ds.create_attribute("dims", JSON.stringify(opts.dims));
   }
   return ds;
 }
-function writeStringDataset(f, name, data, shape, dims) {
+function writeStringDataset(f, name2, data, shape, dims) {
   const targetShape = shape ?? [data.length];
   if (data.length === 0) {
-    f.create_dataset({ name, data: [], shape: targetShape, dtype: "S" });
+    f.create_dataset({ name: name2, data: [], shape: targetShape, dtype: "S" });
   } else {
-    f.create_dataset({ name, data: [...data], shape: targetShape });
+    f.create_dataset({ name: name2, data: [...data], shape: targetShape });
   }
-  const ds = f.get(name);
+  const ds = f.get(name2);
   if (ds && dims) {
     ds.create_attribute("dims", JSON.stringify(dims));
   }
@@ -30965,8 +31510,8 @@ async function writeLabelsToBytes(labels, options) {
   const trackNames = [];
   const trackToIdx = /* @__PURE__ */ new Map();
   if (pose) {
-    pose.trackNames.forEach((name, idx) => {
-      trackNames.push(name);
+    pose.trackNames.forEach((name2, idx) => {
+      trackNames.push(name2);
       const t = pose.survivingTracks[idx];
       if (t) trackToIdx.set(t, idx);
     });
@@ -32191,9 +32736,9 @@ function readScalarNumber(entity) {
 function parseTrackName(containerName) {
   const PREFIX = "track=";
   if (!containerName.startsWith(PREFIX)) return null;
-  const name = containerName.slice(PREFIX.length);
-  if (name === "untracked" || name.length === 0) return null;
-  return name;
+  const name2 = containerName.slice(PREFIX.length);
+  if (name2 === "untracked" || name2.length === 0) return null;
+  return name2;
 }
 function seriesSampleTimes(timestamps, startingTime, count) {
   if (timestamps != null) return Array.from(timestamps, (t) => Number(t));
@@ -32207,7 +32752,7 @@ function resolveTrackFrameIndices(uniqueSortedTimes) {
   const noCollision = new Set(rounded).size === uniqueSortedTimes.length;
   return noCollision ? rounded : uniqueSortedTimes.map((_, i) => i);
 }
-function readSkeletonAt(root, basePath, name) {
+function readSkeletonAt(root, basePath, name2) {
   const nodesEntity = root.get(`${basePath}/nodes`);
   if (!isDataset(nodesEntity)) return null;
   const nodeNames = decodeStringArray(nodesEntity.value);
@@ -32226,7 +32771,7 @@ function readSkeletonAt(root, basePath, name) {
       if (sn != null && dn != null) edges.push([sn, dn]);
     }
   }
-  return new Skeleton({ nodes: nodeNames, edges, name });
+  return new Skeleton({ nodes: nodeNames, edges, name: name2 });
 }
 function resolveSkeleton2(root, poseEstimationPaths) {
   const skeletons = root.get("processing/behavior/Skeletons");
@@ -32454,7 +32999,7 @@ function annotationPointRows(locations, visibility, nNodes) {
   }
   return rows;
 }
-function readSkeletonFromGroup(root, basePath, name) {
+function readSkeletonFromGroup(root, basePath, name2) {
   const nodesEntity = root.get(`${basePath}/nodes`);
   if (!isDataset2(nodesEntity)) return null;
   const nodeNames = decodeStringArray(nodesEntity.value);
@@ -32471,7 +33016,7 @@ function readSkeletonFromGroup(root, basePath, name) {
       if (sn != null && dn != null) edges.push([sn, dn]);
     }
   }
-  return new Skeleton({ nodes: nodeNames, edges, name });
+  return new Skeleton({ nodes: nodeNames, edges, name: name2 });
 }
 function readSkeletonInInstance(root, instPath) {
   const inst = root.get(instPath);
@@ -33194,16 +33739,16 @@ function labelsToCsv(labels, options = {}) {
       );
       const nodes = inst.skeleton.nodes;
       for (let i = 0; i < nodes.length; i++) {
-        const name = nodes[i].name;
+        const name2 = nodes[i].name;
         const pt = inst.points[i];
-        const xKey = `${name}.x`;
-        const yKey = `${name}.y`;
+        const xKey = `${name2}.x`;
+        const yKey = `${name2}.y`;
         cols.set(xKey, pt?.visible ? pt.xy[0] : Number.NaN);
         cols.set(yKey, pt?.visible ? pt.xy[1] : Number.NaN);
         nodeColSet.add(xKey);
         nodeColSet.add(yKey);
         if (includeScore && predicted) {
-          const sKey = `${name}.score`;
+          const sKey = `${name2}.score`;
           cols.set(sKey, pt?.score ?? Number.NaN);
           nodeColSet.add(sKey);
         }
@@ -33668,6 +34213,11 @@ async function readSlp(source, options) {
     markSessionSource(sessions, format3?.sourceFormat);
     injectSessionFrameResolver(labels);
     return labels;
+  } catch (e) {
+    throw withLabelsPath(
+      e,
+      typeof source === "string" ? source : options?.h5?.filenameHint ?? "slp-data.slp"
+    );
   } finally {
     close();
   }
@@ -33975,6 +34525,11 @@ async function readSlpLazy(source, options) {
     injectSessionFrameResolver(labels);
     onProgress?.(total, total, "Finalizing");
     return labels;
+  } catch (e) {
+    throw withLabelsPath(
+      e,
+      typeof source === "string" ? source : options?.h5?.filenameHint ?? "slp-data.slp"
+    );
   } finally {
     close();
   }
@@ -34011,7 +34566,8 @@ function readVideoCrops(file) {
   let json;
   try {
     json = datasetValueToString(ds.value);
-  } catch {
+  } catch (e) {
+    rethrowReadError(e);
     json = void 0;
   }
   if (json === void 0) return out;
@@ -34056,7 +34612,8 @@ function readSourceVideoGroupJson(file, groupPath) {
   try {
     const ds = file.get(`${groupPath}/source_video/json`);
     if (ds) raw = datasetValueToString(ds.value);
-  } catch {
+  } catch (e) {
+    rethrowReadError(e);
     raw = void 0;
   }
   if (raw === void 0) {
@@ -34300,10 +34857,10 @@ function readIdentities(dataset) {
   const identities = [];
   for (const entry of values) {
     const parsed = typeof entry === "string" ? JSON.parse(entry) : JSON.parse(textDecoder3.decode(entry));
-    const { name, color, ...rest } = parsed;
+    const { name: name2, color, ...rest } = parsed;
     identities.push(
       new Identity({
-        name: name ?? "",
+        name: name2 ?? "",
         color: color ?? void 0,
         metadata: rest
       })
@@ -34329,11 +34886,11 @@ function readIdentityGroup(file) {
       if (metadata[o]) metadata[o][keys[i]] = vals[i];
     });
   }
-  return names.map((name, i) => {
+  return names.map((name2, i) => {
     const meta = metadata[i];
     const color = typeof meta.color === "string" ? meta.color : void 0;
     const { color: _color, ...rest } = meta;
-    return new Identity({ name, color, metadata: rest });
+    return new Identity({ name: name2, color, metadata: rest });
   });
 }
 function readIdentityCatalog(file) {
@@ -34511,10 +35068,10 @@ function readSessionDataEager(file, labelsPath, nFrames, emscripten) {
     "instance_group_members"
   ];
   const columnar = names.some(
-    (name) => isH5Group(file, `session_data/${name}`)
+    (name2) => isH5Group(file, `session_data/${name2}`)
   );
-  const struct = (name) => {
-    const table = `session_data/${name}`;
+  const struct = (name2) => {
+    const table = `session_data/${name2}`;
     if (columnar) {
       return readColumnTable(file, table, labelsPath) ?? emptyColumnTable2(table);
     }
@@ -34525,8 +35082,8 @@ function readSessionDataEager(file, labelsPath, nFrames, emscripten) {
   const instanceGroups = struct("instance_groups");
   const members = struct("instance_group_members");
   if (!frameGroups || !instanceGroups || !members) return null;
-  const matrix = (name, ncolsDefault) => {
-    const ds = file.get(`session_data/${name}`);
+  const matrix = (name2, ncolsDefault) => {
+    const ds = file.get(`session_data/${name2}`);
     if (!ds) return null;
     const shape = ds.shape;
     return {
@@ -34534,8 +35091,8 @@ function readSessionDataEager(file, labelsPath, nFrames, emscripten) {
       ncols: shape && shape.length >= 2 ? shape[1] : ncolsDefault
     };
   };
-  const meta = (name) => {
-    const ds = file.get(`session_data/${name}`);
+  const meta = (name2) => {
+    const ds = file.get(`session_data/${name2}`);
     if (!ds) return null;
     const v = ds.value;
     if (Array.isArray(v)) return v;
@@ -34767,9 +35324,9 @@ function asRecord(value) {
   }
   return {};
 }
-function readAttrString(dataset, name) {
+function readAttrString(dataset, name2) {
   const attrs = dataset.attrs ?? {};
-  const raw = attrs[name];
+  const raw = attrs[name2];
   if (!raw) return [];
   const value = raw.value ?? raw;
   if (typeof value === "string") {
@@ -34945,15 +35502,16 @@ function readBboxes(file, _videos, tracks, metadata) {
   if (!bboxesNode) return [];
   if (bboxesNode.type === "Group") {
     data = {};
-    for (const name of BBOX_NUMERIC_COLUMNS) {
-      data[name] = file.get(`bboxes/${name}`)?.value ?? [];
+    for (const name2 of BBOX_NUMERIC_COLUMNS) {
+      data[name2] = file.get(`bboxes/${name2}`)?.value ?? [];
     }
-    const strCol = (name) => {
-      const ds = file.get(`bboxes/${name}`);
+    const strCol = (name2) => {
+      const ds = file.get(`bboxes/${name2}`);
       if (!ds) return [];
       try {
         return (ds.value ?? []).length ? Array.from(ds.value, decodeStr) : [];
-      } catch {
+      } catch (e) {
+        rethrowReadError(e);
         return [];
       }
     };
@@ -35017,8 +35575,8 @@ function readScoreMaps(file, table, nOwners, labelsPath) {
   const ends = indexData.data_end ?? [];
   const smHeights = indexData.height ?? [];
   const smWidths = indexData.width ?? [];
-  const spatial = (name, i, fallback) => {
-    const column = indexData[name];
+  const spatial = (name2, i, fallback) => {
+    const column = indexData[name2];
     return column && column.length > i ? Number(column[i]) : fallback;
   };
   for (let i = 0; i < idxCol.length; i++) {
@@ -35384,9 +35942,9 @@ function readUnknownColumnsH5(file) {
   const out = {};
   for (const table of CARRIED_TABLES) {
     if (!isH5Group(file, table)) continue;
-    for (const name of h5Members(file, table, "Dataset")) {
-      if (!isUnknownColumn(table, name)) continue;
-      const ds = file.get(`${table}/${name}`);
+    for (const name2 of h5Members(file, table, "Dataset")) {
+      if (!isUnknownColumn(table, name2)) continue;
+      const ds = file.get(`${table}/${name2}`);
       const md = ds?.metadata;
       const column = carriedColumn(
         md ? { ...md, shape: ds.shape } : null,
@@ -35394,7 +35952,7 @@ function readUnknownColumnsH5(file) {
       );
       if (column) {
         out[table] ??= {};
-        out[table][name] = column;
+        out[table][name2] = column;
       }
     }
   }
@@ -35404,10 +35962,10 @@ function uncarriedMembersH5(file, metadata) {
   const out = [];
   for (const table of CARRIED_TABLES) {
     if (!isH5Group(file, table)) continue;
-    const members = h5Members(file, table).map((name) => {
-      const node = file.get(`${table}/${name}`);
-      return node?.type === "Group" ? { name, group: true } : {
-        name,
+    const members = h5Members(file, table).map((name2) => {
+      const node = file.get(`${table}/${name2}`);
+      return node?.type === "Group" ? { name: name2, group: true } : {
+        name: name2,
         group: false,
         info: node ? { ...node.metadata, shape: node.shape } : null
       };
@@ -35430,7 +35988,7 @@ function uncarriedMembersH5(file, metadata) {
 function linkKeysH5(file, table) {
   if (!isH5Group(file, table)) return void 0;
   const index = table === "identity/links" ? "identity_idx" : "category_idx";
-  const read = (name) => file.get(`${table}/${name}`)?.value ?? [];
+  const read = (name2) => file.get(`${table}/${name2}`)?.value ?? [];
   const type = read("owner_type");
   const owner = read("owner_id");
   const idx = read(index);
@@ -35454,7 +36012,8 @@ function columnH5(file, path) {
     const ds = file.get(path);
     if (!ds || ds.type === "Group") return void 0;
     return Array.from(ds.value, Number);
-  } catch {
+  } catch (e) {
+    rethrowReadError(e);
     return void 0;
   }
 }
@@ -35462,12 +36021,12 @@ function readColumnTable(file, table, labelsPath) {
   if (!isH5Group(file, table)) return null;
   const columns = {};
   const unknownLengths = {};
-  for (const name of h5Members(file, table, "Dataset")) {
-    const dataset = file.get(`${table}/${name}`);
-    if (isKnownTableColumn(table, name)) {
-      columns[name] = dataset.value;
-    } else if (name !== TABLE_SPECS[table].buffer && dataset.shape?.length) {
-      unknownLengths[name] = dataset.shape[0];
+  for (const name2 of h5Members(file, table, "Dataset")) {
+    const dataset = file.get(`${table}/${name2}`);
+    if (isKnownTableColumn(table, name2)) {
+      columns[name2] = dataset.value;
+    } else if (name2 !== TABLE_SPECS[table].buffer && dataset.shape?.length) {
+      unknownLengths[name2] = dataset.shape[0];
     }
   }
   return tableFromColumns(table, columns, labelsPath, unknownLengths);
@@ -35478,9 +36037,9 @@ function bufferBytes(dataset) {
   return value instanceof Uint8Array ? value : new Uint8Array(value ?? []);
 }
 function tableBuffer(file, table) {
-  const name = TABLE_SPECS[table].buffer;
-  if (!name || !h5Members(file, table, "Dataset").includes(name)) return null;
-  return file.get(`${table}/${name}`);
+  const name2 = TABLE_SPECS[table].buffer;
+  if (!name2 || !h5Members(file, table, "Dataset").includes(name2)) return null;
+  return file.get(`${table}/${name2}`);
 }
 function tableContext(file, labelsPath, videos, tracks, pose) {
   return {
@@ -35497,11 +36056,11 @@ function readPoseTable(file, table, module, labelsPath) {
   const node = file.get(table);
   if (node && node.type === "Group") {
     const columns = {};
-    for (const name of node.keys()) {
-      if (!isKnownPoseColumn(table, name)) continue;
-      const child = file.get(`${table}/${name}`);
+    for (const name2 of node.keys()) {
+      if (!isKnownPoseColumn(table, name2)) continue;
+      const child = file.get(`${table}/${name2}`);
       if (!child || child.type === "Group") continue;
-      columns[name] = child.value;
+      columns[name2] = child.value;
     }
     return poseTableFromColumns(table, columns, labelsPath);
   }
@@ -35513,7 +36072,7 @@ function h5Members(file, path, type) {
     if (!node || node.type !== "Group") return [];
     const names = node.keys();
     if (!type) return names;
-    return names.filter((name) => file.get(`${path}/${name}`)?.type === type);
+    return names.filter((name2) => file.get(`${path}/${name2}`)?.type === type);
   } catch {
     return [];
   }
@@ -35528,7 +36087,8 @@ function readMetadataColumns(file, table, rows, labelsPath) {
     let kindAttr;
     try {
       kindAttr = values.attrs?.kind?.value;
-    } catch {
+    } catch (e) {
+      rethrowReadError(e);
       kindAttr = void 0;
     }
     const column = metadataColumn(
@@ -35694,7 +36254,7 @@ function getFieldNames(dataset) {
   if (fields.length) return fields;
   const compoundMembers = dataset.metadata?.compound_type?.members;
   if (Array.isArray(compoundMembers) && compoundMembers.length) {
-    const names = compoundMembers.map((member) => member.name).filter((name) => !!name);
+    const names = compoundMembers.map((member) => member.name).filter((name2) => !!name2);
     if (names.length) return names;
   }
   const attr = dataset.attrs?.field_names ?? dataset.attrs?.fieldNames;
@@ -35836,7 +36396,7 @@ function readCentroids(file, _videos, tracks) {
   let names;
   let sources;
   if (file.get("centroids/x")) {
-    const col = (name) => file.get(`centroids/${name}`)?.value ?? [];
+    const col = (name2) => file.get(`centroids/${name2}`)?.value ?? [];
     data = {
       x: col("x"),
       y: col("y"),
@@ -35849,12 +36409,13 @@ function readCentroids(file, _videos, tracks) {
       score: col("score"),
       tracking_score: col("tracking_score")
     };
-    const strCol = (name) => {
-      const ds = file.get(`centroids/${name}`);
+    const strCol = (name2) => {
+      const ds = file.get(`centroids/${name2}`);
       if (!ds) return [];
       try {
         return (ds.value ?? []).length ? Array.from(ds.value, decodeStr) : [];
-      } catch {
+      } catch (e) {
+        rethrowReadError(e);
         return [];
       }
     };
@@ -35889,7 +36450,10 @@ async function readStreamingOrNull(source, options, streamMode, read) {
     return await read(source, { ...options, failIfIncomplete: auto });
   } catch (e) {
     if (e instanceof StreamingIncompleteError) return null;
-    if (e instanceof SlpPointSpanError || e instanceof SlpFormatError) throw e;
+    const workerRead = e instanceof SlpReadError && !e.filterMissing;
+    if (!(auto && workerRead) && (e instanceof SlpPointSpanError || e instanceof SlpFormatError)) {
+      throw e;
+    }
     if (!auto) throw e;
     console.warn(
       "[sleap-io] Worker-based loading failed, falling back to main thread:",
@@ -36121,7 +36685,7 @@ function createSkeletonFromCategory(category) {
       `Category '${category.name ?? ""}' has no keypoint definitions`
     );
   }
-  const nodes = category.keypoints.map((name2) => new Node(name2));
+  const nodes = category.keypoints.map((name3) => new Node(name3));
   const edges = [];
   if (Array.isArray(category.skeleton)) {
     for (const conn of category.skeleton) {
@@ -36134,8 +36698,8 @@ function createSkeletonFromCategory(category) {
       }
     }
   }
-  const name = category.name ?? "unknown";
-  return new Skeleton({ nodes, edges, name });
+  const name2 = category.name ?? "unknown";
+  return new Skeleton({ nodes, edges, name: name2 });
 }
 function decodeKeypoints(keypoints, numKeypoints, skeleton) {
   if (keypoints.length !== numKeypoints * 3) {
@@ -36719,8 +37283,8 @@ function videoSetsStemMap(cfg) {
   for (const [key, value] of Object.entries(videoSets)) {
     const keyStr = String(key);
     if (keyStr.includes("WILL BE AUTOMATICALLY UPDATED")) continue;
-    const name = keyStr.replace(/\\/g, "/").split("/").pop() ?? "";
-    const stem = name.includes(".") ? name.slice(0, name.lastIndexOf(".")) : name;
+    const name2 = keyStr.replace(/\\/g, "/").split("/").pop() ?? "";
+    const stem = name2.includes(".") ? name2.slice(0, name2.lastIndexOf(".")) : name2;
     if (stem) {
       const crop = value && typeof value === "object" ? value.crop : null;
       out.set(stem, { original: keyStr, rect: parseDlcCrop(crop) });
@@ -36848,8 +37412,8 @@ function parseSingleAnimalRow(columns, values, skeleton) {
     }
   }
   let hasValidPoints = false;
-  const pointsData = skeleton.nodeNames.map((name) => {
-    const bp = bodypartsData.get(name);
+  const pointsData = skeleton.nodeNames.map((name2) => {
+    const bp = bodypartsData.get(name2);
     const x = bp?.x;
     const y = bp?.y;
     if (x != null && y != null && !Number.isNaN(x) && !Number.isNaN(y)) {
@@ -36889,8 +37453,8 @@ function parseMultiAnimalRow(columns, values, skeleton, tracks) {
   for (const [individual, bodypartsData] of instancesDict) {
     const track = tracks.find((t) => t.name === individual) ?? null;
     let hasValidPoints = false;
-    const pointsData = skeleton.nodeNames.map((name) => {
-      const bp = bodypartsData.get(name);
+    const pointsData = skeleton.nodeNames.map((name2) => {
+      const bp = bodypartsData.get(name2);
       const x = bp?.x;
       const y = bp?.y;
       if (x != null && y != null && !Number.isNaN(x) && !Number.isNaN(y)) {
@@ -37077,13 +37641,13 @@ function readDlcProject(config, options) {
       for (const track of folderTracks) {
         if (!trackNames.includes(track.name)) trackNames.push(track.name);
       }
-      for (const name of folderSkeleton.nodeNames) {
-        if (!nodeNames.includes(name)) nodeNames.push(name);
+      for (const name2 of folderSkeleton.nodeNames) {
+        if (!nodeNames.includes(name2)) nodeNames.push(name2);
       }
     } else {
       const folderSkeleton = parseSingleAnimalStructure(df);
-      for (const name of folderSkeleton.nodeNames) {
-        if (!nodeNames.includes(name)) nodeNames.push(name);
+      for (const name2 of folderSkeleton.nodeNames) {
+        if (!nodeNames.includes(name2)) nodeNames.push(name2);
       }
     }
   }
@@ -37177,14 +37741,14 @@ function decodeYamlSkeleton(yamlData) {
     return decodeSkeleton(parsed);
   }
   return Object.entries(parsed).map(
-    ([name, skeletonData]) => decodeSkeleton(skeletonData, name)
+    ([name2, skeletonData]) => decodeSkeleton(skeletonData, name2)
   );
 }
 function encodeYamlSkeleton(skeletons) {
   const list = Array.isArray(skeletons) ? skeletons : [skeletons];
   const payload = {};
   list.forEach((skeleton, index) => {
-    const name = skeleton.name ?? `Skeleton-${index}`;
+    const name2 = skeleton.name ?? `Skeleton-${index}`;
     const nodes = skeleton.nodes.map((node) => ({ name: node.name }));
     const edges = skeleton.edges.map((edge) => ({
       source: { name: edge.source.name },
@@ -37194,7 +37758,7 @@ function encodeYamlSkeleton(skeletons) {
       const pair = Array.from(symmetry.nodes);
       return [{ name: pair[0].name }, { name: pair[1].name }];
     });
-    payload[name] = { nodes, edges, symmetries };
+    payload[name2] = { nodes, edges, symmetries };
   });
   return YAML2.stringify(payload);
 }
@@ -37211,12 +37775,12 @@ function readSkeletonJson(json) {
   let edgeTypeCounter = 0;
   function resolveNode(obj) {
     if (obj["py/object"]) {
-      const name = obj["py/state"]["py/tuple"][0];
+      const name2 = obj["py/state"]["py/tuple"][0];
       if (usesSharedNodeRefs) {
         globalCounter += 1;
-        globalRegistry.set(globalCounter, name);
+        globalRegistry.set(globalCounter, name2);
       }
-      return name;
+      return name2;
     }
     if (obj["py/id"] !== void 0) {
       return globalRegistry.get(obj["py/id"]);
@@ -37272,9 +37836,9 @@ function readSkeletonJson(json) {
       const nodeObj = nodeEntry.id;
       if (nodeObj["py/object"]) {
         globalCounter += 1;
-        const name = nodeObj["py/state"]["py/tuple"][0];
-        globalRegistry.set(globalCounter, name);
-        orderedNames.push(name);
+        const name2 = nodeObj["py/state"]["py/tuple"][0];
+        globalRegistry.set(globalCounter, name2);
+        orderedNames.push(name2);
       } else if (nodeObj["py/id"] !== void 0) {
         const resolved = globalRegistry.get(nodeObj["py/id"]);
         if (typeof resolved === "string") {
@@ -37287,16 +37851,16 @@ function readSkeletonJson(json) {
     for (const nodeEntry of data.nodes) {
       const nodeObj = nodeEntry.id;
       if (nodeObj["py/object"]) {
-        const name = nodeObj["py/state"]["py/tuple"][0];
-        if (!nodeNameSet.has(name)) {
-          nodeNameSet.add(name);
-          allNodeNames.push(name);
+        const name2 = nodeObj["py/state"]["py/tuple"][0];
+        if (!nodeNameSet.has(name2)) {
+          nodeNameSet.add(name2);
+          allNodeNames.push(name2);
         }
       }
     }
     nodeNames = allNodeNames;
   }
-  const nodes = nodeNames.map((name) => new Node(name));
+  const nodes = nodeNames.map((name2) => new Node(name2));
   const nodeMap = new Map(nodes.map((n) => [n.name, n]));
   const edges = edgePairs.map(
     ([src, dst]) => new Edge(nodeMap.get(src), nodeMap.get(dst))
@@ -37312,10 +37876,10 @@ function readSkeletonJson(json) {
   }
   return new Skeleton({ nodes, edges, symmetries, name: data.graph?.name });
 }
-function encodeNode(name) {
+function encodeNode(name2) {
   return {
     "py/object": "sleap.skeleton.Node",
-    "py/state": { "py/tuple": [name, 1] }
+    "py/state": { "py/tuple": [name2, 1] }
   };
 }
 function encodeSkeleton(skeleton) {
@@ -37335,8 +37899,8 @@ function encodeSkeleton(skeleton) {
   }
   const nodePyId = /* @__PURE__ */ new Map();
   let nextNodePyId = 1;
-  const ensureNodePyId = (name) => {
-    if (!nodePyId.has(name)) nodePyId.set(name, nextNodePyId++);
+  const ensureNodePyId = (name2) => {
+    if (!nodePyId.has(name2)) nodePyId.set(name2, nextNodePyId++);
   };
   const linkedNodes = /* @__PURE__ */ new Set();
   let edgeInsertIdx = 0;
@@ -37538,10 +38102,10 @@ var PALETTES = {
     [100, 181, 205]
   ]
 };
-function getPalette(name, n) {
-  const palette = PALETTES[name];
+function getPalette(name2, n) {
+  const palette = PALETTES[name2];
   if (!palette) {
-    throw new Error(`Unknown palette: ${name}`);
+    throw new Error(`Unknown palette: ${name2}`);
   }
   if (n <= palette.length) {
     return palette.slice(0, n);
@@ -37744,15 +38308,15 @@ function drawTrails(ctx, trails, options = {}) {
 // src/rendering/trails.ts
 function resolveTrailNode(trailNode, skeleton) {
   const names = typeof trailNode === "string" ? [trailNode] : [...trailNode];
-  return names.map((name) => {
-    if (typeof name === "string" && name.toLowerCase() === "centroid") {
+  return names.map((name2) => {
+    if (typeof name2 === "string" && name2.toLowerCase() === "centroid") {
       return null;
     }
     try {
-      return skeleton.index(name);
+      return skeleton.index(name2);
     } catch {
       throw new Error(
-        `Unknown trailNode ${JSON.stringify(name)}; skeleton nodes: ${JSON.stringify(
+        `Unknown trailNode ${JSON.stringify(name2)}; skeleton nodes: ${JSON.stringify(
           skeleton.nodeNames
         )}`
       );
@@ -38351,6 +38915,11 @@ export {
   detectRank3Format,
   detectRank4Format,
   TiffVideoBackend,
+  LZF_FILTER_ID,
+  lzfPluginFiles,
+  guardH5Reads,
+  markFilterRegistered,
+  addPluginPath,
   isRangeSource2 as isRangeSource,
   serviceRangeBridge,
   serviceWriteBridge,
@@ -38479,3 +39048,4 @@ export {
   drawMasks,
   drawLabelImage
 };
+/*! @license The embedded HDF5 LZF filter plugin (libH5Zlzf.so from h5wasm-plugins) is built from the LZF filter of hdf5_plugins (PyTables / h5py, BSD) and LibLZF (Marc Alexander Lehmann, BSD); see THIRD_PARTY_LICENSES.txt. */

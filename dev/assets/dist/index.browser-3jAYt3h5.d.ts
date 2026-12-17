@@ -1,4 +1,4 @@
-import { bI as VideoBackend, bX as RangeSource$1, bC as GetFrameOptions, bB as VideoFrame, bD as VideoCacheOptions, l as SlpSourceFormat, bY as MetadataColumn, m as Labels, V as Video, S as Skeleton, T as Track, aH as SuggestionFrame, aZ as Identity, a_ as Category, aV as RecordingSession, b2 as LazyDataStore, n as LabeledFrame, bZ as MetadataKind, bG as RawPixelFrame, bF as PixelTypedArray, bO as CropRect, bW as Fill, bE as PixelDtype, bH as GetRawFrameOptions, af as FsResolver, bP as FlatPoints, bQ as PointPairs, by as UserLabelImage, j as Format3Option, u as LegacyPointsOptions, o as LabelsSet, b6 as Geometry, R as ROI, I as Instance, r as SegmentationMask, p as PredictedInstance, q as LabelImage, B as BoundingBox } from './dictionary-CMY_3ONc.js';
+import { bK as VideoBackend, bZ as RangeSource$1, bE as GetFrameOptions, bD as VideoFrame, bF as VideoCacheOptions, m as SlpSourceFormat, b_ as MetadataColumn, n as Labels, V as Video, S as Skeleton, T as Track, aJ as SuggestionFrame, a$ as Identity, b0 as Category, aX as RecordingSession, b4 as LazyDataStore, o as LabeledFrame, b$ as MetadataKind, bI as RawPixelFrame, bH as PixelTypedArray, bQ as CropRect, bY as Fill, bG as PixelDtype, bJ as GetRawFrameOptions, ah as FsResolver, bR as FlatPoints, bS as PointPairs, bA as UserLabelImage, k as Format3Option, v as LegacyPointsOptions, p as LabelsSet, b8 as Geometry, R as ROI, I as Instance, s as SegmentationMask, q as PredictedInstance, r as LabelImage, B as BoundingBox } from './dictionary-CR1pUbnr.js';
 import { CustomVideoDecoder, EncodedPacket } from 'mediabunny';
 
 /**
@@ -4321,7 +4321,8 @@ type OpenH5Options = {
      * `importScripts`). Defaults to a CDN. Set this to a **same-origin** URL when
      * the page is cross-origin-isolated (COOP/COEP), since COEP blocks the
      * cross-origin CDN `importScripts` — e.g. a desktop app that serves its own
-     * bundled `h5wasm.js`.
+     * bundled `h5wasm.js`. Serve h5wasm 0.11 or newer (`dist/iife/h5wasm.js`):
+     * older builds can't read LZF-compressed variable-length columns.
      */
     h5wasmUrl?: string;
 };

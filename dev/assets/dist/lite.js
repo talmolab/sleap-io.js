@@ -14,6 +14,7 @@ import {
   Skeleton,
   SlpFormat3ChoiceError,
   SlpFormatError,
+  SlpReadError,
   SlpTableError,
   SlpViewOnlyError,
   Symmetry,
@@ -46,8 +47,9 @@ import {
   unknownTableGroups,
   unreadMembers,
   unreadMetadataMembers,
-  unreadTableMembers
-} from "./chunk-OMNID2WO.js";
+  unreadTableMembers,
+  withLabelsPath
+} from "./chunk-4QPGQ4PZ.js";
 import "./chunk-3UBNQTMV.js";
 
 // src/lite.ts
@@ -418,6 +420,8 @@ async function loadSlpMetadata(source, options) {
         )
       } : {}
     };
+  } catch (e) {
+    throw withLabelsPath(e, options?.filename ?? "slp-data.slp");
   } finally {
     file.close();
   }
@@ -469,6 +473,7 @@ export {
   Skeleton,
   SlpFormat3ChoiceError,
   SlpFormatError,
+  SlpReadError,
   SlpTableError,
   SlpViewOnlyError,
   Symmetry,

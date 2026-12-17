@@ -1,5 +1,5 @@
-import { F as FrameGroup, S as Skeleton, T as Track, a as Format3Summary, P as PreviewMetadata } from './dictionary-CMY_3ONc.js';
-export { E as Edge, i as Format3Access, j as Format3Option, L as LOSSLESS_FORMAT3_ASKS, M as MetadataKindsByTable, k as MetadataTableName, N as Node, d as SLP_FORMAT_ID_LIMIT, e as SLP_SUPPORTED_FEATURES, f as SlpFormat3ChoiceError, c as SlpFormatError, l as SlpSourceFormat, h as SlpTableError, g as SlpViewOnlyError, b as Symmetry } from './dictionary-CMY_3ONc.js';
+import { F as FrameGroup, S as Skeleton, T as Track, a as Format3Summary, P as PreviewMetadata } from './dictionary-CR1pUbnr.js';
+export { E as Edge, j as Format3Access, k as Format3Option, H as HdfFilterInfo, L as LOSSLESS_FORMAT3_ASKS, M as MetadataKindsByTable, l as MetadataTableName, N as Node, d as SLP_FORMAT_ID_LIMIT, e as SLP_SUPPORTED_FEATURES, f as SlpFormat3ChoiceError, c as SlpFormatError, i as SlpReadError, m as SlpSourceFormat, h as SlpTableError, g as SlpViewOnlyError, b as Symmetry } from './dictionary-CR1pUbnr.js';
 
 /**
  * jsfive-based HDF5 file interface.

@@ -643,6 +643,9 @@ application can ask the user before a full read.
 <p><strong>Throws:</strong> <code>SlpFormatError</code> (exported from the lite build too) for a file in a
 format this version cannot read: format 4 or higher, or a <code>required_features</code>
 attribute that names an unknown feature. <code>validateSlpBuffer</code> throws it as well.
+<code>SlpReadError</code> (a subclass, also exported) when a dataset it reads uses a
+compression filter jsfive can't decode. LZF (Python sleap-io's
+<code>compression="lzf"</code>) and gzip are read.
 See <a href="../usage/#format-30-files-and-formats-this-version-cannot-read">Format 3.0 files, and formats this version cannot read</a>.</p>
 <h3 id="loadslppreviewsource-options"><code>loadSlpPreview(source, options?)</code><a class="headerlink" href="#loadslppreviewsource-options" title="Permanent link">&para;</a></h3>
 <p>Extract embedded JPEG preview frames from an SLP file's optional <code>/preview</code> group without WASM. Returns an empty array if absent.</p>

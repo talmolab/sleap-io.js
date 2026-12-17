@@ -4779,6 +4779,96 @@ function checkSlpFormat(source, metadataAttrs) {
     });
   }
 }
+var FILTER_NAMES = {
+  307: "bzip2",
+  32e3: "LZF",
+  32001: "Blosc",
+  32004: "LZ4",
+  32008: "Bitshuffle",
+  32013: "ZFP",
+  32015: "Zstandard",
+  32017: "SZ",
+  32026: "Blosc2"
+};
+var BUILTIN_HDF5_FILTERS = /* @__PURE__ */ new Set([
+  1,
+  2,
+  3,
+  4,
+  5,
+  6
+]);
+function hdfFilterName(id, stored) {
+  return FILTER_NAMES[id] ?? (stored?.trim() || `HDF5 filter ${id}`);
+}
+var RESAVE_HINT = 'Re-save the file with Python sleap-io using compression="gzip" (or no compression) to open it here.';
+var SlpReadError = class extends SlpFormatError {
+  datasetPath;
+  attribute;
+  filter;
+  filterMissing;
+  variableLength;
+  constructor(options) {
+    const raw = options.labelsPath ?? "";
+    const labelsPath = isUrl(raw) ? redactUrl(raw) : raw;
+    const attribute = options.attribute ?? null;
+    const filter = options.filter ?? null;
+    const filterMissing = !!filter && options.filterMissing === true;
+    const variableLength = options.variableLength === true;
+    super({
+      message: readErrorMessage(
+        labelsPath,
+        options.datasetPath,
+        attribute,
+        filter,
+        filterMissing,
+        variableLength
+      ),
+      labelsPath,
+      formatId: options.formatId ?? null
+    });
+    this.name = "SlpReadError";
+    this.datasetPath = options.datasetPath;
+    this.attribute = attribute;
+    this.filter = filter;
+    this.filterMissing = filterMissing;
+    this.variableLength = variableLength;
+  }
+};
+function readErrorMessage(labelsPath, datasetPath, attribute, filter, filterMissing, variableLength) {
+  const where = attribute ? `the attribute '${attribute}' of '${datasetPath}'` : `'${datasetPath}'`;
+  const prefix = labelsPath ? `The SLEAP labels file '${labelsPath}' can't be read: ` : "Can't read an HDF5 file: ";
+  if (filter && filterMissing) {
+    return `${prefix}${where} uses ${filter.name} compression (HDF5 filter ${filter.id}), which sleap-io.js can't read. ${RESAVE_HINT}`;
+  }
+  if (filter && variableLength) {
+    return `${prefix}reading ${where} failed. It holds variable-length values compressed with ${filter.name}, which needs h5wasm 0.11 or newer (or the file is damaged). ${RESAVE_HINT}`;
+  }
+  if (filter) {
+    return `${prefix}reading ${where} failed. It uses ${filter.name} compression: the file may be damaged, or the ${filter.name} filter failed to load. ` + RESAVE_HINT;
+  }
+  return `${prefix}reading ${where} failed. The file may be damaged or truncated, or a remote read failed.`;
+}
+function isSlpReadError(err) {
+  return err instanceof SlpReadError || typeof err === "object" && err !== null && err.name === "SlpReadError";
+}
+function rethrowReadError(err) {
+  if (isSlpReadError(err)) throw err;
+}
+function withLabelsPath(err, labelsPath, formatId = null) {
+  if (!(err instanceof SlpReadError) || err.labelsPath) return err;
+  const named = new SlpReadError({
+    datasetPath: err.datasetPath,
+    attribute: err.attribute,
+    filter: err.filter,
+    filterMissing: err.filterMissing,
+    variableLength: err.variableLength,
+    labelsPath,
+    formatId
+  });
+  named.stack = err.stack;
+  return named;
+}
 
 // src/codecs/slp/columnar.ts
 var VIDEO_IS_INDEX = /* @__PURE__ */ Symbol.for(
@@ -6068,6 +6158,71 @@ function metadataKindsByTable(columns) {
 
 // src/codecs/slp/jsfive.ts
 import * as hdf5 from "jsfive";
+
+// src/codecs/slp/lzf.ts
+var LzfDecodeError = class extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "LzfDecodeError";
+  }
+};
+function lzfDecompress(input, size) {
+  let out = new Uint8Array(Math.max(size, 1));
+  let op = 0;
+  let ip = 0;
+  const need = (n) => {
+    if (op + n <= out.length) return;
+    const grown = new Uint8Array(Math.max(out.length * 2, op + n));
+    grown.set(out);
+    out = grown;
+  };
+  while (ip < input.length) {
+    const ctrl = input[ip++];
+    if (ctrl < 32) {
+      const n = ctrl + 1;
+      if (ip + n > input.length) throw new LzfDecodeError("truncated literal");
+      need(n);
+      out.set(input.subarray(ip, ip + n), op);
+      ip += n;
+      op += n;
+    } else {
+      let len = ctrl >> 5;
+      if (len === 7) {
+        if (ip >= input.length) throw new LzfDecodeError("truncated length");
+        len += input[ip++];
+      }
+      if (ip >= input.length) throw new LzfDecodeError("truncated reference");
+      let ref = op - ((ctrl & 31) << 8) - 1 - input[ip++];
+      if (ref < 0) throw new LzfDecodeError("reference before the start");
+      len += 2;
+      need(len);
+      for (let i = 0; i < len; i += 1) out[op++] = out[ref++];
+    }
+  }
+  return out.subarray(0, op);
+}
+function lzfFilter(buf, _itemsize, clientData) {
+  const expected = Number(clientData?.[2] ?? 0);
+  const out = lzfDecompress(
+    new Uint8Array(buf),
+    expected || buf.byteLength * 4
+  );
+  if (out.length < expected) {
+    throw new LzfDecodeError(
+      `chunk decoded to ${out.length} of ${expected} bytes`
+    );
+  }
+  return out.slice().buffer;
+}
+
+// src/codecs/slp/jsfive.ts
+var LZF_FILTER_ID = 32e3;
+function registerLzf() {
+  const filters = hdf5.Filters;
+  if (filters && !filters.has(LZF_FILTER_ID)) {
+    filters.set(LZF_FILTER_ID, lzfFilter);
+  }
+}
 function openJsfiveFile(source, filename) {
   let buffer;
   if (source instanceof Uint8Array) {
@@ -6079,6 +6234,7 @@ function openJsfiveFile(source, filename) {
   } else {
     buffer = source;
   }
+  registerLzf();
   const file = new hdf5.File(buffer, filename ?? "data.slp");
   return {
     get: (path) => {
@@ -6115,9 +6271,28 @@ function getValue(item) {
   if (!item || !isDataset(item)) return null;
   try {
     return item.value;
-  } catch {
+  } catch (e) {
+    const readError = jsfiveReadError(item, e);
+    if (readError) throw readError;
     return null;
   }
+}
+function jsfiveReadError(item, e) {
+  const datasetPath = String(item.name ?? "");
+  if (e instanceof LzfDecodeError) {
+    return new SlpReadError({
+      datasetPath,
+      filter: { id: LZF_FILTER_ID, name: hdfFilterName(LZF_FILTER_ID) }
+    });
+  }
+  const match = /Filter with id:\s*(\d+) not supported/.exec(String(e));
+  if (!match) return null;
+  const id = Number(match[1]);
+  return new SlpReadError({
+    datasetPath,
+    filter: { id, name: hdfFilterName(id) },
+    filterMissing: true
+  });
 }
 
 // src/codecs/slp/preview.ts
@@ -6267,7 +6442,8 @@ async function readPreviewStreaming(file, videos) {
       }
     }
     return out;
-  } catch {
+  } catch (e) {
+    rethrowReadError(e);
     return [];
   }
 }
@@ -7387,6 +7563,11 @@ export {
   SlpFormatError,
   SlpTableError,
   checkSlpFormat,
+  BUILTIN_HDF5_FILTERS,
+  hdfFilterName,
+  SlpReadError,
+  rethrowReadError,
+  withLabelsPath,
   VIDEO_IS_INDEX,
   METADATA_SUBGROUP,
   isKnownPoseColumn,

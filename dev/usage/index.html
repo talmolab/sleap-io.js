@@ -994,7 +994,7 @@ names, is used as given.</p>
 <div class="highlight"><pre><span></span><code><span class="p">&lt;</span><span class="nt">script</span> <span class="na">type</span><span class="o">=</span><span class="s">"importmap"</span><span class="p">&gt;</span>
 <span class="p">{</span>
 <span class="w">  </span><span class="s2">"imports"</span><span class="o">:</span><span class="w"> </span><span class="p">{</span>
-<span class="w">    </span><span class="s2">"h5wasm"</span><span class="o">:</span><span class="w"> </span><span class="s2">"https://unpkg.com/h5wasm@0.10.2/dist/esm/hdf5_hl.js"</span><span class="p">,</span>
+<span class="w">    </span><span class="s2">"h5wasm"</span><span class="o">:</span><span class="w"> </span><span class="s2">"https://unpkg.com/h5wasm@0.11.1/dist/esm/hdf5_hl.js"</span><span class="p">,</span>
 <span class="w">    </span><span class="s2">"yaml"</span><span class="o">:</span><span class="w"> </span><span class="s2">"https://esm.sh/yaml@2.6.1"</span>
 <span class="w">  </span><span class="p">}</span>
 <span class="p">}</span>
@@ -1094,7 +1094,7 @@ names, is used as given.</p>
   <span class="p">&lt;</span><span class="nt">script</span> <span class="na">type</span><span class="o">=</span><span class="s">"importmap"</span><span class="p">&gt;</span>
 <span class="w">  </span><span class="p">{</span>
 <span class="w">    </span><span class="s2">"imports"</span><span class="o">:</span><span class="w"> </span><span class="p">{</span>
-<span class="w">      </span><span class="s2">"h5wasm"</span><span class="o">:</span><span class="w"> </span><span class="s2">"https://unpkg.com/h5wasm@0.10.2/dist/esm/hdf5_hl.js"</span><span class="p">,</span>
+<span class="w">      </span><span class="s2">"h5wasm"</span><span class="o">:</span><span class="w"> </span><span class="s2">"https://unpkg.com/h5wasm@0.11.1/dist/esm/hdf5_hl.js"</span><span class="p">,</span>
 <span class="w">      </span><span class="s2">"yaml"</span><span class="o">:</span><span class="w"> </span><span class="s2">"https://esm.sh/yaml@2.6.1"</span>
 <span class="w">    </span><span class="p">}</span>
 <span class="w">  </span><span class="p">}</span>
@@ -1651,9 +1651,29 @@ unchanged.</p>
   links to rows that do not exist, byte ranges outside their buffer, metadata
   without one row per record). This is <code>SlpTableError</code>, a subclass of
   <code>SlpFormatError</code>, and the message names the table.</li>
+<li>a file with a dataset or attribute that can't be read from disk: a
+  compression filter this version doesn't have, a damaged chunk, or a failed
+  remote read. This is <code>SlpReadError</code>, a subclass of <code>SlpFormatError</code> (not
+  of <code>SlpTableError</code>: the tables may be fine). The message names the dataset
+  and, for a missing filter, the filter. <code>datasetPath</code>, <code>attribute</code>,
+  <code>filter</code> (<code>{ id, name }</code>), <code>filterMissing</code> and <code>variableLength</code> say
+  which; a read that fails in the streaming worker arrives on the main thread
+  as the same class.</li>
 </ul>
 <p>The message names the file and its format and says which tool can read it. The
 error also carries <code>formatId</code> and <code>unsupportedFeatures</code>.</p>
+<p>Tables saved with Python sleap-io's <code>compression="gzip"</code> or <code>"lzf"</code> read in
+every reader. LZF is an h5py filter, not part of HDF5: sleap-io.js embeds the
+LZF plugin of <a href="https://github.com/h5wasm/h5wasm-plugins">h5wasm-plugins</a> and
+registers it in each h5wasm instance (Node, the browser and the streaming
+worker), with no download or setup; the lite build decodes LZF in JavaScript.
+Variable-length columns (string metadata, names) compressed with LZF need
+h5wasm 0.11 or newer: an app that serves its own <code>h5wasm.js</code> to the streaming
+worker (<code>h5wasmUrl</code>) must serve that version, or those reads fail with
+<code>SlpReadError</code> (<code>variableLength: true</code>).
+Other filters (Blosc, Zstandard, LZ4, bzip2, ...) raise <code>SlpReadError</code>;
+re-save such a file with Python sleap-io using <code>compression="gzip"</code> or no
+compression.</p>
 <div class="highlight"><pre><span></span><code><span class="k">import</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">loadSlp</span><span class="p">,</span><span class="w"> </span><span class="nx">SlpFormatError</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="kr">from</span><span class="w"> </span><span class="s2">"@talmolab/sleap-io.js"</span><span class="p">;</span>
 
 <span class="k">try</span><span class="w"> </span><span class="p">{</span>

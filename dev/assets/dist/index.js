@@ -31,6 +31,7 @@ import {
   InstanceMatchMethod,
   InstanceMatcher,
   LEGACY_HIDDEN_MODES,
+  LZF_FILTER_ID,
   LabelImage,
   LabeledFrame,
   Labels,
@@ -99,6 +100,7 @@ import {
   _registerNodeH5,
   _relinkFromPredicted,
   _resolveMergedIsNegative,
+  addPluginPath,
   anchorCandidate,
   appendEncodedVideos,
   applyPrefixSwap,
@@ -167,6 +169,7 @@ import {
   getV3Defaults,
   grayscaleFrame,
   groupRingsIntoPolygons,
+  guardH5Reads,
   isAnalysisH5File,
   isCocoData,
   isDlcData,
@@ -188,6 +191,8 @@ import {
   loadSlpSet,
   loadVideo,
   looksLikeDlcConfig,
+  lzfPluginFiles,
+  markFilterRegistered,
   markSavedToSource,
   markViewed,
   nTrailPaletteColors,
@@ -276,7 +281,7 @@ import {
   writeGeoJSON,
   writeLabelTablesInPlace,
   writeSkeletonJson
-} from "./chunk-2NETXUCJ.js";
+} from "./chunk-ILSCHUZA.js";
 import {
   BlobByteSource,
   Camera,
@@ -303,6 +308,7 @@ import {
   Skeleton,
   SlpFormat3ChoiceError,
   SlpFormatError,
+  SlpReadError,
   SlpTableError,
   SlpViewOnlyError,
   Symmetry,
@@ -341,7 +347,7 @@ import {
   setFileByteSourceFactory,
   setSourceAccess,
   sourceMarkOf
-} from "./chunk-OMNID2WO.js";
+} from "./chunk-4QPGQ4PZ.js";
 import {
   DEFAULT_MAX_BYTES,
   checkDownloadHost,
@@ -378,11 +384,37 @@ async function getH5ModuleNode() {
   if (!modulePromise) {
     modulePromise = (async () => {
       const module = await import("h5wasm/node");
-      await module.ready;
+      const emscripten = await module.ready;
+      guardH5Reads(emscripten);
+      if (await registerLzfPluginNode(emscripten)) {
+        markFilterRegistered(emscripten, LZF_FILTER_ID);
+      }
       return module;
     })();
   }
   return modulePromise;
+}
+async function registerLzfPluginNode(module) {
+  try {
+    const { mkdtempSync, rmSync, writeFileSync: writeFileSync2 } = await import("fs");
+    const { tmpdir } = await import("os");
+    const { join: join6 } = await import("path");
+    const dir = mkdtempSync(join6(tmpdir(), "sleap-io-h5plugins-"));
+    process.once("exit", () => {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {
+      }
+    });
+    const hdfDir = dir.replace(/\\/g, "/");
+    for (const { name, bytes } of lzfPluginFiles(hdfDir)) {
+      writeFileSync2(join6(dir, name), bytes, { mode: 384 });
+    }
+    return addPluginPath(module, hdfDir);
+  } catch (e) {
+    console.warn("[sleap-io] Could not register the HDF5 LZF filter:", e);
+    return false;
+  }
 }
 async function openH5FileNode(module, source, options) {
   if (typeof source === "string" && isUrl(source)) {
@@ -3590,6 +3622,7 @@ export {
   SlpFormat3ChoiceError,
   SlpFormatError,
   SlpPointSpanError,
+  SlpReadError,
   SlpStreamWriter,
   SlpTableError,
   SlpViewOnlyError,

@@ -268,7 +268,7 @@ import {
   writeGeoJSON,
   writeLabelTablesInPlace,
   writeSkeletonJson
-} from "./chunk-2NETXUCJ.js";
+} from "./chunk-ILSCHUZA.js";
 import {
   BlobByteSource,
   Camera,
@@ -295,6 +295,7 @@ import {
   Skeleton,
   SlpFormat3ChoiceError,
   SlpFormatError,
+  SlpReadError,
   SlpTableError,
   SlpViewOnlyError,
   Symmetry,
@@ -332,7 +333,7 @@ import {
   setFileByteSourceFactory,
   setSourceAccess,
   sourceMarkOf
-} from "./chunk-OMNID2WO.js";
+} from "./chunk-4QPGQ4PZ.js";
 import {
   DEFAULT_MAX_BYTES,
   checkDownloadHost,
@@ -465,6 +466,7 @@ export {
   SlpFormat3ChoiceError,
   SlpFormatError,
   SlpPointSpanError,
+  SlpReadError,
   SlpStreamWriter,
   SlpTableError,
   SlpViewOnlyError,
