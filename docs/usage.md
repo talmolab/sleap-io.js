@@ -648,6 +648,29 @@ point or record metadata) is rounded, and a save writes it rounded.
 node order (a node the source lacks gets none); copies and extracts copy the
 columns.
 
+Code that copies an instance or changes its points (adds, removes or
+reorders nodes) has to do the same, or a later save throws. The package
+exports the helpers the library uses:
+
+```ts
+import {
+  checkPointMetadata,
+  copyPointMetadata,
+  isMissingPointValue,
+  remapPointMetadata,
+} from "@talmolab/sleap-io.js";
+
+// A copy of an instance of the same skeleton: new arrays, same values.
+copy.pointMetadata = copyPointMetadata(inst.pointMetadata);
+
+// Nodes [head, thorax, tail] -> [tail, head, wing]: point i of the result
+// takes point sourceIndex[i] (-1: none). A key left with no value is dropped.
+inst.pointMetadata = remapPointMetadata(inst.pointMetadata, [2, 0, -1]);
+
+checkPointMetadata(inst.pointMetadata, inst.points.length); // throws if not
+isMissingPointValue(Number.NaN); // true, as for null and undefined
+```
+
 #### Which layout a save writes
 
 SLEAP and sleap-io < 0.10 cannot open format 3.0 files, so a save writes the
