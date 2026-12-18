@@ -229,6 +229,13 @@ export type {
   RecordMetadata,
   RecordMetadataValue,
 } from "./model/record-metadata.js";
+// Per-point metadata helpers, for code that copies or rebuilds instances.
+export {
+  checkPointMetadata,
+  copyPointMetadata,
+  isMissingPointValue,
+  remapPointMetadata,
+} from "./model/record-metadata.js";
 
 // Merge/matching public API (issue #90).
 // Named re-exports (not `export *`) so the underscore-prefixed internal helpers
