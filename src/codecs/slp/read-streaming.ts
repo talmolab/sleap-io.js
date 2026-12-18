@@ -158,6 +158,7 @@ import type { Category } from "../../model/category.js";
 import {
   categoriesFromCatalog,
   categoryCatalogSignature,
+  categoryLinkKeysAsWritten,
 } from "./category-catalog.js";
 import { Embedding } from "../../model/embedding.js";
 import { StreamingHdf5VideoBackend } from "../../video/streaming-hdf5-video.js";
@@ -977,7 +978,8 @@ export async function readFromStreamingFile(
   // Read identities
   report(8);
   const identities = await readIdentitiesStreaming(file);
-  const categories = await readCategoriesStreaming(file);
+  const { categories, names: categoryNames } =
+    await readCategoriesStreaming(file);
 
   // Per-detection identity (SLP 2.5) + category (SLP 2.7), OWNER_INSTANCE. Applied
   // directly to concrete instances (non-lazy) or handed to the lazy store for
@@ -992,8 +994,9 @@ export async function readFromStreamingFile(
         file,
         labelsPath,
         // The catalog was just read for `labels.categories`: a long one (a
-        // category per box) is slow to read twice.
-        categories.length > 0 ? categories.map((c) => c.name) : undefined,
+        // category per box) is slow to read twice. The names as stored, which
+        // the links index, not those of `categories` (each category once).
+        categoryNames.length > 0 ? categoryNames : undefined,
       );
     otherOwnerLinks = others;
     linkCatalog = categoryCatalog;
@@ -1156,7 +1159,11 @@ export async function readFromStreamingFile(
     const links = {
       bboxes: bboxTuples.map((t) => t[0]),
       identityLinks: await linkKeysStreaming(file, "identity/links"),
-      categoryLinks: await linkKeysStreaming(file, "categories/links"),
+      categoryLinks: categoryLinkKeysAsWritten(
+        await linkKeysStreaming(file, "categories/links"),
+        categoryNames,
+        categories,
+      ),
       sessions: (await isGroupStreaming(file, "session_data/frame_groups"))
         ? sessionCarryOwners(sessions, {
             nFrameGroups: (await column("session_data/frame_groups/frame_idx"))
@@ -1920,26 +1927,31 @@ async function readIdentitiesStreaming(
  */
 async function readCategoriesStreaming(
   file: StreamingH5File,
-): Promise<Category[]> {
+): Promise<{ categories: Category[]; names: string[] }> {
   // Errors propagate, as in the in-memory reader: an unreadable catalog must
   // not read as "no categories".
-  if (!file.keys().includes("categories")) return [];
+  if (!file.keys().includes("categories")) return { categories: [], names: [] };
   const children = await file.getKeys("categories");
-  if (!children.includes("name")) return [];
+  if (!children.includes("name")) return { categories: [], names: [] };
   const text = async (path: string) =>
     normalizeDatasetArray((await file.getDatasetValue(path)).value).map(
       // A numeric dataset reads as its values' text, as Python's str().
       (v) => decodeEntryText(v) ?? String(v ?? ""),
     );
   const names = await text("categories/name");
-  if (!children.includes("meta_owner")) return categoriesFromCatalog(names);
-  return categoriesFromCatalog(names, {
-    owners: normalizeDatasetArray(
-      (await file.getDatasetValue("categories/meta_owner")).value,
-    ).map(Number),
-    keys: await text("categories/meta_key"),
-    values: await text("categories/meta_val"),
-  });
+  if (!children.includes("meta_owner")) {
+    return { categories: categoriesFromCatalog(names), names };
+  }
+  return {
+    categories: categoriesFromCatalog(names, {
+      owners: normalizeDatasetArray(
+        (await file.getDatasetValue("categories/meta_owner")).value,
+      ).map(Number),
+      keys: await text("categories/meta_key"),
+      values: await text("categories/meta_val"),
+    }),
+    names,
+  };
 }
 
 /**
