@@ -2073,20 +2073,37 @@ export class Labels {
    * Remap video and track references on a frame's annotations in place.
    *
    * Mirrors Python `Labels._remap_frame_annotations` (labels.py:3621-3648).
-   * Centroids/bboxes/masks: only `.track` is remapped. ROIs: both `.video` and
-   * `.track`. Label-image objects: nested `info.track` only. Membership is by
+   * Centroids/bboxes/masks: `.track` is remapped. ROIs: both `.video` and
+   * `.track`. Label-image objects: nested `info.track`. Membership is by
    * reference via `Map.has`/`Map.get` (never a `?? default`), so a track/video
    * absent from the map is left untouched.
+   *
+   * With `instanceMap`, every annotation's `.instance` link (label-image
+   * objects: `info.instance`) is also pointed at the instance it was mapped to.
+   * {@link _mapInstance} returns new instances, so without this an annotation
+   * merged in from `other` would stay linked to `other`'s instance, which is
+   * not in the merged frame.
    *
    * @param frame - LabeledFrame whose annotations should be remapped.
    * @param videoMap - Map from old videos to new videos.
    * @param trackMap - Map from old tracks to new tracks.
+   * @param instanceMap - Map from source instances to their mapped copies.
    */
   static _remapFrameAnnotations(
     frame: LabeledFrame,
     videoMap: Map<Video, Video>,
     trackMap: Map<Track, Track>,
+    instanceMap?: Map<object, object>,
   ): void {
+    const relink = (ann: { instance: Instance | null }): void => {
+      if (
+        instanceMap &&
+        ann.instance != null &&
+        instanceMap.has(ann.instance)
+      ) {
+        ann.instance = instanceMap.get(ann.instance) as Instance;
+      }
+    };
     for (const ann of [
       ...frame.centroids,
       ...frame.bboxes,
@@ -2095,6 +2112,7 @@ export class Labels {
       if (ann.track != null && trackMap.has(ann.track)) {
         ann.track = trackMap.get(ann.track)!;
       }
+      relink(ann);
     }
     for (const r of frame.rois) {
       if (r.video != null && videoMap.has(r.video)) {
@@ -2103,12 +2121,14 @@ export class Labels {
       if (r.track != null && trackMap.has(r.track)) {
         r.track = trackMap.get(r.track)!;
       }
+      relink(r);
     }
     for (const li of frame.labelImages) {
       for (const info of li.objects.values()) {
         if (info.track != null && trackMap.has(info.track)) {
           info.track = trackMap.get(info.track)!;
         }
+        relink(info);
       }
     }
   }
@@ -2573,7 +2593,12 @@ export class Labels {
           // Repair `fromPredicted` links to the remapped source.
           _relinkFromPredicted(newFrame.instances, instanceMemo);
           newFrame.mergeAnnotations(otherFrame); // default "keep_both"
-          Labels._remapFrameAnnotations(newFrame, videoMap, trackMap);
+          Labels._remapFrameAnnotations(
+            newFrame,
+            videoMap,
+            trackMap,
+            instanceMemo,
+          );
           this.append(newFrame);
           result.framesMerged += 1;
         } else {
@@ -2631,7 +2656,12 @@ export class Labels {
           }
 
           selfFrame.instances = mergedInstances;
-          Labels._remapFrameAnnotations(selfFrame, videoMap, trackMap);
+          Labels._remapFrameAnnotations(
+            selfFrame,
+            videoMap,
+            trackMap,
+            instanceMemo,
+          );
           result.framesMerged += 1;
         }
       }
