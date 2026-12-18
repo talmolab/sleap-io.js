@@ -20696,22 +20696,73 @@ function markNegativeFrames(labeledFrames, rawKeys, framesData, videos) {
 }
 
 // src/codecs/slp/category-catalog.ts
-function categoryCatalogSignature(categories) {
-  return categories.length ? JSON.stringify(categories.map((c) => [c.name, c.metadata])) : null;
+function categoryKey(name2, metadata) {
+  const entries = Object.entries(metadata ?? {}).map(([key, value]) => [
+    String(key),
+    String(value)
+  ]);
+  if (!entries.length) return JSON.stringify([name2]);
+  entries.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
+  return JSON.stringify([name2, entries]);
 }
-function categoriesFromCatalog(names, metadata) {
-  const out = names.map((name2) => new Category({ name: name2 }));
-  if (!metadata) return out;
-  const n = Math.min(
-    metadata.owners.length,
-    metadata.keys.length,
-    metadata.values.length
-  );
-  for (let i = 0; i < n; i += 1) {
-    const owner = out[Number(metadata.owners[i])];
-    if (owner) owner.metadata[metadata.keys[i]] = metadata.values[i];
+function collapseCategories(categories) {
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const category of categories) {
+    const key = categoryKey(category.name, category.metadata);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(category);
   }
   return out;
+}
+function categoryCatalogSignature(categories) {
+  return categories.length ? JSON.stringify(
+    collapseCategories(categories).map((c) => [c.name, c.metadata])
+  ) : null;
+}
+function categoriesFromCatalog(names, metadata) {
+  const byOwner = /* @__PURE__ */ new Map();
+  if (metadata) {
+    const n = Math.min(
+      metadata.owners.length,
+      metadata.keys.length,
+      metadata.values.length
+    );
+    for (let i = 0; i < n; i += 1) {
+      const owner = Number(metadata.owners[i]);
+      let entries = byOwner.get(owner);
+      if (!entries) {
+        entries = {};
+        byOwner.set(owner, entries);
+      }
+      entries[metadata.keys[i]] = metadata.values[i];
+    }
+  }
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  names.forEach((name2, i) => {
+    const entries = byOwner.get(i);
+    const key = categoryKey(name2, entries);
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(new Category({ name: name2, metadata: entries }));
+  });
+  return out;
+}
+function categoryLinkKeysAsWritten(keys, names, categories) {
+  if (!keys) return keys;
+  const first = /* @__PURE__ */ new Map();
+  categories.forEach((category, i) => {
+    if (!first.has(category.name)) first.set(category.name, i);
+  });
+  const written = names.map((name2, i) => first.get(name2) ?? i);
+  if (written.every((index, i) => index === i)) return keys;
+  return keys.map(([type, owner, index]) => [
+    type,
+    owner,
+    written[index] ?? index
+  ]);
 }
 function categoryCatalogForWrite(categories, used) {
   const names = [];
@@ -20721,7 +20772,7 @@ function categoryCatalogForWrite(categories, used) {
     keys: [],
     values: []
   };
-  for (const category of categories ?? []) {
+  for (const category of collapseCategories(categories ?? [])) {
     const i = names.length;
     names.push(category.name);
     if (!index.has(category.name)) index.set(category.name, i);
@@ -21199,7 +21250,7 @@ async function readFromStreamingFile(file, url, filenameHint, openVideos = false
   }
   report(8);
   const identities = await readIdentitiesStreaming(file);
-  const categories = await readCategoriesStreaming(file);
+  const { categories, names: categoryNames } = await readCategoriesStreaming(file);
   let otherOwnerLinks = /* @__PURE__ */ new Map();
   let linkCatalog = [];
   if (labeledFrames || lazyStore) {
@@ -21207,8 +21258,9 @@ async function readFromStreamingFile(file, url, filenameHint, openVideos = false
       file,
       labelsPath,
       // The catalog was just read for `labels.categories`: a long one (a
-      // category per box) is slow to read twice.
-      categories.length > 0 ? categories.map((c) => c.name) : void 0
+      // category per box) is slow to read twice. The names as stored, which
+      // the links index, not those of `categories` (each category once).
+      categoryNames.length > 0 ? categoryNames : void 0
     );
     otherOwnerLinks = others;
     linkCatalog = categoryCatalog;
@@ -21350,7 +21402,11 @@ async function readFromStreamingFile(file, url, filenameHint, openVideos = false
     const links = {
       bboxes: bboxTuples.map((t) => t[0]),
       identityLinks: await linkKeysStreaming(file, "identity/links"),
-      categoryLinks: await linkKeysStreaming(file, "categories/links"),
+      categoryLinks: categoryLinkKeysAsWritten(
+        await linkKeysStreaming(file, "categories/links"),
+        categoryNames,
+        categories
+      ),
       sessions: await isGroupStreaming(file, "session_data/frame_groups") ? sessionCarryOwners(sessions, {
         nFrameGroups: (await column("session_data/frame_groups/frame_idx")).length,
         memberStart: await column(
@@ -21845,22 +21901,27 @@ async function readIdentitiesStreaming(file) {
   }
 }
 async function readCategoriesStreaming(file) {
-  if (!file.keys().includes("categories")) return [];
+  if (!file.keys().includes("categories")) return { categories: [], names: [] };
   const children = await file.getKeys("categories");
-  if (!children.includes("name")) return [];
+  if (!children.includes("name")) return { categories: [], names: [] };
   const text = async (path) => normalizeDatasetArray((await file.getDatasetValue(path)).value).map(
     // A numeric dataset reads as its values' text, as Python's str().
     (v) => decodeEntryText(v) ?? String(v ?? "")
   );
   const names = await text("categories/name");
-  if (!children.includes("meta_owner")) return categoriesFromCatalog(names);
-  return categoriesFromCatalog(names, {
-    owners: normalizeDatasetArray(
-      (await file.getDatasetValue("categories/meta_owner")).value
-    ).map(Number),
-    keys: await text("categories/meta_key"),
-    values: await text("categories/meta_val")
-  });
+  if (!children.includes("meta_owner")) {
+    return { categories: categoriesFromCatalog(names), names };
+  }
+  return {
+    categories: categoriesFromCatalog(names, {
+      owners: normalizeDatasetArray(
+        (await file.getDatasetValue("categories/meta_owner")).value
+      ).map(Number),
+      keys: await text("categories/meta_key"),
+      values: await text("categories/meta_val")
+    }),
+    names
+  };
 }
 async function readStreamingInstanceIdentity(file, labelsPath, knownCatalog) {
   const rootKeys = file.keys();
@@ -34911,7 +34972,11 @@ async function readSlp(source, options) {
           "label_images/score_maps/li_idx"
         ),
         identityLinks: linkKeysH5(file, "identity/links"),
-        categoryLinks: linkKeysH5(file, "categories/links"),
+        categoryLinks: categoryLinkKeysAsWritten(
+          linkKeysH5(file, "categories/links"),
+          pdMaps.categoryCatalog,
+          pdMaps.categories
+        ),
         sessions: sessionOwnersH5(file, sessions)
       });
     }
@@ -35166,7 +35231,11 @@ async function readSlpLazy(source, options) {
             "label_images/score_maps/li_idx"
           ),
           identityLinks: linkKeysH5(file, "identity/links"),
-          categoryLinks: linkKeysH5(file, "categories/links"),
+          categoryLinks: categoryLinkKeysAsWritten(
+            linkKeysH5(file, "categories/links"),
+            pdMaps.categoryCatalog,
+            pdMaps.categories
+          ),
           sessions: sessionOwnersH5(file, sessions)
         },
         ["bboxes", ...FORMAT3_TABLES]
@@ -35661,8 +35730,7 @@ function readCategoryCatalog(file) {
   if (!ds) return [];
   return Array.from(ds.value ?? [], decodeStr);
 }
-function readCategoryGroup(file) {
-  const names = readCategoryCatalog(file);
+function readCategoryGroup(file, names) {
   const owners = file.get("categories/meta_owner");
   if (!owners) return categoriesFromCatalog(names);
   return categoriesFromCatalog(names, {
@@ -35738,13 +35806,14 @@ function attachCategoryToOwners(owners, catalog, links, embs) {
   }
 }
 function readPerDetectionMaps(file, labelsPath, emscripten) {
+  const categoryCatalog = readCategoryCatalog(file);
   return {
     idLinks: readIdentityLinks(file, labelsPath, emscripten),
     idEmbs: readEmbeddings(file),
     catLinks: readCategoryLinks(file, labelsPath, emscripten),
     catEmbs: readCategoryEmbeddings(file),
-    categoryCatalog: readCategoryCatalog(file),
-    categories: readCategoryGroup(file)
+    categoryCatalog,
+    categories: readCategoryGroup(file, categoryCatalog)
   };
 }
 function attachOwnerType(maps, ownerType, owners, identities) {

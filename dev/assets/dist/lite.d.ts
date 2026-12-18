@@ -1,5 +1,5 @@
-import { F as FrameGroup, S as Skeleton, T as Track, a as Format3Summary, P as PreviewMetadata } from './dictionary-rpr-H6hK.js';
-export { E as Edge, j as Format3Access, k as Format3Option, H as HdfFilterInfo, L as LOSSLESS_FORMAT3_ASKS, M as MetadataKindsByTable, l as MetadataTableName, N as Node, d as SLP_FORMAT_ID_LIMIT, e as SLP_SUPPORTED_FEATURES, f as SlpFormat3ChoiceError, c as SlpFormatError, i as SlpReadError, m as SlpSourceFormat, h as SlpTableError, g as SlpViewOnlyError, b as Symmetry } from './dictionary-rpr-H6hK.js';
+import { F as FrameGroup, S as Skeleton, T as Track, a as Format3Summary, P as PreviewMetadata } from './dictionary-DY524v_x.js';
+export { E as Edge, j as Format3Access, k as Format3Option, H as HdfFilterInfo, L as LOSSLESS_FORMAT3_ASKS, M as MetadataKindsByTable, l as MetadataTableName, N as Node, d as SLP_FORMAT_ID_LIMIT, e as SLP_SUPPORTED_FEATURES, f as SlpFormat3ChoiceError, c as SlpFormatError, i as SlpReadError, m as SlpSourceFormat, h as SlpTableError, g as SlpViewOnlyError, b as Symmetry } from './dictionary-DY524v_x.js';
 
 /**
  * jsfive-based HDF5 file interface.

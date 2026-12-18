@@ -3026,6 +3026,10 @@ declare function makeCameraFromDict(data: Record<string, unknown>): Camera;
  * names. A detection's string matches the first entry of that name, so a
  * detection linked to a later entry of the same name is written linked to
  * the first one.
+ *
+ * Categories with the same name and the same metadata are one catalog entry:
+ * the writers write them once, and the readers leave out entries of a file
+ * that repeat an earlier one (older files can hold an entry per detection).
  */
 /** A category (class) of detections, with string metadata. */
 declare class Category {

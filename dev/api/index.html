@@ -1865,6 +1865,17 @@ but no per-detection category links.</p>
   catalog entry with that name. If the catalog holds two entries of the same
   name (Python allows it), every detection linked to the second one is linked
   to the first when this library writes the file.</li>
+<li><strong>Equal categories are one entry.</strong> Categories with the same name and the
+  same metadata (whatever the order of its keys) are written once, at the
+  first one's place, and the readers leave out catalog entries that repeat an
+  earlier one, as Python sleap-io does. Entries of the same name with
+  different metadata stay separate. Files written by Python sleap-io before
+  it applied this rule can hold an entry per detection (a file of N boxes of
+  the category <code>"body"</code> held N entries named <code>"body"</code>): every reader gives
+  such a file one <code>Category</code> per distinct name and metadata, with each
+  detection's category and score as stored. A full save writes the short
+  catalog; an in-place save leaves the file's <code>/categories</code> and
+  <code>/categories/links</code> as they are, which is still consistent.</li>
 <li>Metadata values are strings, as Python declares them
   (<code>dict[str, str]</code>). An analysis HDF5 file whose <code>category_metadata</code> holds
   other JSON values (numbers, booleans, objects, <code>null</code>) reads them back as
