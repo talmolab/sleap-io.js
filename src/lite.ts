@@ -181,7 +181,8 @@ export interface SlpMetadata {
    * What the file holds that the streaming reader (`readSlpStreaming`) does
    * not read, as paths: ROI, mask and label image tables (in any layout), and
    * `identity/links`, `categories/links` or `embeddings` when they hold rows
-   * of detections other than instances. jsfive cannot read compound
+   * of detections other than instances, centroids and bounding boxes. jsfive
+   * cannot read compound
    * datasets, so the link tables of Python-written 2.x files are listed
    * whenever present, even when they link instances only (which the streaming
    * reader reads). Empty when that reader reads everything the others read.

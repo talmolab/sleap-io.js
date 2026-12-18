@@ -60,10 +60,15 @@ export async function streamingFile(
       // A group has no shape, as the worker reports it.
       return { shape: d.shape, dtype: d.dtype, metadata: d.metadata };
     },
-    getDatasetValue: async (p: string) => {
+    getDatasetValue: async (
+      p: string,
+      slice?: Array<[number, number] | []>,
+    ) => {
       if (p in compound) return { value: compound[p], shape: [], dtype: "" };
       const d = get(p);
-      return { value: d?.value, shape: d?.shape ?? [], dtype: d?.dtype ?? "" };
+      // A slice reads only those rows, as the worker does.
+      const value = slice && d ? d.slice(slice) : d?.value;
+      return { value, shape: d?.shape ?? [], dtype: d?.dtype ?? "" };
     },
   } as unknown as StreamingH5File;
   return { file, close: () => h5.close() };

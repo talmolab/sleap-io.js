@@ -26,7 +26,8 @@ export type StreamingReader = (
  *
  * - in `"auto"` mode, when a file in SLP format 3.0 holds content the
  *   streaming reader does not read (ROIs, masks, label images, links and
- *   embeddings of detections other than instances), so `loadSlp` never loses
+ *   embeddings of detections other than instances, centroids and bounding
+ *   boxes), so `loadSlp` never loses
  *   such content after the caller chose what an edit drops;
  * - in `"auto"` mode, when the worker fails for another reason.
  *

@@ -24,6 +24,7 @@ import { Identity } from "./identity.js";
 import { Embedding } from "./embedding.js";
 import type { Category } from "./category.js";
 import type { SlpSourceFormat } from "../codecs/slp/format3.js";
+import type { DeferredPointLoader } from "../codecs/slp/deferred-points.js";
 import { ColumnCarry } from "../codecs/slp/column-carry.js";
 import {
   buildColumnCarry,
@@ -286,6 +287,17 @@ export class Labels {
    * then patch it as a 2.x file.
    */
   sourceFormat: SlpSourceFormat | null = null;
+
+  /**
+   * Set when the labels were opened with the streaming reader's
+   * `deferPoints`: the loader that reads their points in the background.
+   * Until `pointsLoader.done` resolves, instances whose points have not been
+   * read hold `NaN` coordinates and no visible point, and the SLP writers
+   * refuse the labels (`SlpPointsPendingError`). `null` for labels read
+   * in full. Not carried by {@link copy} or {@link extract}, which copy the
+   * points as they are: await `done` first.
+   */
+  pointsLoader: DeferredPointLoader | null = null;
 
   /**
    * The SLP layout these labels were last saved to their source file in
