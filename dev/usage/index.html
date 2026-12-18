@@ -1333,6 +1333,26 @@ point or record metadata) is rounded, and a save writes it rounded.
 <code>Labels.merge</code> moves the values with the points when it maps them to another
 node order (a node the source lacks gets none); copies and extracts copy the
 columns.</p>
+<p>Code that copies an instance or changes its points (adds, removes or
+reorders nodes) has to do the same, or a later save throws. The package
+exports the helpers the library uses:</p>
+<div class="highlight"><pre><span></span><code><span class="k">import</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="nx">checkPointMetadata</span><span class="p">,</span>
+<span class="w">  </span><span class="nx">copyPointMetadata</span><span class="p">,</span>
+<span class="w">  </span><span class="nx">isMissingPointValue</span><span class="p">,</span>
+<span class="w">  </span><span class="nx">remapPointMetadata</span><span class="p">,</span>
+<span class="p">}</span><span class="w"> </span><span class="kr">from</span><span class="w"> </span><span class="s2">"@talmolab/sleap-io.js"</span><span class="p">;</span>
+
+<span class="c1">// A copy of an instance of the same skeleton: new arrays, same values.</span>
+<span class="nx">copy</span><span class="p">.</span><span class="nx">pointMetadata</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">copyPointMetadata</span><span class="p">(</span><span class="nx">inst</span><span class="p">.</span><span class="nx">pointMetadata</span><span class="p">);</span>
+
+<span class="c1">// Nodes [head, thorax, tail] -&gt; [tail, head, wing]: point i of the result</span>
+<span class="c1">// takes point sourceIndex[i] (-1: none). A key left with no value is dropped.</span>
+<span class="nx">inst</span><span class="p">.</span><span class="nx">pointMetadata</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">remapPointMetadata</span><span class="p">(</span><span class="nx">inst</span><span class="p">.</span><span class="nx">pointMetadata</span><span class="p">,</span><span class="w"> </span><span class="p">[</span><span class="mf">2</span><span class="p">,</span><span class="w"> </span><span class="mf">0</span><span class="p">,</span><span class="w"> </span><span class="o">-</span><span class="mf">1</span><span class="p">]);</span>
+
+<span class="nx">checkPointMetadata</span><span class="p">(</span><span class="nx">inst</span><span class="p">.</span><span class="nx">pointMetadata</span><span class="p">,</span><span class="w"> </span><span class="nx">inst</span><span class="p">.</span><span class="nx">points</span><span class="p">.</span><span class="nx">length</span><span class="p">);</span><span class="w"> </span><span class="c1">// throws if not</span>
+<span class="nx">isMissingPointValue</span><span class="p">(</span><span class="nb">Number</span><span class="p">.</span><span class="kc">NaN</span><span class="p">);</span><span class="w"> </span><span class="c1">// true, as for null and undefined</span>
+</code></pre></div>
 <h4 id="which-layout-a-save-writes">Which layout a save writes<a class="headerlink" href="#which-layout-a-save-writes" title="Permanent link">&para;</a></h4>
 <p>SLEAP and sleap-io &lt; 0.10 cannot open format 3.0 files, so a save writes the
 2.x layout unless something needs format 3.0. The <code>slpVersion</code> option of every

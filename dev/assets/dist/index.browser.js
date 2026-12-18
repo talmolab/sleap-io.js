@@ -268,7 +268,7 @@ import {
   writeGeoJSON,
   writeLabelTablesInPlace,
   writeSkeletonJson
-} from "./chunk-ILSCHUZA.js";
+} from "./chunk-PNPETATN.js";
 import {
   BlobByteSource,
   Camera,
@@ -307,8 +307,10 @@ import {
   UrlByteSource,
   _registerBboxFactory,
   _registerCentroidFactory,
+  checkPointMetadata,
   clonePoint,
   cloneRecordingSession,
+  copyPointMetadata,
   copySourceMark,
   createFileByteSource,
   createPreviewFrameFromPixels,
@@ -317,6 +319,7 @@ import {
   encodePreviewJpeg,
   hasFileByteSourceFactory,
   injectSessionFrameResolver,
+  isMissingPointValue,
   isTiffBytes,
   makeCameraFromDict,
   openByteSource,
@@ -328,12 +331,13 @@ import {
   predictedPointsFromArray,
   predictedPointsFromDict,
   rawToRgba,
+  remapPointMetadata,
   rodriguesTransformation,
   selectRawChannel,
   setFileByteSourceFactory,
   setSourceAccess,
   sourceMarkOf
-} from "./chunk-4QPGQ4PZ.js";
+} from "./chunk-TIFRMDRU.js";
 import {
   DEFAULT_MAX_BYTES,
   checkDownloadHost,
@@ -522,6 +526,7 @@ export {
   checkDownloadHost,
   checkEmbedImageFormat,
   checkInPlaceWritable,
+  checkPointMetadata,
   clampAlpha,
   clonePoint,
   cloneRecordingSession,
@@ -531,6 +536,7 @@ export {
   computeTrails,
   configureLibavDecoder,
   configureWebDemuxer,
+  copyPointMetadata,
   copySourceMark,
   countHiddenLeadingSamples,
   createDecodeWorker,
@@ -593,6 +599,7 @@ export {
   isDlcProjectPath,
   isGdriveUrl,
   isLibavDecoderConfigured,
+  isMissingPointValue,
   isNwbFile,
   isRangeSource,
   isStreamingSupported,
@@ -667,6 +674,7 @@ export {
   redactUrl,
   redactedCauseSummary,
   registerLibavH264Decoder,
+  remapPointMetadata,
   resizeNearest,
   resolveColor,
   resolveConfig,

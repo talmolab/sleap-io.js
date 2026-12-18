@@ -49,7 +49,7 @@ import {
   unreadMetadataMembers,
   unreadTableMembers,
   withLabelsPath
-} from "./chunk-4QPGQ4PZ.js";
+} from "./chunk-TIFRMDRU.js";
 import "./chunk-3UBNQTMV.js";
 
 // src/lite.ts

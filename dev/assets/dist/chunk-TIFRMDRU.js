@@ -7464,6 +7464,7 @@ export {
   isMissingPointValue,
   mixMetadataKinds,
   pointMetadataKind,
+  checkPointMetadata,
   copyPointMetadata,
   pointMetadataOf,
   remapPointMetadata,
