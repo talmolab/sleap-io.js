@@ -144,6 +144,7 @@ import type { Category } from "../../model/category.js";
 import {
   categoriesFromCatalog,
   categoryCatalogSignature,
+  categoryLinkKeysAsWritten,
 } from "./category-catalog.js";
 import { Embedding } from "../../model/embedding.js";
 import { LazyDataStore, LazyFrameList } from "../../model/lazy.js";
@@ -638,7 +639,11 @@ export async function readSlp(
           "label_images/score_maps/li_idx",
         ),
         identityLinks: linkKeysH5(file, "identity/links"),
-        categoryLinks: linkKeysH5(file, "categories/links"),
+        categoryLinks: categoryLinkKeysAsWritten(
+          linkKeysH5(file, "categories/links"),
+          pdMaps.categoryCatalog,
+          pdMaps.categories,
+        ),
         sessions: sessionOwnersH5(file, sessions),
       });
     }
@@ -1023,7 +1028,11 @@ export async function readSlpLazy(
             "label_images/score_maps/li_idx",
           ),
           identityLinks: linkKeysH5(file, "identity/links"),
-          categoryLinks: linkKeysH5(file, "categories/links"),
+          categoryLinks: categoryLinkKeysAsWritten(
+            linkKeysH5(file, "categories/links"),
+            pdMaps.categoryCatalog,
+            pdMaps.categories,
+          ),
           sessions: sessionOwnersH5(file, sessions),
         },
         ["bboxes", ...FORMAT3_TABLES],
@@ -1813,12 +1822,13 @@ function readCategoryCatalog(file: any): string[] {
 
 /**
  * Read the `/categories` group (SLP 2.7) as `Labels.categories`: the `name`
- * catalog with the optional entity-attribute-value metadata
- * (`meta_owner`/`meta_key`/`meta_val`), as Python's `read_categories`. The
- * same in every layout. Empty when the group is absent.
+ * catalog (`names`, as {@link readCategoryCatalog} read it) with the optional
+ * entity-attribute-value metadata (`meta_owner`/`meta_key`/`meta_val`), as
+ * Python's `read_categories`, without the entries that repeat an earlier one
+ * (the same name and metadata, see `collapseCategories`). The same in every
+ * layout. Empty when the group is absent.
  */
-function readCategoryGroup(file: any): Category[] {
-  const names = readCategoryCatalog(file);
+function readCategoryGroup(file: any, names: string[]): Category[] {
   const owners = file.get("categories/meta_owner");
   if (!owners) return categoriesFromCatalog(names);
   return categoriesFromCatalog(names, {
@@ -1940,6 +1950,10 @@ interface PerDetectionMaps {
   idEmbs: Map<number, Map<number, Embedding>>;
   catLinks: Map<number, Map<number, [number, number | null]>>;
   catEmbs: Map<number, Map<number, Embedding>>;
+  /**
+   * The catalog's names as stored, which the links index: it can hold an
+   * entry per detection, where `categories` holds each category once.
+   */
   categoryCatalog: string[];
   /** The catalog with each category's metadata (`Labels.categories`). */
   categories: Category[];
@@ -1950,13 +1964,14 @@ function readPerDetectionMaps(
   labelsPath: string,
   emscripten?: unknown,
 ): PerDetectionMaps {
+  const categoryCatalog = readCategoryCatalog(file);
   return {
     idLinks: readIdentityLinks(file, labelsPath, emscripten),
     idEmbs: readEmbeddings(file),
     catLinks: readCategoryLinks(file, labelsPath, emscripten),
     catEmbs: readCategoryEmbeddings(file),
-    categoryCatalog: readCategoryCatalog(file),
-    categories: readCategoryGroup(file),
+    categoryCatalog,
+    categories: readCategoryGroup(file, categoryCatalog),
   };
 }
 
