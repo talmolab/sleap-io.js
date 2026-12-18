@@ -1,4 +1,4 @@
-import { bO as VideoBackend, c1 as RangeSource$1, bI as GetFrameOptions, bH as VideoFrame, bJ as VideoCacheOptions, m as SlpSourceFormat, c2 as MetadataColumn, n as Labels, V as Video, S as Skeleton, T as Track, aN as SuggestionFrame, b3 as Identity, b4 as Category, a$ as RecordingSession, b8 as LazyDataStore, o as LabeledFrame, c3 as MetadataKind, bM as RawPixelFrame, bL as PixelTypedArray, bU as CropRect, c0 as Fill, bK as PixelDtype, bN as GetRawFrameOptions, al as FsResolver, bV as FlatPoints, bW as PointPairs, bE as UserLabelImage, k as Format3Option, v as LegacyPointsOptions, p as LabelsSet, bc as Geometry, R as ROI, I as Instance, s as SegmentationMask, q as PredictedInstance, r as LabelImage, B as BoundingBox } from './dictionary-lrP5hWrq.js';
+import { bR as VideoBackend, c4 as RangeSource$1, bL as GetFrameOptions, bK as VideoFrame, bM as VideoCacheOptions, m as SlpSourceFormat, c5 as MetadataColumn, n as Labels, V as Video, S as Skeleton, T as Track, aQ as SuggestionFrame, b6 as Identity, b7 as Category, b2 as RecordingSession, bb as LazyDataStore, o as LabeledFrame, c6 as MetadataKind, bP as RawPixelFrame, bO as PixelTypedArray, bX as CropRect, c3 as Fill, bN as PixelDtype, bQ as GetRawFrameOptions, ao as FsResolver, bY as FlatPoints, bZ as PointPairs, bH as UserLabelImage, k as Format3Option, x as LegacyPointsOptions, p as LabelsSet, bf as Geometry, R as ROI, I as Instance, s as SegmentationMask, q as PredictedInstance, r as LabelImage, B as BoundingBox } from './dictionary-rpr-H6hK.js';
 import { CustomVideoDecoder, EncodedPacket } from 'mediabunny';
 
 /**
@@ -4573,7 +4573,8 @@ declare function saveLabelsCsv(labels: Labels, filename: string, options?: CsvEx
  * Automatically selects the best loading strategy:
  * - Browser with Worker support: uses streaming reader via Web Worker. The
  *   streaming reader does not read ROIs, masks, label images, or links and
- *   embeddings of detections other than instances. In the default `"auto"`
+ *   embeddings of detections other than instances, centroids and bounding
+ *   boxes. In the default `"auto"`
  *   stream mode, a file in SLP format 3.0 that holds any of those is read with
  *   the standard reader on the main thread instead, so nothing is lost: the
  *   whole file is read into memory (a URL is downloaded whole, a `File` read
@@ -4638,6 +4639,16 @@ declare function loadSlp(source: SlpSource, options?: {
      * decoded-frame cache, so there it has no effect.
      */
     videoCache?: VideoBackendCacheOptions;
+    /**
+     * Open a large format 3.0 file from its small tables and read the points
+     * in the background (`labels.pointsLoader`); see
+     * `StreamingSlpOptions.deferPoints`. Applies where the streaming reader
+     * reads the file (a browser with Worker support) and `lazy` is off;
+     * ignored otherwise, and the points are read in full. Default `false`.
+     */
+    deferPoints?: boolean | {
+        minRows?: number;
+    };
 } & LegacyPointsOptions): Promise<Labels>;
 /**
  * Save labels to a SLEAP labels file (.slp).
@@ -6111,6 +6122,26 @@ interface StreamingSlpOptions extends LegacyPointsOptions {
      * `readSlp`.
      */
     format3?: Format3Option;
+    /**
+     * Open from the small tables and read the points in the background. The
+     * frames and instances are all built before this returns, with empty points
+     * (`NaN`, not visible); `labels.pointsLoader` then fills them in, the
+     * frames it is asked for first (see `DeferredPointLoader`), and the SLP
+     * writers refuse the labels until `labels.pointsLoader.done` resolves. For
+     * predictions files, whose points are nearly all of the file, this opens in
+     * the time it takes to read a few megabytes, and uses a third of the memory
+     * (the points are held once, in their stored types).
+     *
+     * Applies to point tables in the format 3.0 layout with at least
+     * `minRows` rows (default 500,000) and no per-point metadata or unknown
+     * columns; other tables are read in full as always, and `pointsLoader`
+     * stays `null` when no table is deferred. The file's format 3.0 summary
+     * counts no unlabelled points for a deferred table. Can't be combined with
+     * `lazy` or `userInstancesOnly`. Default `false`.
+     */
+    deferPoints?: boolean | {
+        minRows?: number;
+    };
     /**
      * For a file in SLP format 3.0: throw {@link StreamingIncompleteError},
      * before reading any table, when it holds content this reader does not read

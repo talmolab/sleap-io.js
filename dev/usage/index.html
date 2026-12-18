@@ -372,6 +372,15 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#opening-large-predictions-files-deferred-points" class="md-nav__link">
+    <span class="md-ellipsis">
+      Opening large predictions files: deferred points
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#lazy-loading" class="md-nav__link">
     <span class="md-ellipsis">
       Lazy Loading
@@ -615,6 +624,15 @@
   <a href="#browser-usage" class="md-nav__link">
     <span class="md-ellipsis">
       Browser Usage
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#opening-large-predictions-files-deferred-points" class="md-nav__link">
+    <span class="md-ellipsis">
+      Opening large predictions files: deferred points
     </span>
   </a>
   
@@ -1131,6 +1149,51 @@ names, is used as given.</p>
 <span class="p">&lt;/</span><span class="nt">body</span><span class="p">&gt;</span>
 <span class="p">&lt;/</span><span class="nt">html</span><span class="p">&gt;</span>
 </code></pre></div>
+<h2 id="opening-large-predictions-files-deferred-points">Opening large predictions files: deferred points<a class="headerlink" href="#opening-large-predictions-files-deferred-points" title="Permanent link">&para;</a></h2>
+<p>A predictions file is nearly all points. With a few hundred nodes over
+100,000 frames, <code>/pred_points</code> is gigabytes, while the tables that say what
+the file holds (frames, instances, videos, the skeleton) are a few megabytes.
+<code>deferPoints</code> opens such a file from the small tables and reads the points
+afterwards:</p>
+<div class="highlight"><pre><span></span><code><span class="k">import</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">loadSlp</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="kr">from</span><span class="w"> </span><span class="s2">"@talmolab/sleap-io.js"</span><span class="p">;</span>
+
+<span class="kd">const</span><span class="w"> </span><span class="nx">labels</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">await</span><span class="w"> </span><span class="nx">loadSlp</span><span class="p">(</span><span class="nx">file</span><span class="p">,</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">deferPoints</span><span class="o">:</span><span class="w"> </span><span class="kt">true</span><span class="w"> </span><span class="p">});</span>
+
+<span class="c1">// Every frame and instance exists already. Points not read yet are empty:</span>
+<span class="c1">// NaN coordinates and scores, nothing visible.</span>
+<span class="nx">console</span><span class="p">.</span><span class="nx">log</span><span class="p">(</span><span class="nx">labels</span><span class="p">.</span><span class="nx">labeledFrames</span><span class="p">.</span><span class="nx">length</span><span class="p">);</span>
+
+<span class="kd">const</span><span class="w"> </span><span class="nx">loader</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">labels</span><span class="p">.</span><span class="nx">pointsLoader</span><span class="p">;</span><span class="w"> </span><span class="c1">// null when nothing was deferred</span>
+<span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="nx">loader</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="c1">// Read the frames on screen first; the rest follows in file order.</span>
+<span class="w">  </span><span class="k">await</span><span class="w"> </span><span class="nx">loader</span><span class="p">.</span><span class="nx">whenLoaded</span><span class="p">(</span><span class="nx">labels</span><span class="p">.</span><span class="nx">labeledFrames</span><span class="p">[</span><span class="mf">1200</span><span class="p">].</span><span class="nx">instances</span><span class="p">);</span>
+
+<span class="w">  </span><span class="nx">loader</span><span class="p">.</span><span class="nx">onProgress</span><span class="p">(({</span><span class="w"> </span><span class="nx">loadedRows</span><span class="p">,</span><span class="w"> </span><span class="nx">totalRows</span><span class="w"> </span><span class="p">})</span><span class="w"> </span><span class="p">=&gt;</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="nx">console</span><span class="p">.</span><span class="nx">log</span><span class="p">(</span><span class="sb">`</span><span class="si">${</span><span class="nb">Math</span><span class="p">.</span><span class="nx">round</span><span class="p">((</span><span class="mf">100</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="nx">loadedRows</span><span class="p">)</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="nx">totalRows</span><span class="p">)</span><span class="si">}</span><span class="sb">%`</span><span class="p">);</span>
+<span class="w">  </span><span class="p">});</span>
+<span class="w">  </span><span class="k">await</span><span class="w"> </span><span class="nx">loader</span><span class="p">.</span><span class="nx">done</span><span class="p">;</span><span class="w"> </span><span class="c1">// every point is in</span>
+<span class="p">}</span>
+</code></pre></div>
+<p>Each instance's point arrays are views into one buffer per table, which the
+loader fills block by block, so an instance has its points as soon as its
+block is read and the points are held once, in their stored types (a third of
+the memory of a full read). <code>loader.prioritize(instances)</code> moves the read to
+those instances without waiting; <code>loader.isLoaded(instance)</code> says whether an
+instance's points are in. For labels being discarded, <code>loader.cancel()</code> stops
+the read and <code>loader.release()</code> also frees the point buffers (the instances
+are left with no points), so their memory does not wait for the last
+reference to the labels to go.</p>
+<p>Until <code>loader.done</code> resolves the labels are incomplete: the SLP writers refuse
+them (<code>SlpPointsPendingError</code>), and <code>copy()</code> / <code>extract()</code> copy the points as
+they are, so await <code>done</code> first. If a read fails, <code>done</code> rejects with the
+error and the unread points stay empty.</p>
+<p>It applies where the streaming reader reads the file (<code>loadSlp</code> in a browser
+with Worker support, and <code>readSlpStreaming</code>), to point tables in the format
+3.0 layout with at least 500,000 rows (<code>deferPoints: { minRows }</code> to change
+that) and no per-point metadata or unknown columns. Other tables are read in
+full as always, and <code>labels.pointsLoader</code> stays <code>null</code> when none is deferred.
+The file's format 3.0 summary counts no unlabelled points for a deferred
+table. It can't be combined with <code>lazy</code> or <code>userInstancesOnly</code>.</p>
 <h2 id="lazy-loading">Lazy Loading<a class="headerlink" href="#lazy-loading" title="Permanent link">&para;</a></h2>
 <p>For large SLP files, lazy loading defers frame parsing until individual frames are accessed:</p>
 <div class="highlight"><pre><span></span><code><span class="k">import</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">loadSlp</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="kr">from</span><span class="w"> </span><span class="s2">"@talmolab/sleap-io.js"</span><span class="p">;</span>
@@ -1272,12 +1335,14 @@ missing an optional column reads it as Python sleap-io does (for example, an
 ROI without <code>is_predicted</code> is a user ROI), and the range checks Python runs
 over these tables (links to videos, tracks, instances, catalogs and frames,
 byte ranges inside their buffers) raise <code>SlpTableError</code>. The streaming reader
-reads, of these tables, the links of instances and the session tables (it
-reads no ROIs, masks or label images in any layout), and the summary it gives
+reads, of these tables, the links of instances, centroids and bounding boxes
+and the session tables (it reads no ROIs, masks or label images in any
+layout), and the summary it gives
 for a 3.0 file lists the rest in <code>unreadTables</code> (below), as something an edit
 drops. <code>loadSlp</code> in a browser uses the streaming reader, except that in its
 default stream mode (<code>"auto"</code>) a 3.0 file holding ROIs, masks, label images,
-or links or embeddings of detections other than instances is read with the
+or links or embeddings of detections other than instances, centroids and
+bounding boxes is read with the
 standard reader on the main thread, so nothing is lost. That read takes the
 whole file into memory (a URL is downloaded whole, a <code>File</code> read whole) and
 blocks the page while it runs; pass <code>h5: { stream: "range" }</code> with
@@ -2091,6 +2156,12 @@ uses the browser's decoder, or the optional <code>skia-canvas</code> package on 
 <td><code>boolean</code></td>
 <td><code>false</code></td>
 <td>Use lazy loading for on-demand frame materialization</td>
+</tr>
+<tr>
+<td><code>deferPoints</code></td>
+<td><code>boolean</code> | <code>{ minRows?: number }</code></td>
+<td><code>false</code></td>
+<td>Open from the small tables and read large format 3.0 point tables in the background (<code>labels.pointsLoader</code>). Streaming reader only. See <a href="#opening-large-predictions-files-deferred-points">Opening large predictions files</a>.</td>
 </tr>
 <tr>
 <td><code>repairPointSpans</code></td>

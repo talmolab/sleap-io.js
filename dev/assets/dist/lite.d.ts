@@ -1,5 +1,5 @@
-import { F as FrameGroup, S as Skeleton, T as Track, a as Format3Summary, P as PreviewMetadata } from './dictionary-lrP5hWrq.js';
-export { E as Edge, j as Format3Access, k as Format3Option, H as HdfFilterInfo, L as LOSSLESS_FORMAT3_ASKS, M as MetadataKindsByTable, l as MetadataTableName, N as Node, d as SLP_FORMAT_ID_LIMIT, e as SLP_SUPPORTED_FEATURES, f as SlpFormat3ChoiceError, c as SlpFormatError, i as SlpReadError, m as SlpSourceFormat, h as SlpTableError, g as SlpViewOnlyError, b as Symmetry } from './dictionary-lrP5hWrq.js';
+import { F as FrameGroup, S as Skeleton, T as Track, a as Format3Summary, P as PreviewMetadata } from './dictionary-rpr-H6hK.js';
+export { E as Edge, j as Format3Access, k as Format3Option, H as HdfFilterInfo, L as LOSSLESS_FORMAT3_ASKS, M as MetadataKindsByTable, l as MetadataTableName, N as Node, d as SLP_FORMAT_ID_LIMIT, e as SLP_SUPPORTED_FEATURES, f as SlpFormat3ChoiceError, c as SlpFormatError, i as SlpReadError, m as SlpSourceFormat, h as SlpTableError, g as SlpViewOnlyError, b as Symmetry } from './dictionary-rpr-H6hK.js';
 
 /**
  * jsfive-based HDF5 file interface.
@@ -177,7 +177,8 @@ interface SlpMetadata {
      * What the file holds that the streaming reader (`readSlpStreaming`) does
      * not read, as paths: ROI, mask and label image tables (in any layout), and
      * `identity/links`, `categories/links` or `embeddings` when they hold rows
-     * of detections other than instances. jsfive cannot read compound
+     * of detections other than instances, centroids and bounding boxes. jsfive
+     * cannot read compound
      * datasets, so the link tables of Python-written 2.x files are listed
      * whenever present, even when they link instances only (which the streaming
      * reader reads). Empty when that reader reads everything the others read.

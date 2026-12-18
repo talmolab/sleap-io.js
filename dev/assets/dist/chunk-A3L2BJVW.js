@@ -18,6 +18,8 @@ import {
   METADATA_TABLES,
   METADATA_TABLE_NAMES,
   Node,
+  OWNER_BBOX,
+  OWNER_CENTROID,
   PARTLY_READ_GROUPS,
   POSE_TABLES,
   PredictedInstance,
@@ -166,7 +168,7 @@ import {
   warnDroppedCarry,
   withLabelsPath,
   writePreviewH5
-} from "./chunk-TIFRMDRU.js";
+} from "./chunk-43W23OIB.js";
 import {
   openGdrive
 } from "./chunk-RC2FIFDH.js";
@@ -5233,14 +5235,14 @@ var Video = class _Video {
     }
     const dataset = this.backendMetadata?.dataset ?? "";
     const key = `${filename}\0${dataset}`;
-    const now = Date.now();
-    if (this._existsCache && this._existsCache.key === key && this._existsCache.expiresAt > now) {
+    const now2 = Date.now();
+    if (this._existsCache && this._existsCache.key === key && this._existsCache.expiresAt > now2) {
       return this._existsCache.value;
     }
     const value = await headOrRangeProbe(filename, {
       headers: this._backendUrlHeaders()
     });
-    this._existsCache = { key, value, expiresAt: now + EXISTS_TTL_MS };
+    this._existsCache = { key, value, expiresAt: now2 + EXISTS_TTL_MS };
     return value;
   }
   /**
@@ -7045,11 +7047,11 @@ function linkedRowMoved(det, row) {
   return was !== void 0 && was !== row;
 }
 function linksChanged(det) {
-  const now = stateOf(det);
+  const now2 = stateOf(det);
   const was = recorded.get(det);
-  if (!was) return hasLink(now);
+  if (!was) return hasLink(now2);
   const same = (a, b) => a === b || a !== null && b !== null && Number.isNaN(a) && Number.isNaN(b);
-  return now.category !== was.category || now.identity !== was.identity || !same(now.categoryScore, was.categoryScore) || !same(now.identityScore, was.identityScore);
+  return now2.category !== was.category || now2.identity !== was.identity || !same(now2.categoryScore, was.categoryScore) || !same(now2.identityScore, was.identityScore);
 }
 function snapshotLinks(det, row) {
   const state = stateOf(det);
@@ -7850,6 +7852,16 @@ var Labels = class _Labels {
    * then patch it as a 2.x file.
    */
   sourceFormat = null;
+  /**
+   * Set when the labels were opened with the streaming reader's
+   * `deferPoints`: the loader that reads their points in the background.
+   * Until `pointsLoader.done` resolves, instances whose points have not been
+   * read hold `NaN` coordinates and no visible point, and the SLP writers
+   * refuse the labels (`SlpPointsPendingError`). `null` for labels read
+   * in full. Not carried by {@link copy} or {@link extract}, which copy the
+   * points as they are: await `done` first.
+   */
+  pointsLoader = null;
   /**
    * The SLP layout these labels were last saved to their source file in
    * (`"v2"` or `"v3"`), or `null` (updated only by a save marked with
@@ -19922,6 +19934,565 @@ function buildMessage(options) {
   return message;
 }
 
+// src/codecs/slp/deferred-points.ts
+var POINT_BLOCK_ROWS = 8192;
+var DEFERRED_POINTS = /* @__PURE__ */ Symbol.for(
+  "sleap-io.slp.deferredPoints"
+);
+function deferredTableOf(columns) {
+  if (!columns || typeof columns !== "object") return null;
+  return columns[DEFERRED_POINTS] ?? null;
+}
+function deferredRowCount(columns) {
+  return deferredTableOf(columns)?.rows ?? null;
+}
+var DeferredPointTable = class _DeferredPointTable {
+  name;
+  rows;
+  /** The known columns the file's table has. */
+  columns;
+  /** Interleaved `[x0, y0, x1, y1, ...]`, `NaN` until read. */
+  xy;
+  visible;
+  complete;
+  /** `labeled | visible`, allocated when the table has a `labeled` column. */
+  labeled;
+  /** Point scores (`/pred_points` only), `NaN` until read. */
+  score;
+  blockCount;
+  /** Per block: 0 not read, 1 read. */
+  blockRead;
+  readBlocks = 0;
+  /** Rows read so far. */
+  loadedRows = 0;
+  /** Unlabelled points (`labeled` and `visible` both false) read so far. */
+  unlabeled = 0;
+  // The instances viewing this table, by first row, for `labeled` fix-ups.
+  ownerStart = [];
+  ownerEnd = [];
+  owners = [];
+  ownersSorted = true;
+  /**
+   * @param empty Buffers already filled with `NaN` for `xy` (`2 * rows`
+   *   values) and `score` (`rows` values), as {@link create} makes them off
+   *   the main thread. Without them the constructor fills its own.
+   */
+  constructor(name2, rows, columns, empty) {
+    this.name = name2;
+    this.rows = rows;
+    this.columns = new Set(columns);
+    const hasScore = name2 === "pred_points";
+    this.xy = empty && empty.xy.length === rows * 2 ? empty.xy : new Float64Array(rows * 2).fill(Number.NaN);
+    this.visible = new Uint8Array(rows);
+    this.complete = new Uint8Array(rows);
+    this.labeled = this.columns.has("labeled") ? new Uint8Array(rows).fill(1) : null;
+    this.score = !hasScore ? null : empty?.score && empty.score.length === rows ? empty.score : new Float64Array(rows).fill(Number.NaN);
+    this.blockCount = Math.ceil(rows / POINT_BLOCK_ROWS);
+    this.blockRead = new Uint8Array(this.blockCount);
+  }
+  /**
+   * A table whose empty buffers were filled off the main thread when that is
+   * possible and worth it (see {@link nanFilled}): filling 2.3 GB of them took
+   * half a second of the thread everything else runs on.
+   */
+  static async create(name2, rows, columns) {
+    const [xy, score] = await nanFilled(
+      name2 === "pred_points" ? [rows * 2, rows] : [rows * 2]
+    );
+    return new _DeferredPointTable(name2, rows, columns, {
+      xy,
+      score: score ?? null
+    });
+  }
+  /** The stand-in the frame builders take in place of this table's columns. */
+  asColumns() {
+    const columns = {};
+    Object.defineProperty(columns, DEFERRED_POINTS, {
+      value: this,
+      enumerable: false
+    });
+    return columns;
+  }
+  /**
+   * Point `instance`'s arrays at rows `[start, end)` of this table. The rows
+   * are clamped to the table, as a read of the columns would be.
+   */
+  adopt(instance, start, end) {
+    const s = Math.max(0, Math.min(start, this.rows));
+    const e = Math.max(s, Math.min(end, this.rows));
+    instance._xy = this.xy.subarray(s * 2, e * 2);
+    instance._visible = this.visible.subarray(s, e);
+    instance._complete = this.complete.subarray(s, e);
+    instance._labeled = null;
+    instance._score = this.score ? this.score.subarray(s, e) : null;
+    instance._names = null;
+    instance._n = e - s;
+    if (this.ownerStart.length > 0 && s < this.ownerStart[this.ownerStart.length - 1]) {
+      this.ownersSorted = false;
+    }
+    this.ownerStart.push(s);
+    this.ownerEnd.push(e);
+    this.owners.push(instance);
+  }
+  /**
+   * Let go of the table's buffers, and of every instance's view of them (an
+   * instance that still viewed the table is left with no points). For labels
+   * that are being discarded: something else may keep the labels reachable for
+   * a while (an event handler of the view that showed them), and without this
+   * the buffers, which are nearly all of their memory, stay with them.
+   */
+  release() {
+    const none64 = new Float64Array(0);
+    const none8 = new Uint8Array(0);
+    for (const instance of this.owners) {
+      if (!this.views(instance)) continue;
+      instance._xy = none64;
+      instance._visible = none8;
+      instance._complete = none8;
+      instance._labeled = null;
+      instance._score = this.score ? none64 : null;
+      instance._n = 0;
+    }
+    this.owners = [];
+    this.ownerStart = [];
+    this.ownerEnd = [];
+    this.xy = none64;
+    this.visible = none8;
+    this.complete = none8;
+    this.labeled = this.labeled ? none8 : null;
+    this.score = this.score ? none64 : null;
+  }
+  /** Whether `instance`'s arrays still view this table (not since replaced). */
+  views(instance) {
+    return instance._xy.buffer === this.xy.buffer;
+  }
+  /** The rows `instance` views, or `null` when it does not view this table. */
+  rowsOf(instance) {
+    if (!this.views(instance)) return null;
+    const start = instance._xy.byteOffset / 16;
+    return [start, start + instance._n];
+  }
+  /** Whether every row of `[start, end)` has been read. */
+  isRead(start, end) {
+    if (end <= start) return true;
+    const last = Math.floor((end - 1) / POINT_BLOCK_ROWS);
+    for (let b = Math.floor(start / POINT_BLOCK_ROWS); b <= last; b += 1) {
+      if (!this.blockRead[b]) return false;
+    }
+    return true;
+  }
+  /** Whether every block has been read. */
+  get allRead() {
+    return this.readBlocks >= this.blockCount;
+  }
+  /**
+   * The first run of unread blocks at or after block `from`, at most
+   * `maxBlocks` long and ending before block `limit`, as `[first, end)`
+   * blocks; `null` when there is none.
+   */
+  nextUnread(from, maxBlocks, limit = this.blockCount) {
+    const stop = Math.min(limit, this.blockCount);
+    let b = Math.max(0, from);
+    while (b < stop && this.blockRead[b]) b += 1;
+    if (b >= stop) return null;
+    let e = b + 1;
+    while (e < stop && e - b < maxBlocks && !this.blockRead[e]) e += 1;
+    return [b, e];
+  }
+  /** The row range of blocks `[first, end)`. */
+  blockRows(first, end) {
+    return [
+      first * POINT_BLOCK_ROWS,
+      Math.min(this.rows, end * POINT_BLOCK_ROWS)
+    ];
+  }
+  /**
+   * Store the columns read for blocks `[first, end)`. Missing optional
+   * columns keep their defaults, as Python sleap-io reads them (`visible` and
+   * `verified` false, `labeled` true, `score` NaN).
+   */
+  apply(first, end, columns) {
+    const [start, stop] = this.blockRows(first, end);
+    const n = stop - start;
+    const check = (name2) => {
+      const values = columns[name2];
+      if (values && values.length !== n) {
+        throw new Error(
+          `/${this.name}/${name2}: read ${values.length} values for rows ${start} to ${stop}, expected ${n}.`
+        );
+      }
+      return values;
+    };
+    const x = check("x");
+    const y = check("y");
+    const visible = check("visible");
+    const verified = check("verified");
+    const labeled = check("labeled");
+    const score = check("score");
+    const xy = this.xy;
+    if (x && y) {
+      const fast = x instanceof Float64Array && y instanceof Float64Array;
+      for (let i = 0, j = start * 2; i < n; i += 1, j += 2) {
+        xy[j] = fast ? x[i] : Number(x[i]);
+        xy[j + 1] = fast ? y[i] : Number(y[i]);
+      }
+    }
+    if (visible) {
+      const out = this.visible;
+      for (let i = 0; i < n; i += 1) out[start + i] = visible[i] ? 1 : 0;
+    }
+    if (verified) {
+      const out = this.complete;
+      for (let i = 0; i < n; i += 1) out[start + i] = verified[i] ? 1 : 0;
+    }
+    if (score && this.score) {
+      if (score instanceof Float64Array) this.score.set(score, start);
+      else {
+        for (let i = 0; i < n; i += 1) this.score[start + i] = Number(score[i]);
+      }
+    }
+    let anyUnlabeled = false;
+    if (labeled && this.labeled) {
+      const out = this.labeled;
+      const vis = this.visible;
+      for (let i = 0; i < n; i += 1) {
+        const value = labeled[i] || vis[start + i] ? 1 : 0;
+        out[start + i] = value;
+        if (!value) {
+          anyUnlabeled = true;
+          this.unlabeled += 1;
+        }
+      }
+    }
+    if (anyUnlabeled) this.markUnlabeled(start, stop);
+    for (let b = first; b < end; b += 1) {
+      if (!this.blockRead[b]) {
+        this.blockRead[b] = 1;
+        this.readBlocks += 1;
+      }
+    }
+    this.loadedRows = Math.min(this.rows, this.loadedRows + (stop - start));
+  }
+  /**
+   * Give each instance in rows `[start, stop)` that has an unlabelled point
+   * its `labeled` view. Instances keep `_labeled` null otherwise, which is how
+   * the readers leave an instance whose points are all labelled.
+   */
+  markUnlabeled(start, stop) {
+    const labeled = this.labeled;
+    if (!labeled) return;
+    this.sortOwners();
+    const starts = this.ownerStart;
+    let lo = 0;
+    let hi = starts.length;
+    while (lo < hi) {
+      const mid = lo + hi >> 1;
+      if (this.ownerEnd[mid] <= start) lo = mid + 1;
+      else hi = mid;
+    }
+    for (let k = lo; k < starts.length && starts[k] < stop; k += 1) {
+      const instance = this.owners[k];
+      if (!this.views(instance)) continue;
+      const s = starts[k];
+      const e = this.ownerEnd[k];
+      let any = false;
+      for (let i = Math.max(s, start); i < Math.min(e, stop); i += 1) {
+        if (!labeled[i]) {
+          any = true;
+          break;
+        }
+      }
+      if (any) instance._labeled = labeled.subarray(s, e);
+    }
+  }
+  sortOwners() {
+    if (this.ownersSorted) return;
+    const order = this.ownerStart.map((_, i) => i);
+    order.sort((a, b) => this.ownerStart[a] - this.ownerStart[b]);
+    this.ownerStart = order.map((i) => this.ownerStart[i]);
+    this.ownerEnd = order.map((i) => this.ownerEnd[i]);
+    this.owners = order.map((i) => this.owners[i]);
+    this.ownersSorted = true;
+  }
+};
+var SlpPointsPendingError = class extends Error {
+  constructor() {
+    super(
+      "The labels' points are still being read (deferPoints): await labels.pointsLoader.done before saving or copying them."
+    );
+    this.name = "SlpPointsPendingError";
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+};
+var BLOCK_COLUMNS = ["x", "y", "visible", "verified", "labeled", "score"];
+var TARGET_READ_MS = 150;
+var MIN_RUN_BLOCKS = 4;
+var MAX_RUN_BLOCKS = 256;
+var PRIORITY_RUN_BLOCKS = 16;
+var DeferredPointLoader = class {
+  tables;
+  totalRows;
+  /** Resolves once every row is read; rejects when a read fails. */
+  done;
+  /** The error that stopped the loader, if a read failed. */
+  error = null;
+  read;
+  resolveDone;
+  rejectDone;
+  finished = false;
+  cancelled = false;
+  released = false;
+  running = false;
+  listeners = /* @__PURE__ */ new Set();
+  /** Requested rows, by table, most recent request first. */
+  wanted = [];
+  cursor;
+  runBlocks = 32;
+  constructor(tables, read) {
+    this.tables = tables;
+    this.read = read;
+    this.totalRows = tables.reduce((sum, t) => sum + t.rows, 0);
+    this.cursor = tables.map(() => 0);
+    this.done = new Promise((resolve, reject) => {
+      this.resolveDone = resolve;
+      this.rejectDone = reject;
+    });
+    this.done.catch(() => {
+    });
+    if (tables.every((t) => t.allRead)) this.finish();
+  }
+  /** Whether every row has been read (and the points not since released). */
+  get isDone() {
+    return this.finished && this.error === null && !this.cancelled && !this.released;
+  }
+  /** Whether the loader has stopped: done, failed or cancelled. */
+  get isSettled() {
+    return this.finished;
+  }
+  /** Point rows read so far, over all deferred tables. */
+  get loadedRows() {
+    let rows = 0;
+    for (const table of this.tables) rows += table.loadedRows;
+    return rows;
+  }
+  /** Call `listener` after each read. Returns a function that removes it. */
+  onProgress(listener) {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+  /** Whether all of `instance`'s points have been read. */
+  isLoaded(instance) {
+    for (const table of this.tables) {
+      const rows = table.rowsOf(instance);
+      if (rows) return table.isRead(rows[0], rows[1]);
+    }
+    return true;
+  }
+  /** Whether all the points of every instance in `instances` have been read. */
+  areLoaded(instances) {
+    for (const instance of instances) {
+      if (!this.isLoaded(instance)) return false;
+    }
+    return true;
+  }
+  /**
+   * Read the points of `instances` next, before the rest of the file. A new
+   * call replaces what an earlier one asked for and has not been read yet.
+   * Give the instances in the order they are needed.
+   */
+  prioritize(instances) {
+    if (this.finished) return;
+    const wanted = [];
+    for (const instance of instances) {
+      for (const table of this.tables) {
+        const rows = table.rowsOf(instance);
+        if (!rows) continue;
+        if (table.isRead(rows[0], rows[1])) break;
+        const last = wanted[wanted.length - 1];
+        if (last && last.table === table && last.end === rows[0]) {
+          last.end = rows[1];
+        } else {
+          wanted.push({ table, start: rows[0], end: rows[1] });
+        }
+        break;
+      }
+    }
+    this.wanted = wanted;
+    this.start();
+  }
+  /**
+   * Resolves once the points of `instances` have been read (they are read
+   * next, see {@link prioritize}); rejects if the loader fails or is
+   * cancelled first.
+   */
+  async whenLoaded(instances) {
+    const list = [...instances];
+    if (this.areLoaded(list)) return;
+    this.prioritize(list);
+    await new Promise((resolve, reject) => {
+      const settle = () => {
+        if (this.areLoaded(list)) {
+          off();
+          resolve();
+        } else if (this.finished) {
+          off();
+          reject(this.error ?? new Error("Reading the points was cancelled."));
+        }
+      };
+      const off = this.onProgress(settle);
+      this.done.then(settle, settle);
+    });
+  }
+  /** Start reading. Called by the reader; safe to call again. */
+  start() {
+    if (this.running || this.finished) return;
+    this.running = true;
+    void this.run();
+  }
+  /**
+   * Stop reading. The rows not read yet stay empty, `done` rejects, and the
+   * labels stay incomplete: for labels that are being discarded.
+   */
+  cancel() {
+    if (this.finished) return;
+    this.cancelled = true;
+    this.finish(new Error("Reading the points was cancelled."));
+  }
+  /**
+   * Stop reading and free the point buffers, for labels that are being
+   * discarded (see `DeferredPointTable.release`). The instances are left
+   * with no points, and the labels can no longer be saved: `isDone` is false
+   * from here on.
+   */
+  release() {
+    this.released = true;
+    this.cancel();
+    for (const table of this.tables) table.release();
+  }
+  /** The next blocks to read: a requested run first, else the file's order. */
+  nextRun() {
+    while (this.wanted.length > 0) {
+      const want = this.wanted[0];
+      const firstBlock = Math.floor(want.start / POINT_BLOCK_ROWS);
+      const limit = Math.ceil(want.end / POINT_BLOCK_ROWS);
+      const run = want.table.nextUnread(firstBlock, PRIORITY_RUN_BLOCKS, limit);
+      if (run) return { table: want.table, first: run[0], end: run[1] };
+      this.wanted.shift();
+    }
+    for (let t = 0; t < this.tables.length; t += 1) {
+      const table = this.tables[t];
+      let run = table.nextUnread(this.cursor[t], this.runBlocks);
+      if (!run && this.cursor[t] > 0) run = table.nextUnread(0, this.runBlocks);
+      if (run) {
+        this.cursor[t] = run[1];
+        return { table, first: run[0], end: run[1] };
+      }
+    }
+    return null;
+  }
+  async run() {
+    try {
+      for (; ; ) {
+        if (this.finished) return;
+        const next = this.nextRun();
+        if (!next) break;
+        const { table, first, end } = next;
+        const [start, stop] = table.blockRows(first, end);
+        const began = now();
+        const names = BLOCK_COLUMNS.filter((c) => table.columns.has(c));
+        const values = await Promise.all(
+          names.map((column) => this.read(table.name, column, start, stop))
+        );
+        if (this.finished) return;
+        const columns = {};
+        names.forEach((name2, i) => {
+          columns[name2] = values[i];
+        });
+        table.apply(first, end, columns);
+        const elapsed = Math.max(1, now() - began);
+        const blocks = end - first;
+        const ideal = Math.round(blocks * TARGET_READ_MS / elapsed);
+        this.runBlocks = Math.max(
+          MIN_RUN_BLOCKS,
+          Math.min(MAX_RUN_BLOCKS, Math.round((this.runBlocks + ideal) / 2))
+        );
+        const complete = this.tables.every((t) => t.allRead);
+        this.emit({
+          loadedRows: this.loadedRows,
+          totalRows: this.totalRows,
+          table: table.name,
+          startRow: start,
+          endRow: stop,
+          done: complete
+        });
+      }
+      this.finish();
+    } catch (error) {
+      this.finish(error);
+    }
+  }
+  emit(progress) {
+    for (const listener of [...this.listeners]) {
+      try {
+        listener(progress);
+      } catch (error) {
+        console.error("[sleap-io] points progress listener failed", error);
+      }
+    }
+  }
+  finish(error) {
+    if (this.finished) return;
+    this.finished = true;
+    this.running = false;
+    this.wanted = [];
+    if (error !== void 0) {
+      this.error = error;
+      this.rejectDone(error);
+    } else {
+      this.resolveDone();
+    }
+    this.listeners.clear();
+  }
+};
+var WORKER_FILL_MIN_VALUES = 4e6;
+var FILL_WORKER_SOURCE = "onmessage=function(e){var out=e.data.map(function(n){var a=new Float64Array(n);a.fill(NaN);return a.buffer;});postMessage(out,out);};";
+async function nanFilled(lengths) {
+  const here = () => lengths.map((n) => new Float64Array(n).fill(Number.NaN));
+  const total = lengths.reduce((a, b) => a + b, 0);
+  if (total < WORKER_FILL_MIN_VALUES || typeof Worker === "undefined" || typeof Blob === "undefined" || typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
+    return here();
+  }
+  let url = null;
+  let worker = null;
+  try {
+    url = URL.createObjectURL(
+      new Blob([FILL_WORKER_SOURCE], { type: "text/javascript" })
+    );
+    const w = new Worker(url);
+    worker = w;
+    const buffers = await new Promise((resolve, reject) => {
+      w.onmessage = (e) => resolve(e.data);
+      w.onerror = (e) => reject(new Error(e.message || "fill worker failed"));
+      w.postMessage(lengths);
+    });
+    const arrays = buffers.map((b) => new Float64Array(b));
+    if (arrays.length !== lengths.length || arrays.some((a, i) => a.length !== lengths[i])) {
+      return here();
+    }
+    return arrays;
+  } catch {
+    return here();
+  } finally {
+    worker?.terminate();
+    if (url) URL.revokeObjectURL(url);
+  }
+}
+function now() {
+  return typeof performance !== "undefined" ? performance.now() : Date.now();
+}
+
 // src/codecs/slp/source-video.ts
 function buildSourceVideoFromDict(dict, labelsPath) {
   const backend = dict.backend ?? {};
@@ -20425,7 +20996,8 @@ async function readSlpStreaming(source, options) {
       {
         cleanLegacyPoints: options?.cleanLegacyPoints,
         legacyHidden: options?.legacyHidden
-      }
+      },
+      options?.deferPoints ?? false
     );
   } catch (e) {
     await file.close().catch(() => {
@@ -20433,16 +21005,28 @@ async function readSlpStreaming(source, options) {
     throw withLabelsPath(e, sourcePath);
   }
   if (!openVideos && !lazyVideoMetadata) {
-    await file.close();
+    const loader = labels.pointsLoader;
+    if (loader && !loader.isSettled) {
+      const close = () => void file.close().catch(() => {
+      });
+      loader.done.then(close, close);
+    } else {
+      await file.close();
+    }
   }
   return labels;
 }
-async function readFromStreamingFile(file, url, filenameHint, openVideos = false, onProgress, rawSessions = false, lazy = false, lazyVideoMetadata = false, userInstancesOnly = false, repairPointSpans = false, format3Choice, failIfIncomplete = false, legacyPoints) {
+async function readFromStreamingFile(file, url, filenameHint, openVideos = false, onProgress, rawSessions = false, lazy = false, lazyVideoMetadata = false, userInstancesOnly = false, repairPointSpans = false, format3Choice, failIfIncomplete = false, legacyPoints, deferPoints = false) {
   checkFormat3Option(format3Choice);
   const legacy = checkLegacyPointsOptions(legacyPoints);
   if (lazy && userInstancesOnly) {
     throw new Error(
       "readSlpStreaming: userInstancesOnly can't be combined with lazy"
+    );
+  }
+  if (deferPoints && (lazy || userInstancesOnly)) {
+    throw new Error(
+      "readSlpStreaming: deferPoints can't be combined with lazy or userInstancesOnly"
     );
   }
   const STAGES = [
@@ -20523,12 +21107,33 @@ async function readFromStreamingFile(file, url, filenameHint, openVideos = false
   const suggestions = await readSuggestionsStreaming(file, videos);
   report(4);
   const readTable = (table) => readPoseTableStreaming(file, table, formatId, labelsPath);
+  const deferMinRows = !deferPoints ? null : deferPoints === true ? DEFER_POINTS_MIN_ROWS : deferPoints.minRows ?? DEFER_POINTS_MIN_ROWS;
+  const deferring = (table) => {
+    if (deferMinRows === null || formatId < 3) return null;
+    const pending = deferPointTableStreaming(file, table, deferMinRows);
+    pending.catch(() => {
+    });
+    return pending;
+  };
+  const deferringTables = {
+    points: deferring("points"),
+    pred_points: deferring("pred_points")
+  };
   const framesData = await readTable("frames");
   report(5);
   const instancesData = await readTable("instances");
   report(6);
-  const pointsData = cleanLegacyPointTable(await readTable("points"), legacy);
-  const predPointsData = userInstancesOnly ? {} : cleanLegacyPointTable(await readTable("pred_points"), legacy);
+  const deferredTables = [];
+  const readPointTable = async (table) => {
+    const deferred = await deferringTables[table];
+    if (deferred) {
+      deferredTables.push(deferred);
+      return deferred.asColumns();
+    }
+    return cleanLegacyPointTable(await readTable(table), legacy);
+  };
+  const pointsData = await readPointTable("points");
+  const predPointsData = userInstancesOnly ? {} : await readPointTable("pred_points");
   const predPointFlags = userInstancesOnly && formatId >= 3 ? await readPointFlagsStreaming(file, "pred_points") : null;
   const negativeFrames = framesData.is_negative ? negativeFrameKeysFromFrames(framesData) : negativeFrameKeys(
     await readStructDatasetStreaming(file, "negative_frames")
@@ -20548,8 +21153,8 @@ async function readFromStreamingFile(file, url, filenameHint, openVideos = false
     instancesData,
     skeletons,
     videos,
-    pointsRowCount: columnLength(pointsData),
-    predPointsRowCount: columnLength(predPointsData),
+    pointsRowCount: pointRowCount(pointsData),
+    predPointsRowCount: pointRowCount(predPointsData),
     repair: repairPointSpans,
     userInstancesOnly,
     labelsPath
@@ -20595,8 +21200,18 @@ async function readFromStreamingFile(file, url, filenameHint, openVideos = false
   report(8);
   const identities = await readIdentitiesStreaming(file);
   const categories = await readCategoriesStreaming(file);
+  let otherOwnerLinks = /* @__PURE__ */ new Map();
+  let linkCatalog = [];
   if (labeledFrames || lazyStore) {
-    const { links, embs, catLinks, catEmbs, categoryCatalog } = await readStreamingInstanceIdentity(file, labelsPath);
+    const { links, embs, catLinks, catEmbs, categoryCatalog, others } = await readStreamingInstanceIdentity(
+      file,
+      labelsPath,
+      // The catalog was just read for `labels.categories`: a long one (a
+      // category per box) is slow to read twice.
+      categories.length > 0 ? categories.map((c) => c.name) : void 0
+    );
+    otherOwnerLinks = others;
+    linkCatalog = categoryCatalog;
     if (links.size || embs.size || catLinks.size || catEmbs.size) {
       if (labeledFrames) {
         const allInstances = instanceRowLookup(
@@ -20652,21 +21267,31 @@ async function readFromStreamingFile(file, url, filenameHint, openVideos = false
     for (const [ann] of tuples) markSource(ann, format3?.sourceFormat);
     return tuples;
   };
-  attachAnnotationTuples(
-    markTuples(await readCentroidsStreaming(file, tracks)),
-    {
-      ...attachCommon,
-      frameList: (lf) => lf.centroids,
-      setLazy: (store, byFrame, undistributed) => {
-        store._centroidByFrame = byFrame;
-        store._undistributedCentroids = undistributed;
-      }
-    }
+  const centroidTuples = await readCentroidsStreaming(file, tracks);
+  attachOwnerLinks(
+    otherOwnerLinks.get(OWNER_CENTROID),
+    centroidTuples.map((t) => t[0]),
+    identities,
+    linkCatalog
   );
+  attachAnnotationTuples(markTuples(centroidTuples), {
+    ...attachCommon,
+    frameList: (lf) => lf.centroids,
+    setLazy: (store, byFrame, undistributed) => {
+      store._centroidByFrame = byFrame;
+      store._undistributedCentroids = undistributed;
+    }
+  });
   const bboxTuples = await readBboxesStreaming(
     file,
     tracks,
     format3?.bboxMetadata
+  );
+  attachOwnerLinks(
+    otherOwnerLinks.get(OWNER_BBOX),
+    bboxTuples.map((t) => t[0]),
+    identities,
+    linkCatalog
   );
   attachAnnotationTuples(markTuples(bboxTuples), {
     ...attachCommon,
@@ -20762,8 +21387,8 @@ async function readFromStreamingFile(file, url, filenameHint, openVideos = false
             start: instancesData.point_id_start ?? [],
             end: instancesData.point_id_end ?? []
           },
-          nPoints: columnLength(pointsData),
-          nPredPoints: columnLength(predPointsData),
+          nPoints: pointRowCount(pointsData),
+          nPredPoints: pointRowCount(predPointsData),
           pointsOf: (inst) => inst._xy,
           ...links
         },
@@ -20784,7 +21409,39 @@ async function readFromStreamingFile(file, url, filenameHint, openVideos = false
     lazyStore.rawLegacyPoints = loadedRawLegacyPoints(formatId, legacy);
   }
   injectSessionFrameResolver(labels);
+  if (deferredTables.length > 0) {
+    const loader = new DeferredPointLoader(
+      deferredTables,
+      async (table, column, start, end) => (await file.getDatasetValue(`${table}/${column}`, [[start, end]])).value
+    );
+    labels.pointsLoader = loader;
+    const first = labels.labeledFrames[0];
+    if (first) loader.prioritize(first.instances);
+    loader.start();
+  }
   return labels;
+}
+var DEFER_POINTS_MIN_ROWS = 5e5;
+function pointRowCount(table) {
+  return deferredRowCount(table) ?? columnLength(table);
+}
+async function deferPointTableStreaming(file, table, minRows) {
+  if (!file.keys().includes(table)) return null;
+  if (!await isGroupStreaming(file, table)) return null;
+  const datasets = await membersStreaming(file, table, "Dataset");
+  const groups = await membersStreaming(file, table, "Group");
+  if (groups.length > 0) return null;
+  if (datasets.some((name2) => !isKnownPoseColumn(table, name2))) return null;
+  if (!datasets.includes("x") || !datasets.includes("y")) return null;
+  let rows = -1;
+  for (const name2 of datasets) {
+    const shape = (await file.getDatasetMeta(`${table}/${name2}`)).shape;
+    if (!shape || shape.length !== 1) return null;
+    if (rows === -1) rows = shape[0];
+    else if (shape[0] !== rows) return null;
+  }
+  if (rows < Math.max(1, minRows)) return null;
+  return DeferredPointTable.create(table, rows, datasets);
 }
 async function readTracksStreaming(file) {
   try {
@@ -21205,10 +21862,25 @@ async function readCategoriesStreaming(file) {
     values: await text("categories/meta_val")
   });
 }
-async function readStreamingInstanceIdentity(file, labelsPath) {
+async function readStreamingInstanceIdentity(file, labelsPath, knownCatalog) {
   const rootKeys = file.keys();
+  const others = /* @__PURE__ */ new Map();
+  const otherMaps = (ownerType) => {
+    let maps = others.get(ownerType);
+    if (!maps) {
+      maps = {
+        links: /* @__PURE__ */ new Map(),
+        embs: /* @__PURE__ */ new Map(),
+        catLinks: /* @__PURE__ */ new Map(),
+        catEmbs: /* @__PURE__ */ new Map()
+      };
+      others.set(ownerType, maps);
+    }
+    return maps;
+  };
   const readOwnerInstanceLinks = async (group, idxField, scoreField) => {
     const out = /* @__PURE__ */ new Map();
+    const key = group === "identity" ? "links" : "catLinks";
     try {
       if (!rootKeys.includes(group)) return out;
       const children = await file.getKeys(group);
@@ -21232,9 +21904,10 @@ async function readStreamingInstanceIdentity(file, labelsPath) {
       const idx = cols[idxField] ?? [];
       const sc = cols[scoreField] ?? [];
       for (let i = 0; i < ot.length; i += 1) {
-        if (Number(ot[i]) !== 0) continue;
+        const ownerType = Number(ot[i]);
         const score = Number(sc[i]);
-        out.set(Number(oid[i]), [
+        const target = ownerType === 0 ? out : otherMaps(ownerType)[key];
+        target.set(Number(oid[i]), [
           Number(idx[i]),
           Number.isNaN(score) ? null : score
         ]);
@@ -21246,6 +21919,7 @@ async function readStreamingInstanceIdentity(file, labelsPath) {
   };
   const readOwnerInstanceEmbs = async (vecName, otName, oidName) => {
     const out = /* @__PURE__ */ new Map();
+    const key = vecName === "vectors" ? "embs" : "catEmbs";
     try {
       if (!rootKeys.includes("embeddings")) return out;
       if (!(await file.getKeys("embeddings")).includes(vecName)) return out;
@@ -21261,19 +21935,20 @@ async function readStreamingInstanceIdentity(file, labelsPath) {
         (await file.getDatasetValue(`embeddings/${oidName}`)).value
       );
       for (let i = 0; i < rows; i += 1) {
-        if (Number(ot[i]) !== 0) continue;
+        const ownerType = Number(ot[i]);
         const vec = new Array(dim);
         for (let j = 0; j < dim; j += 1) vec[j] = Number(flat[i * dim + j]);
-        out.set(Number(oid[i]), new Embedding(vec));
+        const target = ownerType === 0 ? out : otherMaps(ownerType)[key];
+        target.set(Number(oid[i]), new Embedding(vec));
       }
     } catch (e) {
       rethrowReadError(e);
     }
     return out;
   };
-  let categoryCatalog = [];
+  let categoryCatalog = knownCatalog ?? [];
   try {
-    if (rootKeys.includes("categories") && (await file.getKeys("categories")).includes("name")) {
+    if (!knownCatalog && rootKeys.includes("categories") && (await file.getKeys("categories")).includes("name")) {
       categoryCatalog = normalizeDatasetArray(
         (await file.getDatasetValue("categories/name")).value
       ).map((n) => decodeEntryText(n) ?? "");
@@ -21298,8 +21973,34 @@ async function readStreamingInstanceIdentity(file, labelsPath) {
       "category_owner_type",
       "category_owner_id"
     ),
-    categoryCatalog
+    categoryCatalog,
+    others
   };
+}
+function attachOwnerLinks(maps, owners, identities, categoryCatalog) {
+  if (!maps) return;
+  for (const [ownerId, [idx, score]] of maps.links) {
+    const det = owners[ownerId];
+    if (det && idx >= 0 && idx < identities.length) {
+      det.identity = identities[idx];
+      det.identityScore = score;
+    }
+  }
+  for (const [ownerId, emb] of maps.embs) {
+    const det = owners[ownerId];
+    if (det) det.identityEmbedding = emb;
+  }
+  for (const [ownerId, [idx, score]] of maps.catLinks) {
+    const det = owners[ownerId];
+    if (det && idx >= 0 && idx < categoryCatalog.length) {
+      det.category = categoryCatalog[idx];
+      det.categoryScore = score;
+    }
+  }
+  for (const [ownerId, emb] of maps.catEmbs) {
+    const det = owners[ownerId];
+    if (det) det.categoryEmbedding = emb;
+  }
 }
 async function readSessionsStreaming(file, videos, skeletons, identities, captureRaw = false, labelsPath = "slp-data.slp", nFrames = null) {
   try {
@@ -21776,8 +22477,8 @@ async function readFormat3Streaming(file, labelsPath, formatId, tables) {
     checkPoseTables({
       frames: framesData,
       instances: instancesData,
-      nPoints: columnLength(pointsData),
-      nPredPoints: predPointsData ? columnLength(predPointsData) : null,
+      nPoints: pointRowCount(pointsData),
+      nPredPoints: predPointsData ? pointRowCount(predPointsData) : null,
       nVideos: tables.nVideos,
       labelsPath
     });
@@ -21805,10 +22506,10 @@ async function readFormat3Streaming(file, labelsPath, formatId, tables) {
   const pointMetadata = await readMetadataColumnsStreaming(
     file,
     "points",
-    columnLength(pointsData),
+    pointRowCount(pointsData),
     labelsPath
   );
-  const nPredPoints = predPointsData ? columnLength(predPointsData) : root.includes("pred_points") && (await membersStreaming(file, "pred_points", "Dataset")).includes("x") ? (await file.getDatasetMeta("pred_points/x")).shape?.[0] ?? 0 : 0;
+  const nPredPoints = predPointsData ? pointRowCount(predPointsData) : root.includes("pred_points") && (await membersStreaming(file, "pred_points", "Dataset")).includes("x") ? (await file.getDatasetMeta("pred_points/x")).shape?.[0] ?? 0 : 0;
   const predPointMetadata = root.includes("pred_points") ? await readMetadataColumnsStreaming(
     file,
     "pred_points",
@@ -22057,6 +22758,9 @@ function buildLabeledFrames(options) {
   const videoIdToIndex = buildVideoIdMap(framesData, videos);
   const instanceById = options.instanceRows ?? /* @__PURE__ */ new Map();
   const fromPredictedPairs = [];
+  const deferredPoints = deferredTableOf(pointsData);
+  const deferredPredPoints = deferredTableOf(predPointsData);
+  const NO_POINTS = {};
   for (let frameIdx = 0; frameIdx < frameIds.length; frameIdx += 1) {
     const rawVideoId = Number(framesData.video?.[frameIdx] ?? 0);
     const videoIndex = videoIdToIndex.get(rawVideoId) ?? rawVideoId;
@@ -22102,15 +22806,16 @@ function buildLabeledFrames(options) {
       let instance;
       if (instanceType === 0) {
         instance = Instance._fromColumns({
-          columns: pointsData,
-          start: pointStart,
-          end: pointEnd,
+          columns: deferredPoints ? NO_POINTS : pointsData,
+          start: deferredPoints ? 0 : pointStart,
+          end: deferredPoints ? 0 : pointEnd,
           skeleton,
           track,
           trackingScore,
           metadata,
           pointMetadata: pointMetadataOf(pointMetadata, pointStart, pointEnd)
         });
+        deferredPoints?.adopt(instance, pointStart, pointEnd);
         if (formatId < 1.1) {
           instance.points.forEach((point) => {
             point.xy = [point.xy[0] - 0.5, point.xy[1] - 0.5];
@@ -22121,9 +22826,9 @@ function buildLabeledFrames(options) {
         }
       } else {
         instance = PredictedInstance._fromColumns({
-          columns: predPointsData,
-          start: pointStart,
-          end: pointEnd,
+          columns: deferredPredPoints ? NO_POINTS : predPointsData,
+          start: deferredPredPoints ? 0 : pointStart,
+          end: deferredPredPoints ? 0 : pointEnd,
           skeleton,
           track,
           score,
@@ -22135,6 +22840,7 @@ function buildLabeledFrames(options) {
             pointEnd
           )
         });
+        deferredPredPoints?.adopt(instance, pointStart, pointEnd);
         if (formatId < 1.1) {
           instance.points.forEach((point) => {
             point.xy = [point.xy[0] - 0.5, point.xy[1] - 0.5];
@@ -22673,6 +23379,9 @@ var ExportCancelled = class extends Error {
   }
 };
 function refuseViewOnly(source) {
+  if (source?.pointsLoader && !source.pointsLoader.isDone) {
+    throw new SlpPointsPendingError();
+  }
   const sourceFormat = source?.sourceFormat;
   if (sourceFormat?.access === "view") throw new SlpViewOnlyError(sourceFormat);
   for (const record of sessionRecords(source?.sessions ?? [])) {
@@ -25456,16 +26165,16 @@ function writeIdentities(file, identities) {
   }
 }
 var OWNER_INSTANCE = 0;
-var OWNER_CENTROID = 2;
+var OWNER_CENTROID2 = 2;
 var OWNER_MASK = 3;
-var OWNER_BBOX = 4;
+var OWNER_BBOX2 = 4;
 var OWNER_ROI = 5;
 function ownerCollections(c) {
   return [
     [OWNER_INSTANCE, c.instance],
-    [OWNER_CENTROID, c.centroid],
+    [OWNER_CENTROID2, c.centroid],
     [OWNER_MASK, c.mask],
-    [OWNER_BBOX, c.bbox],
+    [OWNER_BBOX2, c.bbox],
     [OWNER_ROI, c.roi]
   ];
 }
@@ -29064,9 +29773,9 @@ var POINT_STATE_VISIBLE = 2;
 var POINT_STATE_ABSENT = 3;
 var POINT_STATE_NAMES = ["unlabeled", "occluded", "visible", "absent"];
 var OWNER_INSTANCE2 = 0;
-var OWNER_CENTROID2 = 2;
+var OWNER_CENTROID3 = 2;
 var OWNER_MASK2 = 3;
-var OWNER_BBOX2 = 4;
+var OWNER_BBOX3 = 4;
 var OWNER_ROI2 = 5;
 var PRESETS = {
   // Standard: (frame, track, node, xy) - intuitive Python indexing.
@@ -30718,13 +31427,13 @@ async function readLabels(filename, options) {
           if (oType === OWNER_INSTANCE2) {
             const inst = resolveInstanceSlot(oFrame, oIdx);
             if (inst) assign(inst, emb);
-          } else if (oType === OWNER_CENTROID2) {
+          } else if (oType === OWNER_CENTROID3) {
             const det = readCentroidsList[oIdx];
             if (det) assign(det, emb);
           } else if (oType === OWNER_MASK2) {
             const det = readMasksList[oIdx];
             if (det) assign(det, emb);
-          } else if (oType === OWNER_BBOX2) {
+          } else if (oType === OWNER_BBOX3) {
             const det = readBboxesList[oIdx];
             if (det) assign(det, emb);
           } else if (oType === OWNER_ROI2) {
@@ -32588,13 +33297,13 @@ async function writeLabelsToBytes(labels, options) {
           }
         }
         for (let i = 0; i < centroids.length; i++) {
-          add(OWNER_CENTROID2, -1, i, getter(centroids[i].det));
+          add(OWNER_CENTROID3, -1, i, getter(centroids[i].det));
         }
         for (let i = 0; i < masks.length; i++) {
           add(OWNER_MASK2, -1, i, getter(masks[i].det));
         }
         for (let i = 0; i < bboxes.length; i++) {
-          add(OWNER_BBOX2, -1, i, getter(bboxes[i].det));
+          add(OWNER_BBOX3, -1, i, getter(bboxes[i].det));
         }
         for (let i = 0; i < rois.length; i++) {
           add(OWNER_ROI2, -1, i, getter(rois[i].det));
@@ -36505,6 +37214,7 @@ async function loadSlp(source, options) {
           lazy,
           repairPointSpans: options?.repairPointSpans,
           format3: options?.format3,
+          deferPoints: lazy ? false : options?.deferPoints,
           ...legacyPoints
         },
         streamMode,
@@ -38937,6 +39647,8 @@ export {
   TIFF_EXTENSIONS,
   createVideoBackend,
   SlpPointSpanError,
+  SlpPointsPendingError,
+  DeferredPointLoader,
   StreamingIncompleteError,
   readSlpStreaming,
   V3_DEFAULTS_ENV,

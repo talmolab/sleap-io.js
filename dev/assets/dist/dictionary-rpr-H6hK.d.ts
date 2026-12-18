@@ -3262,6 +3262,219 @@ declare class SlpViewOnlyError extends Error {
 }
 
 /**
+ * Deferred point tables: open a large SLP file from its small tables, and
+ * read the points in the background.
+ *
+ * In a predictions file the `/pred_points` table is nearly all of the file
+ * (a 747-node skeleton over 120,000 frames is 2.3 GB of points), while the
+ * tables that say what the file holds (`/frames`, `/instances`, the videos,
+ * the skeleton) are a few megabytes. With `deferPoints`, the streaming
+ * reader reads only those, and builds every frame and instance right away.
+ * Each instance's point arrays are views into one buffer per table
+ * ({@link DeferredPointTable}), which starts out empty (coordinates and
+ * scores `NaN`, nothing visible) and is filled, block by block, by a
+ * {@link DeferredPointLoader}. An instance therefore shows its points as soon
+ * as its block has been read, with no copy and no second object.
+ *
+ * The loader reads the blocks a caller asks for first ({@link
+ * DeferredPointLoader.prioritize}, for the frames on screen) and the rest in
+ * file order. Until it is done ({@link DeferredPointLoader.done}) the labels
+ * are incomplete: the SLP writers refuse them.
+ *
+ * Only tables in the format 3.0 layout (one dataset per column) are
+ * deferred. This module has no HDF5 dependency: it reads through a
+ * {@link PointColumnReader}.
+ */
+
+/** Reads rows `[start, end)` of one column of a point table. */
+type PointColumnReader = (table: "points" | "pred_points", column: string, start: number, end: number) => Promise<ArrayLike<unknown>>;
+/**
+ * Marks the stand-in a reader passes around for a deferred point table, in
+ * place of its columns (see {@link deferredTableOf}).
+ */
+declare const DEFERRED_POINTS: unique symbol;
+/**
+ * The stand-in for a deferred table's columns: no columns, the table itself
+ * under {@link DEFERRED_POINTS}, and `length` for the row count.
+ */
+type DeferredPointColumns = Record<string, never> & {
+    [DEFERRED_POINTS]: DeferredPointTable;
+};
+/**
+ * One point table (`/points` or `/pred_points`) whose rows are read on
+ * demand. Holds the table's buffers; instances view their own rows of them.
+ */
+declare class DeferredPointTable {
+    readonly name: "points" | "pred_points";
+    readonly rows: number;
+    /** The known columns the file's table has. */
+    readonly columns: ReadonlySet<string>;
+    /** Interleaved `[x0, y0, x1, y1, ...]`, `NaN` until read. */
+    xy: Float64Array;
+    visible: Uint8Array;
+    complete: Uint8Array;
+    /** `labeled | visible`, allocated when the table has a `labeled` column. */
+    labeled: Uint8Array | null;
+    /** Point scores (`/pred_points` only), `NaN` until read. */
+    score: Float64Array | null;
+    readonly blockCount: number;
+    /** Per block: 0 not read, 1 read. */
+    private readonly blockRead;
+    private readBlocks;
+    /** Rows read so far. */
+    loadedRows: number;
+    /** Unlabelled points (`labeled` and `visible` both false) read so far. */
+    unlabeled: number;
+    private ownerStart;
+    private ownerEnd;
+    private owners;
+    private ownersSorted;
+    /**
+     * @param empty Buffers already filled with `NaN` for `xy` (`2 * rows`
+     *   values) and `score` (`rows` values), as {@link create} makes them off
+     *   the main thread. Without them the constructor fills its own.
+     */
+    constructor(name: "points" | "pred_points", rows: number, columns: Iterable<string>, empty?: {
+        xy: Float64Array;
+        score: Float64Array | null;
+    });
+    /**
+     * A table whose empty buffers were filled off the main thread when that is
+     * possible and worth it (see {@link nanFilled}): filling 2.3 GB of them took
+     * half a second of the thread everything else runs on.
+     */
+    static create(name: "points" | "pred_points", rows: number, columns: Iterable<string>): Promise<DeferredPointTable>;
+    /** The stand-in the frame builders take in place of this table's columns. */
+    asColumns(): DeferredPointColumns;
+    /**
+     * Point `instance`'s arrays at rows `[start, end)` of this table. The rows
+     * are clamped to the table, as a read of the columns would be.
+     */
+    adopt(instance: Instance, start: number, end: number): void;
+    /**
+     * Let go of the table's buffers, and of every instance's view of them (an
+     * instance that still viewed the table is left with no points). For labels
+     * that are being discarded: something else may keep the labels reachable for
+     * a while (an event handler of the view that showed them), and without this
+     * the buffers, which are nearly all of their memory, stay with them.
+     */
+    release(): void;
+    /** Whether `instance`'s arrays still view this table (not since replaced). */
+    views(instance: Instance): boolean;
+    /** The rows `instance` views, or `null` when it does not view this table. */
+    rowsOf(instance: Instance): [number, number] | null;
+    /** Whether every row of `[start, end)` has been read. */
+    isRead(start: number, end: number): boolean;
+    /** Whether every block has been read. */
+    get allRead(): boolean;
+    /**
+     * The first run of unread blocks at or after block `from`, at most
+     * `maxBlocks` long and ending before block `limit`, as `[first, end)`
+     * blocks; `null` when there is none.
+     */
+    nextUnread(from: number, maxBlocks: number, limit?: number): [number, number] | null;
+    /** The row range of blocks `[first, end)`. */
+    blockRows(first: number, end: number): [number, number];
+    /**
+     * Store the columns read for blocks `[first, end)`. Missing optional
+     * columns keep their defaults, as Python sleap-io reads them (`visible` and
+     * `verified` false, `labeled` true, `score` NaN).
+     */
+    apply(first: number, end: number, columns: Record<string, ArrayLike<unknown> | undefined>): void;
+    /**
+     * Give each instance in rows `[start, stop)` that has an unlabelled point
+     * its `labeled` view. Instances keep `_labeled` null otherwise, which is how
+     * the readers leave an instance whose points are all labelled.
+     */
+    private markUnlabeled;
+    private sortOwners;
+}
+/** Reported by {@link DeferredPointLoader.onProgress} after each read. */
+interface DeferredPointsProgress {
+    /** Point rows read so far, over all deferred tables. */
+    loadedRows: number;
+    totalRows: number;
+    /** The table and rows just read. */
+    table: "points" | "pred_points";
+    startRow: number;
+    endRow: number;
+    /** Whether everything has now been read. */
+    done: boolean;
+}
+/** Thrown by a writer given labels whose points are still being read. */
+declare class SlpPointsPendingError extends Error {
+    constructor();
+}
+/**
+ * Reads the deferred point tables of one file: first what
+ * {@link prioritize} asks for, then the rest in file order.
+ */
+declare class DeferredPointLoader {
+    readonly tables: readonly DeferredPointTable[];
+    readonly totalRows: number;
+    /** Resolves once every row is read; rejects when a read fails. */
+    readonly done: Promise<void>;
+    /** The error that stopped the loader, if a read failed. */
+    error: unknown;
+    private read;
+    private resolveDone;
+    private rejectDone;
+    private finished;
+    private cancelled;
+    private released;
+    private running;
+    private listeners;
+    /** Requested rows, by table, most recent request first. */
+    private wanted;
+    private cursor;
+    private runBlocks;
+    constructor(tables: DeferredPointTable[], read: PointColumnReader);
+    /** Whether every row has been read (and the points not since released). */
+    get isDone(): boolean;
+    /** Whether the loader has stopped: done, failed or cancelled. */
+    get isSettled(): boolean;
+    /** Point rows read so far, over all deferred tables. */
+    get loadedRows(): number;
+    /** Call `listener` after each read. Returns a function that removes it. */
+    onProgress(listener: (progress: DeferredPointsProgress) => void): () => void;
+    /** Whether all of `instance`'s points have been read. */
+    isLoaded(instance: Instance): boolean;
+    /** Whether all the points of every instance in `instances` have been read. */
+    areLoaded(instances: Iterable<Instance>): boolean;
+    /**
+     * Read the points of `instances` next, before the rest of the file. A new
+     * call replaces what an earlier one asked for and has not been read yet.
+     * Give the instances in the order they are needed.
+     */
+    prioritize(instances: Iterable<Instance>): void;
+    /**
+     * Resolves once the points of `instances` have been read (they are read
+     * next, see {@link prioritize}); rejects if the loader fails or is
+     * cancelled first.
+     */
+    whenLoaded(instances: Iterable<Instance>): Promise<void>;
+    /** Start reading. Called by the reader; safe to call again. */
+    start(): void;
+    /**
+     * Stop reading. The rows not read yet stay empty, `done` rejects, and the
+     * labels stay incomplete: for labels that are being discarded.
+     */
+    cancel(): void;
+    /**
+     * Stop reading and free the point buffers, for labels that are being
+     * discarded (see `DeferredPointTable.release`). The instances are left
+     * with no points, and the labels can no longer be saved: `isDone` is false
+     * from here on.
+     */
+    release(): void;
+    /** The next blocks to read: a requested run first, else the file's order. */
+    private nextRun;
+    private run;
+    private emit;
+    private finish;
+}
+
+/**
  * Unknown table columns kept from a format 3.0 file, to write them back.
  *
  * A newer writer may add columns to a table (for example `/points`, `/frames`
@@ -3640,6 +3853,16 @@ declare class Labels {
      * then patch it as a 2.x file.
      */
     sourceFormat: SlpSourceFormat | null;
+    /**
+     * Set when the labels were opened with the streaming reader's
+     * `deferPoints`: the loader that reads their points in the background.
+     * Until `pointsLoader.done` resolves, instances whose points have not been
+     * read hold `NaN` coordinates and no visible point, and the SLP writers
+     * refuse the labels (`SlpPointsPendingError`). `null` for labels read
+     * in full. Not carried by {@link copy} or {@link extract}, which copy the
+     * points as they are: await `done` first.
+     */
+    pointsLoader: DeferredPointLoader | null;
     /**
      * The SLP layout these labels were last saved to their source file in
      * (`"v2"` or `"v3"`), or `null` (updated only by a save marked with
@@ -4400,4 +4623,4 @@ declare function toDict(labels: Labels, options?: {
 }): LabelsDict;
 declare function fromDict(data: LabelsDict): Labels;
 
-export { TrackMatcher as $, checkPointMetadata as A, BoundingBox as B, Centroid as C, copyPointMetadata as D, Edge as E, FrameGroup as F, isMissingPointValue as G, type HdfFilterInfo as H, Instance as I, remapPointMetadata as J, SkeletonMatchMethod as K, LOSSLESS_FORMAT3_ASKS as L, type MetadataKindsByTable as M, Node as N, InstanceMatchMethod as O, type PreviewMetadata as P, TrackMatchMethod as Q, ROI as R, Skeleton as S, Track as T, UserROI as U, Video as V, VideoMatchMethod as W, FrameStrategy as X, ErrorMode as Y, SkeletonMatcher as Z, InstanceMatcher as _, type Format3Summary as a, RecordingSession as a$, VideoMatcher as a0, ConflictResolution as a1, MergeError as a2, SkeletonMismatchError as a3, MergeResult as a4, MatchResult as a5, MergeProgressBar as a6, STRUCTURE_SKELETON_MATCHER as a7, SUBSET_SKELETON_MATCHER as a8, OVERLAP_SKELETON_MATCHER as a9, predictedPointsEmpty as aA, clonePoint as aB, pointsFromArray as aC, predictedPointsFromArray as aD, PointView as aE, pointsFromDict as aF, predictedPointsFromDict as aG, type NodeOrIndex as aH, EXISTS_TTL_MS as aI, type CropOptions as aJ, resolveCropRect as aK, type VideoBackendErrorKind as aL, type VideoBackendError as aM, SuggestionFrame as aN, PREVIEW_FORMAT_VERSION as aO, DEFAULT_PREVIEW_MAX_SIZE as aP, DEFAULT_PREVIEW_QUALITY as aQ, type PreviewFrameOptions as aR, PreviewFrame as aS, type EncodePreviewOptions as aT, encodePreviewJpeg as aU, createPreviewFrameFromPixels as aV, createPreviewFrameFromVideoFrame as aW, rodriguesTransformation as aX, Camera as aY, CameraGroup as aZ, InstanceGroup as a_, DUPLICATE_MATCHER as aa, IOU_MATCHER as ab, IDENTITY_INSTANCE_MATCHER as ac, NAME_TRACK_MATCHER as ad, IDENTITY_TRACK_MATCHER as ae, AUTO_VIDEO_MATCHER as af, PATH_VIDEO_MATCHER as ag, BASENAME_VIDEO_MATCHER as ah, IMAGE_DEDUP_VIDEO_MATCHER as ai, SHAPE_VIDEO_MATCHER as aj, setFsResolver as ak, type FsResolver as al, type MergeStrategy as am, _relinkFromPredicted as an, _annotationCentroidXy as ao, _findAnnotationMatches as ap, _findAnnotationLinkMatches as aq, _resolveMergedIsNegative as ar, _registerCentroidFactory as as, _registerBboxFactory as at, type Point as au, type PredictedPoint as av, type PointsArray as aw, type PredictedPointsArray as ax, type PointColumns as ay, pointsEmpty as az, Symmetry as b, type RawFrame as b$, injectSessionFrameResolver as b0, cloneRecordingSession as b1, makeCameraFromDict as b2, Identity as b3, Category as b4, Embedding as b5, Instance3D as b6, PredictedInstance3D as b7, LazyDataStore as b8, LazyFrameList as b9, UserCentroid as bA, PredictedCentroid as bB, type LabelImageObjectInfo as bC, type LabelImageOptions as bD, UserLabelImage as bE, PredictedLabelImage as bF, normalizeLabelIds as bG, type VideoFrame as bH, type GetFrameOptions as bI, type VideoCacheOptions as bJ, type PixelDtype as bK, type PixelTypedArray as bL, type RawPixelFrame as bM, type GetRawFrameOptions as bN, type VideoBackend as bO, type LabelsDict as bP, toDict as bQ, fromDict as bR, cropPoints as bS, uncropPoints as bT, type CropRect as bU, type FlatPoints as bV, type PointPairs as bW, cropFrame as bX, detectGrayscale as bY, grayscaleFrame as bZ, type FrameLike as b_, _registerMaskFactory as ba, AnnotationType as bb, type Geometry as bc, type ROIOptions as bd, rasterizeGeometry as be, encodeWkb as bf, decodeWkb as bg, PredictedROI as bh, encodeRle as bi, decodeRle as bj, resizeNearest as bk, traceMaskContours as bl, groupRingsIntoPolygons as bm, type SegmentationMaskOptions as bn, type UserSegmentationMaskOptions as bo, UserSegmentationMask as bp, PredictedSegmentationMask as bq, type BboxPadding as br, type BboxFromInstanceOptions as bs, type BoundingBoxOptions as bt, UserBoundingBox as bu, PredictedBoundingBox as bv, normalizeCentroidSource as bw, getCentroidSkeleton as bx, CENTROID_SKELETON as by, type CentroidOptions as bz, SlpFormatError as c, type Fill as c0, type RangeSource as c1, type MetadataColumn as c2, type MetadataKind as c3, SLP_FORMAT_ID_LIMIT as d, SLP_SUPPORTED_FEATURES as e, SlpFormat3ChoiceError as f, SlpViewOnlyError as g, SlpTableError as h, SlpReadError as i, type Format3Access as j, type Format3Option as k, type MetadataTableName as l, type SlpSourceFormat as m, Labels as n, LabeledFrame as o, LabelsSet as p, PredictedInstance as q, LabelImage as r, SegmentationMask as s, LEGACY_HIDDEN_MODES as t, type LegacyHidden as u, type LegacyPointsOptions as v, type PointMetadata as w, type PointMetadataValues as x, type RecordMetadata as y, type RecordMetadataValue as z };
+export { ErrorMode as $, type RecordMetadata as A, BoundingBox as B, Centroid as C, DeferredPointLoader as D, Edge as E, FrameGroup as F, type RecordMetadataValue as G, type HdfFilterInfo as H, Instance as I, checkPointMetadata as J, copyPointMetadata as K, LOSSLESS_FORMAT3_ASKS as L, type MetadataKindsByTable as M, Node as N, isMissingPointValue as O, type PreviewMetadata as P, remapPointMetadata as Q, ROI as R, Skeleton as S, Track as T, UserROI as U, Video as V, SkeletonMatchMethod as W, InstanceMatchMethod as X, TrackMatchMethod as Y, VideoMatchMethod as Z, FrameStrategy as _, type Format3Summary as a, Camera as a$, SkeletonMatcher as a0, InstanceMatcher as a1, TrackMatcher as a2, VideoMatcher as a3, ConflictResolution as a4, MergeError as a5, SkeletonMismatchError as a6, MergeResult as a7, MatchResult as a8, MergeProgressBar as a9, type PredictedPointsArray as aA, type PointColumns as aB, pointsEmpty as aC, predictedPointsEmpty as aD, clonePoint as aE, pointsFromArray as aF, predictedPointsFromArray as aG, PointView as aH, pointsFromDict as aI, predictedPointsFromDict as aJ, type NodeOrIndex as aK, EXISTS_TTL_MS as aL, type CropOptions as aM, resolveCropRect as aN, type VideoBackendErrorKind as aO, type VideoBackendError as aP, SuggestionFrame as aQ, PREVIEW_FORMAT_VERSION as aR, DEFAULT_PREVIEW_MAX_SIZE as aS, DEFAULT_PREVIEW_QUALITY as aT, type PreviewFrameOptions as aU, PreviewFrame as aV, type EncodePreviewOptions as aW, encodePreviewJpeg as aX, createPreviewFrameFromPixels as aY, createPreviewFrameFromVideoFrame as aZ, rodriguesTransformation as a_, STRUCTURE_SKELETON_MATCHER as aa, SUBSET_SKELETON_MATCHER as ab, OVERLAP_SKELETON_MATCHER as ac, DUPLICATE_MATCHER as ad, IOU_MATCHER as ae, IDENTITY_INSTANCE_MATCHER as af, NAME_TRACK_MATCHER as ag, IDENTITY_TRACK_MATCHER as ah, AUTO_VIDEO_MATCHER as ai, PATH_VIDEO_MATCHER as aj, BASENAME_VIDEO_MATCHER as ak, IMAGE_DEDUP_VIDEO_MATCHER as al, SHAPE_VIDEO_MATCHER as am, setFsResolver as an, type FsResolver as ao, type MergeStrategy as ap, _relinkFromPredicted as aq, _annotationCentroidXy as ar, _findAnnotationMatches as as, _findAnnotationLinkMatches as at, _resolveMergedIsNegative as au, _registerCentroidFactory as av, _registerBboxFactory as aw, type Point as ax, type PredictedPoint as ay, type PointsArray as az, Symmetry as b, detectGrayscale as b$, CameraGroup as b0, InstanceGroup as b1, RecordingSession as b2, injectSessionFrameResolver as b3, cloneRecordingSession as b4, makeCameraFromDict as b5, Identity as b6, Category as b7, Embedding as b8, Instance3D as b9, getCentroidSkeleton as bA, CENTROID_SKELETON as bB, type CentroidOptions as bC, UserCentroid as bD, PredictedCentroid as bE, type LabelImageObjectInfo as bF, type LabelImageOptions as bG, UserLabelImage as bH, PredictedLabelImage as bI, normalizeLabelIds as bJ, type VideoFrame as bK, type GetFrameOptions as bL, type VideoCacheOptions as bM, type PixelDtype as bN, type PixelTypedArray as bO, type RawPixelFrame as bP, type GetRawFrameOptions as bQ, type VideoBackend as bR, type LabelsDict as bS, toDict as bT, fromDict as bU, cropPoints as bV, uncropPoints as bW, type CropRect as bX, type FlatPoints as bY, type PointPairs as bZ, cropFrame as b_, PredictedInstance3D as ba, LazyDataStore as bb, LazyFrameList as bc, _registerMaskFactory as bd, AnnotationType as be, type Geometry as bf, type ROIOptions as bg, rasterizeGeometry as bh, encodeWkb as bi, decodeWkb as bj, PredictedROI as bk, encodeRle as bl, decodeRle as bm, resizeNearest as bn, traceMaskContours as bo, groupRingsIntoPolygons as bp, type SegmentationMaskOptions as bq, type UserSegmentationMaskOptions as br, UserSegmentationMask as bs, PredictedSegmentationMask as bt, type BboxPadding as bu, type BboxFromInstanceOptions as bv, type BoundingBoxOptions as bw, UserBoundingBox as bx, PredictedBoundingBox as by, normalizeCentroidSource as bz, SlpFormatError as c, grayscaleFrame as c0, type FrameLike as c1, type RawFrame as c2, type Fill as c3, type RangeSource as c4, type MetadataColumn as c5, type MetadataKind as c6, SLP_FORMAT_ID_LIMIT as d, SLP_SUPPORTED_FEATURES as e, SlpFormat3ChoiceError as f, SlpViewOnlyError as g, SlpTableError as h, SlpReadError as i, type Format3Access as j, type Format3Option as k, type MetadataTableName as l, type SlpSourceFormat as m, Labels as n, LabeledFrame as o, LabelsSet as p, PredictedInstance as q, LabelImage as r, SegmentationMask as s, SlpPointsPendingError as t, type DeferredPointsProgress as u, LEGACY_HIDDEN_MODES as v, type LegacyHidden as w, type LegacyPointsOptions as x, type PointMetadata as y, type PointMetadataValues as z };

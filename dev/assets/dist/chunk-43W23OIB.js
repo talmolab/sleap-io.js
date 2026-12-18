@@ -7445,12 +7445,19 @@ var STREAMING_UNREAD_TOP_LEVEL = [
   "label_image_score_maps"
 ];
 var OWNER_INSTANCE = 0;
+var OWNER_CENTROID = 2;
+var OWNER_BBOX = 4;
+var STREAMING_OWNER_TYPES = [
+  OWNER_INSTANCE,
+  OWNER_CENTROID,
+  OWNER_BBOX
+];
 function streamingUnreadMembers(options) {
   const out = STREAMING_UNREAD_TOP_LEVEL.filter(
     (name) => options.root.includes(name)
   );
   for (const [path, types] of Object.entries(options.owners)) {
-    if (types === null || types.some((t) => t !== OWNER_INSTANCE)) {
+    if (types === null || types.some((t) => !STREAMING_OWNER_TYPES.includes(t))) {
       out.push(path);
     }
   }
@@ -7658,5 +7665,7 @@ export {
   reconstructInstance3D,
   reconstructColumnarFrameGroups,
   resolveIdentity,
+  OWNER_CENTROID,
+  OWNER_BBOX,
   streamingUnreadMembers
 };

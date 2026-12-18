@@ -11,6 +11,7 @@ import {
   ConflictResolution,
   CropVideoBackend,
   DUPLICATE_MATCHER,
+  DeferredPointLoader,
   EMBED_IMAGE_FORMATS,
   EXISTS_TTL_MS,
   Embedding,
@@ -69,6 +70,7 @@ import {
   SkeletonMatcher,
   SkeletonMismatchError,
   SlpPointSpanError,
+  SlpPointsPendingError,
   SlpStreamWriter,
   StreamingH5File,
   StreamingH5Writer,
@@ -268,7 +270,7 @@ import {
   writeGeoJSON,
   writeLabelTablesInPlace,
   writeSkeletonJson
-} from "./chunk-PNPETATN.js";
+} from "./chunk-A3L2BJVW.js";
 import {
   BlobByteSource,
   Camera,
@@ -337,7 +339,7 @@ import {
   setFileByteSourceFactory,
   setSourceAccess,
   sourceMarkOf
-} from "./chunk-TIFRMDRU.js";
+} from "./chunk-43W23OIB.js";
 import {
   DEFAULT_MAX_BYTES,
   checkDownloadHost,
@@ -387,6 +389,7 @@ export {
   DEFAULT_PREVIEW_MAX_SIZE,
   DEFAULT_PREVIEW_QUALITY,
   DUPLICATE_MATCHER,
+  DeferredPointLoader,
   EMBED_IMAGE_FORMATS,
   EXISTS_TTL_MS,
   Edge,
@@ -470,6 +473,7 @@ export {
   SlpFormat3ChoiceError,
   SlpFormatError,
   SlpPointSpanError,
+  SlpPointsPendingError,
   SlpReadError,
   SlpStreamWriter,
   SlpTableError,
