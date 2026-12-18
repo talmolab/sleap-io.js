@@ -2,7 +2,7 @@
  * What the streaming reader (`readSlpStreaming`) does not read, which the
  * in-memory and lazy readers do: ROIs, masks and label images in any layout,
  * and the identity and category links and embeddings of detections other than
- * instances. Shared by the streaming reader (for its format 3.0 summary and to
+ * instances, centroids and bounding boxes. Shared by the streaming reader (for its format 3.0 summary and to
  * let `loadSlp` fall back to the in-memory reader) and the lite reader (so an
  * application can learn it before a full read). No HDF5 dependency.
  */
@@ -33,6 +33,20 @@ export const STREAMING_UNREAD_TOP_LEVEL: readonly string[] = [
 
 /** Owner type of an instance in links and embeddings (Python's OWNER_INSTANCE). */
 const OWNER_INSTANCE = 0;
+/** Owner type of a centroid in links and embeddings (Python's OWNER_CENTROID). */
+export const OWNER_CENTROID = 2;
+/** Owner type of a bounding box in links and embeddings (Python's OWNER_BBOX). */
+export const OWNER_BBOX = 4;
+
+/**
+ * Owner types whose links and embeddings the streaming reader reads: those of
+ * the detections it builds (instances, centroids and bounding boxes).
+ */
+const STREAMING_OWNER_TYPES: readonly number[] = [
+  OWNER_INSTANCE,
+  OWNER_CENTROID,
+  OWNER_BBOX,
+];
 
 /**
  * What a file holds that the streaming reader does not read, as paths.
@@ -51,7 +65,10 @@ export function streamingUnreadMembers(options: {
     options.root.includes(name),
   );
   for (const [path, types] of Object.entries(options.owners)) {
-    if (types === null || types.some((t) => t !== OWNER_INSTANCE)) {
+    if (
+      types === null ||
+      types.some((t) => !STREAMING_OWNER_TYPES.includes(t))
+    ) {
       out.push(path);
     }
   }

@@ -1,3 +1,4 @@
+import { SlpPointsPendingError } from "./deferred-points.js";
 import { Labels } from "../../model/labels.js";
 import { type Instance, PredictedInstance } from "../../model/instance.js";
 import type { Track } from "../../model/instance.js";
@@ -293,10 +294,19 @@ export type UnlabeledAs = "error" | "absent";
  */
 export function refuseViewOnly(
   source:
-    | { sourceFormat?: SlpSourceFormat | null; sessions?: RecordingSession[] }
+    | {
+        sourceFormat?: SlpSourceFormat | null;
+        sessions?: RecordingSession[];
+        pointsLoader?: { isDone: boolean } | null;
+      }
     | null
     | undefined,
 ): void {
+  // Labels opened with `deferPoints` are incomplete until their points are
+  // read: a save now would write the unread ones as missing.
+  if (source?.pointsLoader && !source.pointsLoader.isDone) {
+    throw new SlpPointsPendingError();
+  }
   const sourceFormat = source?.sourceFormat;
   if (sourceFormat?.access === "view") throw new SlpViewOnlyError(sourceFormat);
   // The frame groups and instance groups of recording sessions, which no

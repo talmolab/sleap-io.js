@@ -73,7 +73,8 @@ function isBrowserWithWorkerSupport(): boolean {
  * Automatically selects the best loading strategy:
  * - Browser with Worker support: uses streaming reader via Web Worker. The
  *   streaming reader does not read ROIs, masks, label images, or links and
- *   embeddings of detections other than instances. In the default `"auto"`
+ *   embeddings of detections other than instances, centroids and bounding
+ *   boxes. In the default `"auto"`
  *   stream mode, a file in SLP format 3.0 that holds any of those is read with
  *   the standard reader on the main thread instead, so nothing is lost: the
  *   whole file is read into memory (a URL is downloaded whole, a `File` read
@@ -140,6 +141,14 @@ export async function loadSlp(
      * decoded-frame cache, so there it has no effect.
      */
     videoCache?: VideoBackendCacheOptions;
+    /**
+     * Open a large format 3.0 file from its small tables and read the points
+     * in the background (`labels.pointsLoader`); see
+     * `StreamingSlpOptions.deferPoints`. Applies where the streaming reader
+     * reads the file (a browser with Worker support) and `lazy` is off;
+     * ignored otherwise, and the points are read in full. Default `false`.
+     */
+    deferPoints?: boolean | { minRows?: number };
   } & LegacyPointsOptions,
 ): Promise<Labels> {
   // A wrong option is the caller's error: refuse it before reading anything.
@@ -186,6 +195,7 @@ export async function loadSlp(
           lazy,
           repairPointSpans: options?.repairPointSpans,
           format3: options?.format3,
+          deferPoints: lazy ? false : options?.deferPoints,
           ...legacyPoints,
         },
         streamMode,

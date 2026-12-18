@@ -55,7 +55,11 @@ import {
   SlpFormatError,
   withLabelsPath,
 } from "./format-check.js";
-import { streamingUnreadMembers } from "./streaming-coverage.js";
+import {
+  OWNER_BBOX,
+  OWNER_CENTROID,
+  streamingUnreadMembers,
+} from "./streaming-coverage.js";
 import {
   checkLegacyPointsOptions,
   cleanLegacyPointTable,
@@ -160,6 +164,12 @@ import { StreamingHdf5VideoBackend } from "../../video/streaming-hdf5-video.js";
 import { CropVideoBackend } from "../../video/crop-backend.js";
 import { resolveSourceFrameCount } from "./frame-count.js";
 import { checkPointSpans, columnLength } from "./point-spans.js";
+import {
+  DeferredPointLoader,
+  DeferredPointTable,
+  deferredRowCount,
+  deferredTableOf,
+} from "./deferred-points.js";
 import type { CropRect } from "../../transform/points.js";
 import type { Fill } from "../../transform/frame.js";
 
@@ -245,6 +255,24 @@ export interface StreamingSlpOptions extends LegacyPointsOptions {
    * `readSlp`.
    */
   format3?: Format3Option;
+  /**
+   * Open from the small tables and read the points in the background. The
+   * frames and instances are all built before this returns, with empty points
+   * (`NaN`, not visible); `labels.pointsLoader` then fills them in, the
+   * frames it is asked for first (see `DeferredPointLoader`), and the SLP
+   * writers refuse the labels until `labels.pointsLoader.done` resolves. For
+   * predictions files, whose points are nearly all of the file, this opens in
+   * the time it takes to read a few megabytes, and uses a third of the memory
+   * (the points are held once, in their stored types).
+   *
+   * Applies to point tables in the format 3.0 layout with at least
+   * `minRows` rows (default 500,000) and no per-point metadata or unknown
+   * columns; other tables are read in full as always, and `pointsLoader`
+   * stays `null` when no table is deferred. The file's format 3.0 summary
+   * counts no unlabelled points for a deferred table. Can't be combined with
+   * `lazy` or `userInstancesOnly`. Default `false`.
+   */
+  deferPoints?: boolean | { minRows?: number };
   /**
    * For a file in SLP format 3.0: throw {@link StreamingIncompleteError},
    * before reading any table, when it holds content this reader does not read
@@ -641,6 +669,7 @@ export async function readSlpStreaming(
         cleanLegacyPoints: options?.cleanLegacyPoints,
         legacyHidden: options?.legacyHidden,
       },
+      options?.deferPoints ?? false,
     );
   } catch (e) {
     // A failed read returns no Labels, so no video backend can need the file.
@@ -653,7 +682,14 @@ export async function readSlpStreaming(
   // deferred (lazyVideoMetadata), whose per-video backends read frame data on
   // demand from this same StreamingH5File. Only close for pure metadata reads.
   if (!openVideos && !lazyVideoMetadata) {
-    await file.close();
+    const loader = labels.pointsLoader;
+    if (loader && !loader.isSettled) {
+      // The loader reads the points from this file: close it when it stops.
+      const close = () => void file.close().catch(() => {});
+      loader.done.then(close, close);
+    } else {
+      await file.close();
+    }
   }
   return labels;
 }
@@ -680,12 +716,19 @@ export async function readFromStreamingFile(
   format3Choice?: Format3Option,
   failIfIncomplete: boolean = false,
   legacyPoints?: LegacyPointsOptions,
+  deferPoints: boolean | { minRows?: number } = false,
 ): Promise<Labels> {
   checkFormat3Option(format3Choice);
   const legacy = checkLegacyPointsOptions(legacyPoints);
   if (lazy && userInstancesOnly) {
     throw new Error(
       "readSlpStreaming: userInstancesOnly can't be combined with lazy",
+    );
+  }
+  if (deferPoints && (lazy || userInstancesOnly)) {
+    throw new Error(
+      "readSlpStreaming: deferPoints can't be combined with lazy or " +
+        "userInstancesOnly",
     );
   }
   // Stage-level progress. The orchestration in this function runs on the MAIN
@@ -804,16 +847,45 @@ export async function readFromStreamingFile(
   report(4);
   const readTable = (table: PoseTableName) =>
     readPoseTableStreaming(file, table, formatId, labelsPath);
+  // With `deferPoints`, a large 3.0 point table is not read here: its
+  // instances view a buffer that `labels.pointsLoader` fills in afterwards.
+  // Whether a table is deferred is decided now, so that its empty buffers
+  // are made ready while the frames and instances are read.
+  const deferMinRows = !deferPoints
+    ? null
+    : deferPoints === true
+      ? DEFER_POINTS_MIN_ROWS
+      : (deferPoints.minRows ?? DEFER_POINTS_MIN_ROWS);
+  const deferring = (table: "points" | "pred_points") => {
+    if (deferMinRows === null || formatId < 3.0) return null;
+    const pending = deferPointTableStreaming(file, table, deferMinRows);
+    // Awaited below; a read that fails first must not leave this unhandled.
+    pending.catch(() => {});
+    return pending;
+  };
+  const deferringTables = {
+    points: deferring("points"),
+    pred_points: deferring("pred_points"),
+  };
   const framesData = await readTable("frames");
   report(5);
   const instancesData = await readTable("instances");
   report(6);
   // Points of a file older than 3.0 are cleaned up as Python sleap-io does
   // (see legacy-points.ts) before anything is built from them.
-  const pointsData = cleanLegacyPointTable(await readTable("points"), legacy);
+  const deferredTables: DeferredPointTable[] = [];
+  const readPointTable = async (table: "points" | "pred_points") => {
+    const deferred = await deferringTables[table];
+    if (deferred) {
+      deferredTables.push(deferred);
+      return deferred.asColumns();
+    }
+    return cleanLegacyPointTable(await readTable(table), legacy);
+  };
+  const pointsData = await readPointTable("points");
   const predPointsData = userInstancesOnly
     ? {}
-    : cleanLegacyPointTable(await readTable("pred_points"), legacy);
+    : await readPointTable("pred_points");
   // With userInstancesOnly the predicted points are not read, but a 3.0
   // file's summary must still count their unlabelled points: fetch only the
   // two flag columns for that.
@@ -844,8 +916,8 @@ export async function readFromStreamingFile(
     instancesData,
     skeletons,
     videos,
-    pointsRowCount: columnLength(pointsData),
-    predPointsRowCount: columnLength(predPointsData),
+    pointsRowCount: pointRowCount(pointsData),
+    predPointsRowCount: pointRowCount(predPointsData),
     repair: repairPointSpans,
     userInstancesOnly,
     labelsPath,
@@ -910,9 +982,21 @@ export async function readFromStreamingFile(
   // Per-detection identity (SLP 2.5) + category (SLP 2.7), OWNER_INSTANCE. Applied
   // directly to concrete instances (non-lazy) or handed to the lazy store for
   // on-demand attach in materializeFrame.
+  // Links and embeddings of centroids and bounding boxes, attached below once
+  // those are read.
+  let otherOwnerLinks = new Map<number, OwnerLinkMaps>();
+  let linkCatalog: string[] = [];
   if (labeledFrames || lazyStore) {
-    const { links, embs, catLinks, catEmbs, categoryCatalog } =
-      await readStreamingInstanceIdentity(file, labelsPath);
+    const { links, embs, catLinks, catEmbs, categoryCatalog, others } =
+      await readStreamingInstanceIdentity(
+        file,
+        labelsPath,
+        // The catalog was just read for `labels.categories`: a long one (a
+        // category per box) is slow to read twice.
+        categories.length > 0 ? categories.map((c) => c.name) : undefined,
+      );
+    otherOwnerLinks = others;
+    linkCatalog = categoryCatalog;
     if (links.size || embs.size || catLinks.size || catEmbs.size) {
       if (labeledFrames) {
         const allInstances = instanceRowLookup(
@@ -975,21 +1059,31 @@ export async function readFromStreamingFile(
     for (const [ann] of tuples) markSource(ann, format3?.sourceFormat);
     return tuples;
   };
-  attachAnnotationTuples<Centroid>(
-    markTuples(await readCentroidsStreaming(file, tracks)),
-    {
-      ...attachCommon,
-      frameList: (lf) => lf.centroids,
-      setLazy: (store, byFrame, undistributed) => {
-        store._centroidByFrame = byFrame;
-        store._undistributedCentroids = undistributed;
-      },
-    },
+  const centroidTuples = await readCentroidsStreaming(file, tracks);
+  attachOwnerLinks(
+    otherOwnerLinks.get(OWNER_CENTROID),
+    centroidTuples.map((t) => t[0]),
+    identities,
+    linkCatalog,
   );
+  attachAnnotationTuples<Centroid>(markTuples(centroidTuples), {
+    ...attachCommon,
+    frameList: (lf) => lf.centroids,
+    setLazy: (store, byFrame, undistributed) => {
+      store._centroidByFrame = byFrame;
+      store._undistributedCentroids = undistributed;
+    },
+  });
   const bboxTuples = await readBboxesStreaming(
     file,
     tracks,
     format3?.bboxMetadata,
+  );
+  attachOwnerLinks(
+    otherOwnerLinks.get(OWNER_BBOX),
+    bboxTuples.map((t) => t[0]),
+    identities,
+    linkCatalog,
   );
   attachAnnotationTuples<BoundingBox>(markTuples(bboxTuples), {
     ...attachCommon,
@@ -1104,8 +1198,8 @@ export async function readFromStreamingFile(
             start: instancesData.point_id_start ?? [],
             end: instancesData.point_id_end ?? [],
           },
-          nPoints: columnLength(pointsData),
-          nPredPoints: columnLength(predPointsData),
+          nPoints: pointRowCount(pointsData),
+          nPredPoints: pointRowCount(predPointsData),
           pointsOf: (inst) => (inst as Instance)._xy,
           ...links,
         },
@@ -1134,7 +1228,61 @@ export async function readFromStreamingFile(
   // resolver now so ref-backed grouping resolves against labels.labeledFrames
   // (or, in lazy mode, the attached _lazyFrameList via frameAt).
   injectSessionFrameResolver(labels);
+  if (deferredTables.length > 0) {
+    const loader = new DeferredPointLoader(
+      deferredTables,
+      async (table, column, start, end) =>
+        (await file.getDatasetValue(`${table}/${column}`, [[start, end]]))
+          .value as ArrayLike<unknown>,
+    );
+    labels.pointsLoader = loader;
+    // The first frame is what a viewer shows first.
+    const first = labels.labeledFrames[0];
+    if (first) loader.prioritize(first.instances);
+    loader.start();
+  }
   return labels;
+}
+
+/** Rows a 3.0 point table needs before `deferPoints: true` defers it. */
+const DEFER_POINTS_MIN_ROWS = 500_000;
+
+/** Row count of a point table, read in full or deferred. */
+function pointRowCount(table: Record<string, unknown>): number {
+  return (
+    deferredRowCount(table) ??
+    columnLength(table as Parameters<typeof columnLength>[0])
+  );
+}
+
+/**
+ * A {@link DeferredPointTable} for a point table to read later (see
+ * `StreamingSlpOptions.deferPoints`), or `null` to read it now: when it is not
+ * in the 3.0 layout, has fewer than `minRows` rows, lacks a required column,
+ * has columns of different lengths (the full read reports those), or holds
+ * per-point metadata or unknown columns, which are read with the rows.
+ */
+async function deferPointTableStreaming(
+  file: StreamingH5File,
+  table: "points" | "pred_points",
+  minRows: number,
+): Promise<DeferredPointTable | null> {
+  if (!file.keys().includes(table)) return null;
+  if (!(await isGroupStreaming(file, table))) return null;
+  const datasets = await membersStreaming(file, table, "Dataset");
+  const groups = await membersStreaming(file, table, "Group");
+  if (groups.length > 0) return null;
+  if (datasets.some((name) => !isKnownPoseColumn(table, name))) return null;
+  if (!datasets.includes("x") || !datasets.includes("y")) return null;
+  let rows = -1;
+  for (const name of datasets) {
+    const shape = (await file.getDatasetMeta(`${table}/${name}`)).shape;
+    if (!shape || shape.length !== 1) return null;
+    if (rows === -1) rows = shape[0];
+    else if (shape[0] !== rows) return null;
+  }
+  if (rows < Math.max(1, minRows)) return null;
+  return DeferredPointTable.create(table, rows, datasets);
 }
 
 /**
@@ -1804,22 +1952,42 @@ async function readCategoriesStreaming(
 async function readStreamingInstanceIdentity(
   file: StreamingH5File,
   labelsPath: string,
+  /** The `/categories/name` catalog, when the caller has read it already. */
+  knownCatalog?: string[],
 ): Promise<{
   links: Map<number, [number, number | null]>;
   embs: Map<number, Embedding>;
   catLinks: Map<number, [number, number | null]>;
   catEmbs: Map<number, Embedding>;
   categoryCatalog: string[];
+  /** The same four maps for the owner types other than instances. */
+  others: Map<number, OwnerLinkMaps>;
 }> {
   const rootKeys = file.keys();
+  const others = new Map<number, OwnerLinkMaps>();
+  const otherMaps = (ownerType: number): OwnerLinkMaps => {
+    let maps = others.get(ownerType);
+    if (!maps) {
+      maps = {
+        links: new Map(),
+        embs: new Map(),
+        catLinks: new Map(),
+        catEmbs: new Map(),
+      };
+      others.set(ownerType, maps);
+    }
+    return maps;
+  };
 
-  // OWNER_INSTANCE rows of a links table (identity or categories).
+  // Rows of a links table (identity or categories). OWNER_INSTANCE rows are
+  // returned; those of centroids and bounding boxes go to `others`.
   const readOwnerInstanceLinks = async (
     group: "identity" | "categories",
     idxField: string,
     scoreField: string,
   ): Promise<Map<number, [number, number | null]>> => {
     const out = new Map<number, [number, number | null]>();
+    const key = group === "identity" ? "links" : "catLinks";
     try {
       if (!rootKeys.includes(group)) return out;
       const children = await file.getKeys(group);
@@ -1846,9 +2014,10 @@ async function readStreamingInstanceIdentity(
       const idx = cols[idxField] ?? [];
       const sc = cols[scoreField] ?? [];
       for (let i = 0; i < ot.length; i += 1) {
-        if (Number(ot[i]) !== 0) continue; // OWNER_INSTANCE only
+        const ownerType = Number(ot[i]);
         const score = Number(sc[i]);
-        out.set(Number(oid[i]), [
+        const target = ownerType === 0 ? out : otherMaps(ownerType)[key];
+        target.set(Number(oid[i]), [
           Number(idx[i]),
           Number.isNaN(score) ? null : score,
         ]);
@@ -1860,13 +2029,14 @@ async function readStreamingInstanceIdentity(
     return out;
   };
 
-  // OWNER_INSTANCE rows of an /embeddings triple (identity or category).
+  // Rows of an /embeddings triple (identity or category), split as the links.
   const readOwnerInstanceEmbs = async (
     vecName: string,
     otName: string,
     oidName: string,
   ): Promise<Map<number, Embedding>> => {
     const out = new Map<number, Embedding>();
+    const key = vecName === "vectors" ? "embs" : "catEmbs";
     try {
       if (!rootKeys.includes("embeddings")) return out;
       if (!(await file.getKeys("embeddings")).includes(vecName)) return out;
@@ -1882,10 +2052,11 @@ async function readStreamingInstanceIdentity(
         (await file.getDatasetValue(`embeddings/${oidName}`)).value,
       );
       for (let i = 0; i < rows; i += 1) {
-        if (Number(ot[i]) !== 0) continue; // OWNER_INSTANCE only
+        const ownerType = Number(ot[i]);
         const vec = new Array<number>(dim);
         for (let j = 0; j < dim; j += 1) vec[j] = Number(flat[i * dim + j]);
-        out.set(Number(oid[i]), new Embedding(vec));
+        const target = ownerType === 0 ? out : otherMaps(ownerType)[key];
+        target.set(Number(oid[i]), new Embedding(vec));
       }
     } catch (e) {
       rethrowReadError(e);
@@ -1894,9 +2065,10 @@ async function readStreamingInstanceIdentity(
     return out;
   };
 
-  let categoryCatalog: string[] = [];
+  let categoryCatalog: string[] = knownCatalog ?? [];
   try {
     if (
+      !knownCatalog &&
       rootKeys.includes("categories") &&
       (await file.getKeys("categories")).includes("name")
     ) {
@@ -1927,7 +2099,64 @@ async function readStreamingInstanceIdentity(
       "category_owner_id",
     ),
     categoryCatalog,
+    others,
   };
+}
+
+/** Identity and category links and embeddings of one owner type, by row. */
+interface OwnerLinkMaps {
+  links: Map<number, [number, number | null]>;
+  embs: Map<number, Embedding>;
+  catLinks: Map<number, [number, number | null]>;
+  catEmbs: Map<number, Embedding>;
+}
+
+/** A detection that carries an identity and a category. */
+interface LinkedDetection {
+  identity?: Identity | null;
+  identityScore?: number | null;
+  identityEmbedding?: Embedding | null;
+  category?: string | null;
+  categoryScore?: number | null;
+  categoryEmbedding?: Embedding | null;
+}
+
+/**
+ * Attach the identity and category links and embeddings of one owner type
+ * onto its detections, in table order (the index is the `owner_id`). Mirrors
+ * `attachOwnerType` in read.ts for the owner types this reader builds besides
+ * instances: centroids ({@link OWNER_CENTROID}) and bounding boxes
+ * ({@link OWNER_BBOX}).
+ */
+function attachOwnerLinks(
+  maps: OwnerLinkMaps | undefined,
+  owners: LinkedDetection[],
+  identities: Identity[],
+  categoryCatalog: string[],
+): void {
+  if (!maps) return;
+  for (const [ownerId, [idx, score]] of maps.links) {
+    const det = owners[ownerId];
+    if (det && idx >= 0 && idx < identities.length) {
+      det.identity = identities[idx];
+      det.identityScore = score;
+    }
+  }
+  for (const [ownerId, emb] of maps.embs) {
+    const det = owners[ownerId];
+    if (det) det.identityEmbedding = emb;
+  }
+  for (const [ownerId, [idx, score]] of maps.catLinks) {
+    const det = owners[ownerId];
+    if (det && idx >= 0 && idx < categoryCatalog.length) {
+      det.category = categoryCatalog[idx];
+      det.categoryScore = score;
+    }
+  }
+  for (const [ownerId, emb] of maps.catEmbs) {
+    const det = owners[ownerId];
+    if (det) det.categoryEmbedding = emb;
+  }
 }
 
 /**
@@ -2691,8 +2920,8 @@ async function readFormat3Streaming(
     checkPoseTables({
       frames: framesData,
       instances: instancesData,
-      nPoints: columnLength(pointsData),
-      nPredPoints: predPointsData ? columnLength(predPointsData) : null,
+      nPoints: pointRowCount(pointsData),
+      nPredPoints: predPointsData ? pointRowCount(predPointsData) : null,
       nVideos: tables.nVideos,
       labelsPath,
     });
@@ -2724,14 +2953,14 @@ async function readFormat3Streaming(
   const pointMetadata = await readMetadataColumnsStreaming(
     file,
     "points",
-    columnLength(pointsData),
+    pointRowCount(pointsData),
     labelsPath,
   );
   // Without `/pred_points` read (`userInstancesOnly`), its row count comes
   // from the dataset's shape, and its keys and kinds are listed for the
   // summary without fetching their values.
   const nPredPoints = predPointsData
-    ? columnLength(predPointsData)
+    ? pointRowCount(predPointsData)
     : root.includes("pred_points") &&
         (await membersStreaming(file, "pred_points", "Dataset")).includes("x")
       ? ((await file.getDatasetMeta("pred_points/x")).shape?.[0] ?? 0)
@@ -2839,7 +3068,8 @@ async function ownerTypesStreaming(
 /**
  * What a file holds that the streaming reader, unlike the others, does not
  * read: ROIs, masks and label images (in any layout), and the identity and
- * category links and embeddings of detections other than instances. Listed
+ * category links and embeddings of detections other than instances,
+ * centroids and bounding boxes. Listed
  * in the format 3.0 summary so that an edit says it drops them.
  */
 async function unreadByStreaming(
@@ -3105,6 +3335,10 @@ function buildLabeledFrames(options: {
   const instanceById =
     options.instanceRows ?? new Map<number, Instance | PredictedInstance>();
   const fromPredictedPairs: Array<[number, number]> = [];
+  // Tables read later (`deferPoints`): instances view their rows of them.
+  const deferredPoints = deferredTableOf(pointsData);
+  const deferredPredPoints = deferredTableOf(predPointsData);
+  const NO_POINTS: PointColumns = {};
 
   for (let frameIdx = 0; frameIdx < frameIds.length; frameIdx += 1) {
     const rawVideoId = Number((framesData.video as number[])?.[frameIdx] ?? 0);
@@ -3163,15 +3397,16 @@ function buildLabeledFrames(options: {
       if (instanceType === 0) {
         // Build straight from the point columns — no intermediate Point[].
         instance = Instance._fromColumns({
-          columns: pointsData as PointColumns,
-          start: pointStart,
-          end: pointEnd,
+          columns: deferredPoints ? NO_POINTS : (pointsData as PointColumns),
+          start: deferredPoints ? 0 : pointStart,
+          end: deferredPoints ? 0 : pointEnd,
           skeleton,
           track,
           trackingScore,
           metadata,
           pointMetadata: pointMetadataOf(pointMetadata, pointStart, pointEnd),
         });
+        deferredPoints?.adopt(instance, pointStart, pointEnd);
         if (formatId < 1.1) {
           instance.points.forEach((point) => {
             point.xy = [point.xy[0] - 0.5, point.xy[1] - 0.5];
@@ -3182,9 +3417,11 @@ function buildLabeledFrames(options: {
         }
       } else {
         instance = PredictedInstance._fromColumns({
-          columns: predPointsData as PointColumns,
-          start: pointStart,
-          end: pointEnd,
+          columns: deferredPredPoints
+            ? NO_POINTS
+            : (predPointsData as PointColumns),
+          start: deferredPredPoints ? 0 : pointStart,
+          end: deferredPredPoints ? 0 : pointEnd,
           skeleton,
           track,
           score,
@@ -3196,6 +3433,7 @@ function buildLabeledFrames(options: {
             pointEnd,
           ),
         });
+        deferredPredPoints?.adopt(instance, pointStart, pointEnd);
         if (formatId < 1.1) {
           instance.points.forEach((point) => {
             point.xy = [point.xy[0] - 0.5, point.xy[1] - 0.5];

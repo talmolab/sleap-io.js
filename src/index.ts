@@ -194,6 +194,11 @@ export {
   readSlpStreaming,
   StreamingIncompleteError,
 } from "./codecs/slp/read-streaming.js";
+export {
+  DeferredPointLoader,
+  SlpPointsPendingError,
+} from "./codecs/slp/deferred-points.js";
+export type { DeferredPointsProgress } from "./codecs/slp/deferred-points.js";
 
 // Instance point-span validation on read (issue #230).
 export {

@@ -417,6 +417,58 @@ for (const frame of labels.labeledFrames) {
 </html>
 ```
 
+## Opening large predictions files: deferred points
+
+A predictions file is nearly all points. With a few hundred nodes over
+100,000 frames, `/pred_points` is gigabytes, while the tables that say what
+the file holds (frames, instances, videos, the skeleton) are a few megabytes.
+`deferPoints` opens such a file from the small tables and reads the points
+afterwards:
+
+```ts
+import { loadSlp } from "@talmolab/sleap-io.js";
+
+const labels = await loadSlp(file, { deferPoints: true });
+
+// Every frame and instance exists already. Points not read yet are empty:
+// NaN coordinates and scores, nothing visible.
+console.log(labels.labeledFrames.length);
+
+const loader = labels.pointsLoader; // null when nothing was deferred
+if (loader) {
+  // Read the frames on screen first; the rest follows in file order.
+  await loader.whenLoaded(labels.labeledFrames[1200].instances);
+
+  loader.onProgress(({ loadedRows, totalRows }) => {
+    console.log(`${Math.round((100 * loadedRows) / totalRows)}%`);
+  });
+  await loader.done; // every point is in
+}
+```
+
+Each instance's point arrays are views into one buffer per table, which the
+loader fills block by block, so an instance has its points as soon as its
+block is read and the points are held once, in their stored types (a third of
+the memory of a full read). `loader.prioritize(instances)` moves the read to
+those instances without waiting; `loader.isLoaded(instance)` says whether an
+instance's points are in. For labels being discarded, `loader.cancel()` stops
+the read and `loader.release()` also frees the point buffers (the instances
+are left with no points), so their memory does not wait for the last
+reference to the labels to go.
+
+Until `loader.done` resolves the labels are incomplete: the SLP writers refuse
+them (`SlpPointsPendingError`), and `copy()` / `extract()` copy the points as
+they are, so await `done` first. If a read fails, `done` rejects with the
+error and the unread points stay empty.
+
+It applies where the streaming reader reads the file (`loadSlp` in a browser
+with Worker support, and `readSlpStreaming`), to point tables in the format
+3.0 layout with at least 500,000 rows (`deferPoints: { minRows }` to change
+that) and no per-point metadata or unknown columns. Other tables are read in
+full as always, and `labels.pointsLoader` stays `null` when none is deferred.
+The file's format 3.0 summary counts no unlabelled points for a deferred
+table. It can't be combined with `lazy` or `userInstancesOnly`.
+
 ## Lazy Loading
 
 For large SLP files, lazy loading defers frame parsing until individual frames are accessed:
@@ -580,12 +632,14 @@ missing an optional column reads it as Python sleap-io does (for example, an
 ROI without `is_predicted` is a user ROI), and the range checks Python runs
 over these tables (links to videos, tracks, instances, catalogs and frames,
 byte ranges inside their buffers) raise `SlpTableError`. The streaming reader
-reads, of these tables, the links of instances and the session tables (it
-reads no ROIs, masks or label images in any layout), and the summary it gives
+reads, of these tables, the links of instances, centroids and bounding boxes
+and the session tables (it reads no ROIs, masks or label images in any
+layout), and the summary it gives
 for a 3.0 file lists the rest in `unreadTables` (below), as something an edit
 drops. `loadSlp` in a browser uses the streaming reader, except that in its
 default stream mode (`"auto"`) a 3.0 file holding ROIs, masks, label images,
-or links or embeddings of detections other than instances is read with the
+or links or embeddings of detections other than instances, centroids and
+bounding boxes is read with the
 standard reader on the main thread, so nothing is lost. That read takes the
 whole file into memory (a URL is downloaded whole, a `File` read whole) and
 blocks the page while it runs; pass `h5: { stream: "range" }` with
@@ -1457,6 +1511,7 @@ See [lite.md](./lite.md) for full documentation.
 | `h5.stream` | `"auto"` \| `"range"` \| `"download"` | `"auto"` | HDF5 streaming mode |
 | `h5.filenameHint` | `string` | `undefined` | Filename hint for embedded video paths |
 | `lazy` | `boolean` | `false` | Use lazy loading for on-demand frame materialization |
+| `deferPoints` | `boolean` \| `{ minRows?: number }` | `false` | Open from the small tables and read large format 3.0 point tables in the background (`labels.pointsLoader`). Streaming reader only. See [Opening large predictions files](#opening-large-predictions-files-deferred-points). |
 | `repairPointSpans` | `boolean` | `false` | Recover shifted or legacy broken point spans when provably safe. See [Files with broken point spans](#files-with-broken-point-spans). |
 | `onProgress` | `(current, total, message?) => void` | `undefined` | Progress callback fired per load stage; ends with `(total, total, "Finalizing")`. Emitted by all reader paths (streaming/eager/lazy). See [Tracking load progress](#tracking-load-progress). |
 | `format3` | `"keep"` \| `"view"` \| `"edit"` \| `"ask"` | `"keep"` | What a later save may do with a format 3.0 file. See [Opening a format 3.0 file](#opening-a-format-30-file). |
